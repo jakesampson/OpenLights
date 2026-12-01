@@ -21,6 +21,15 @@ export interface FixtureDef {
    *  Guide p.62; wizard Build Your Preview step, video 04:45). The master
    *  fader never scales this fixture's output. */
   ignoreMasterDimmer?: boolean
+  /** Reverse the cell (beam) order in the OUTPUT for a fixture hung
+   *  upside down (Jake, 1 Dec 2026 — OpenLights' own addition; LightKey
+   *  has no per-fixture cell-order reversal): the cells' values swap
+   *  end to end — cell 1 receives what cell N would have received — so
+   *  a left-to-right chase runs left to right on the physical rig too.
+   *  Output-only: the Preview is unchanged, because it reads the sent
+   *  frame back through the same channel map (fixtureChannelMap).
+   *  Absent = normal order. Only meaningful for multi-beam fixtures. */
+  reverseCellOrder?: boolean
   /** Minimum/maximum dimmer (LightKey Fixture Options, Guide p.62): the
    *  dimmer values sent when the fixture's Dimmer is Off / Full. Applied
    *  at the DMX output only — the Preview beam is unaffected in LightKey,

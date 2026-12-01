@@ -5,6 +5,7 @@ import { BeamColorDialog } from './BeamColorDialog'
 import { FixtureOptionsDialog } from './FixtureOptionsDialog'
 import { fixtureHasDmxColourControl } from '../lib/previewOutput'
 import { fixtureIconKind } from '../lib/fixtureIcon'
+import { fixtureBeams } from '@shared/fixtureProfiles'
 import type { FixtureDef, PreviewTruss } from '@shared/types'
 
 // LightKey's Inspector (Guide p.53): "On the right of the window is the
@@ -72,6 +73,9 @@ export function PreviewEditPanel() {
   // Beam Color… is only for fixtures with a fixed colour (Guide p.61);
   // greyed out when every selected fixture changes colour through DMX.
   const beamColorSupported = selectedFixtures.some((f) => !fixtureHasDmxColourControl(f))
+  // Reverse cell order is only for multi-beam fixtures (Jake, 1 Dec
+  // 2026): a fixture hung upside down outputs its cells in reverse.
+  const firstMultiBeamFixture = selectedFixtures.find((f) => fixtureBeams(f).length > 1)
   // LED fixture icon options (Guide pp.56–57): two sizes for LED strips
   // and matrixes, line/ring for LED strips. Greyed out for anything else.
   const ledKind = firstFixture ? fixtureIconKind(firstFixture) : 'generic'
@@ -111,6 +115,12 @@ export function PreviewEditPanel() {
               {label}
             </label>
           ))}
+          {firstMultiBeamFixture && (
+            <label className="flex items-center gap-1" title="Hung upside down: the cells output in reverse order, so a left-to-right chase runs left to right on the rig">
+              <input type="checkbox" checked={firstMultiBeamFixture.reverseCellOrder ?? false} onChange={(event) => { const state = useShowStore.getState(); state.beginHistoryGroup(); for (const fixture of selectedFixtures) if (fixtureBeams(fixture).length > 1) state.updateFixture(fixture.id, { reverseCellOrder: event.target.checked }); state.endHistoryGroup() }} />
+              Reverse cell order
+            </label>
+          )}
         </div>
         {/* LED fixture icon options (Guide pp.56–57): the two sizes and
             the line/ring choice, greyed out unless an LED fixture is

@@ -142,5 +142,44 @@ export function fixtureChannelMap(fixture: FixtureDef): Record<string, number> {
     if (offset === null || offset >= fixture.channels) continue
     result[channel.attribute] = offset
   }
+  // Reverse cell order (Jake, 1 Dec 2026): a fixture hung upside down
+  // outputs its cells in reverse — the value for logical cell 1 lands
+  // on physical cell N's channel, and vice versa. This is the ONE
+  // central place the reversal lives: every writer resolves attribute
+  // → channel through this map (cues, presets, live pads, overrides,
+  // all four effect runtimes, fans, NDI Ambience), and the Preview
+  // reads the sent frame back through the same map, so the screen
+  // shows the logical values unchanged while the rig gets the physical
+  // ones. Only attributes a beam actually carries are swapped (the
+  // beam properties' channel names), grouped by base colour — "red",
+  // "red2" / "red 2" are pods 1..N of the same base — so whole-fixture
+  // attributes (intensity, pan, tilt, strobe) are never touched, and
+  // a base with a single pod has nothing to swap. Non-contiguous pods
+  // reverse within the pods present.
+  if (fixture.reverseCellOrder) reverseBeamChannelOffsets(result, fixture)
   return result
+}
+
+/** Swap the channel offsets of a fixture's per-beam attributes end to
+ *  end, in place. A group with fewer than two pods is left alone. */
+function reverseBeamChannelOffsets(map: Record<string, number>, fixture: FixtureDef): void {
+  const beams = fixtureBeams(fixture)
+  if (beams.length < 2) return
+  const beamAttrs = new Set(beams.flatMap((beam) => Object.values(beam.properties)))
+  const groups = new Map<string, { attribute: string; pod: number; offset: number }[]>()
+  for (const [attribute, offset] of Object.entries(map)) {
+    if (!beamAttrs.has(attribute)) continue
+    const podMatch = /^(.*?) ?(\d+)$/.exec(attribute)
+    const base = (podMatch ? podMatch[1] : attribute).trim().toLowerCase()
+    const pod = podMatch ? Number(podMatch[2]) : 1
+    const group = groups.get(base) ?? []
+    group.push({ attribute, pod, offset })
+    groups.set(base, group)
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const ordered = [...group].sort((a, b) => a.pod - b.pod)
+    const reversed = ordered.map((entry) => entry.offset).reverse()
+    ordered.forEach((entry, i) => { map[entry.attribute] = reversed[i] })
+  }
 }
