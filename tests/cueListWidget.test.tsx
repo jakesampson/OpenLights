@@ -97,6 +97,14 @@ function stepRow(name: string) {
   return row as HTMLElement
 }
 
+// A plain step click, mirroring the browser: pointerdown on the row
+// (which selects the widget) then the click itself.
+function clickStep(name: string, opts?: { shiftKey?: boolean }) {
+  const row = stepRow(name)
+  act(() => { row.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0 })) })
+  act(() => { row.dispatchEvent(new window.MouseEvent('click', { bubbles: true, shiftKey: opts?.shiftKey ?? false })) })
+}
+
 function widgetButton(label: string) {
   const matches = [...widgetEl().querySelectorAll('button')].filter((b) => b.textContent?.includes(label) || b.getAttribute('aria-label')?.includes(label))
   expect(matches, `widget button containing "${label}"`).toHaveLength(1)
@@ -297,6 +305,70 @@ describe('cuelist widget (LightKey walkthrough)', () => {
     // No colour channels and no intensity: the plain ✛ preset row.
     openStep('005 Bare')
     expect(iconOf(rowFor('Bare')).textContent).toBe('✛')
+  })
+
+  it('step click: with the list inspector open, clicking a step retargets the panel to that step’s cue (Jake, 2 Dec 2026)', () => {
+    seedShow()
+    renderInRoot(<App />)
+    switchToLive()
+    // The panel is open on the cuelist itself (right-click the widget
+    // background → Get Info).
+    clickMenuItem(openWidgetMenu(), 'Get Info')
+    expect(inspectorEl().textContent).toContain('Sunday Set')
+    expect(inspectorEl().textContent).toContain('Loops')
+    // A plain click on a step shows that step's cue Get Info — not the
+    // list's. The step stays highlighted (single-click-select).
+    clickStep('002 Blue')
+    const panel = inspectorEl()
+    expect(panel.textContent).toContain('002 Blue')
+    expect(panel.textContent).toContain('Hold Time')
+    expect(panel.textContent).toContain('Fade Time')
+    expect(panel.textContent).not.toContain('Loops')
+    expect(stepRow('002 Blue').className).toContain('bg-[#0A84FF]/30')
+  })
+
+  it('step click: with the panel closed, clicking a step opens it on that step’s cue (Jake, 2 Dec 2026)', () => {
+    seedShow()
+    renderInRoot(<App />)
+    switchToLive()
+    // No step inspector is open yet — the only dialog is the Project Browser.
+    expect(Array.from(container!.querySelectorAll('[role="dialog"]')).some((d) => d.textContent?.includes('001 Violet'))).toBe(false)
+    clickStep('001 Violet')
+    const panel = inspectorEl()
+    expect(panel.textContent).toContain('001 Violet')
+    expect(panel.textContent).toContain('Inner Arc')
+    expect(panel.textContent).toContain('Violet')
+    expect(panel.textContent).toContain('Hold Time')
+  })
+
+  it('step click: a Shift-click multi-select does not retarget the inspector (Jake, 2 Dec 2026)', () => {
+    seedShow()
+    renderInRoot(<App />)
+    switchToLive()
+    clickMenuItem(openWidgetMenu(), 'Get Info')
+    expect(inspectorEl().textContent).toContain('Loops')
+    // Shift-click picks several steps at once, so no single cue's
+    // inspector applies — the panel stays on the list, and both steps
+    // end up highlighted.
+    clickStep('001 Violet', { shiftKey: true })
+    clickStep('002 Blue', { shiftKey: true })
+    expect(inspectorEl().textContent).toContain('Loops')
+    expect(inspectorEl().textContent).not.toContain('002 Blue')
+    expect(stepRow('001 Violet').className).toContain('bg-[#0A84FF]/30')
+    expect(stepRow('002 Blue').className).toContain('bg-[#0A84FF]/30')
+  })
+
+  it('step click: clicking the widget background does not retarget the inspector (Jake, 2 Dec 2026)', () => {
+    seedShow()
+    renderInRoot(<App />)
+    switchToLive()
+    clickStep('001 Violet')
+    expect(inspectorEl().textContent).toContain('001 Violet')
+    // A click on the widget background (not a step row) leaves the
+    // panel where it was — the background → LIST inspector routing is
+    // the menu's Get Info, unchanged.
+    act(() => { widgetEl().dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    expect(inspectorEl().textContent).toContain('001 Violet')
   })
 
   it('button inspector: the cue’s presets sit under their root palette folder (Jake, 28 Nov 2026)', () => {

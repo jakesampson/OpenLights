@@ -313,7 +313,11 @@ describe('cue toggle wiring (cuelist rows)', () => {
     // onto the cuelist widget on the canvas (Jake, 27 Nov 2026 — cuelist
     // as a widget, LightKey's way; the fixed CueListsSection is gone).
     const workspace = readFileSync(resolve(__dirname, '..', 'src/renderer/src/components/LiveWorkspace.tsx'), 'utf8')
-    expect(workspace).toContain('onClick={(event) => selectStep(step.id, event.shiftKey || event.metaKey || event.ctrlKey)}')
+    // A step click selects the step (additive with Shift/Cmd/Ctrl) and
+    // opens that step's cue Get Info (Jake, 2 Dec 2026) — it never
+    // activates or toggles the cue; activation is double-click only.
+    expect(workspace).toContain('selectStep(step.id, additive)')
+    expect(workspace).toContain('if (!additive) openStepInspector(list.id, step.id)')
     expect(workspace).toContain('onDoubleClick={() => goToCue(list.id, index)}')
     expect(workspace).not.toContain('onClick={() => (active ? deactivateCue() : goToCue(list.id, index))}')
     const liveTab = readFileSync(resolve(__dirname, '..', 'src/renderer/src/components/LiveTab.tsx'), 'utf8')

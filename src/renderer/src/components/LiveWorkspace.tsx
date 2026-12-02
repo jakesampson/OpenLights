@@ -715,16 +715,17 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
   // The inspector follows a single selection; a new selection clears the
   // contents highlight (the palette and the Preview follow the row) and
   // the step inspector, unless the new selection is still the widget
-  // that owns the open step.
+  // that owns the open step. The same guard keeps the step selection:
+  // a step click selects the step AND the widget (the step's Get Info
+  // needs the widget selected), so clearing unconditionally would wipe
+  // the highlight the click just set (Jake, 2 Dec 2026).
   const selectedObjectId = selectedPageObjects[0]?.id
   useEffect(() => {
     clearContentSelection()
-    setSelectedSteps(null)
-    if (inspectorStep) {
-      const ref = selectedPageObjects[0]
-      const stillThere = ref?.type === 'list' && page?.cueListWidgets?.find((w) => w.id === ref.id)?.cueListId === inspectorStep.listId
-      if (!stillThere) setInspectorStep(null)
-    }
+    const ref = selectedPageObjects[0]
+    const ownsList = (listId: string) => ref?.type === 'list' && page?.cueListWidgets?.find((w) => w.id === ref.id)?.cueListId === listId
+    if (selectedSteps && !ownsList(selectedSteps.listId)) setSelectedSteps(null)
+    if (inspectorStep && !ownsList(inspectorStep.listId)) setInspectorStep(null)
   }, [selectedObjectId])
   const selectContentRow = (row: ContentRow) => {
     // Folder headings are plain labels — they never select or preview.
@@ -1761,7 +1762,12 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                       const active = activeCueListId === list.id && current === index && cuePlaying && activeCueId === step.cue.id
                       const selected = widgetSelectedSteps.includes(step.id)
                       return (
-                        <div key={step.id} data-timeline-step={step.id} aria-label={stepCue?.name ?? 'Missing cue'} className={`grid cursor-default grid-cols-[16px_14px_minmax(0,1fr)_64px_72px_36px] items-center gap-1 rounded py-1 ${selected ? 'bg-[#0A84FF]/30 outline outline-1 outline-[#0A84FF]' : active ? 'bg-accent/20' : ''}`} style={{ paddingLeft: item.depth * 12 }} onClick={(event) => selectStep(step.id, event.shiftKey || event.metaKey || event.ctrlKey)} onDoubleClick={() => goToCue(list.id, index)} onContextMenu={(event) => openWidgetMenu(event, step.id)} draggable={timelineMode === 'edit' && Boolean(stepCue)} onDragStart={(event) => {
+                        <div key={step.id} data-timeline-step={step.id} aria-label={stepCue?.name ?? 'Missing cue'} className={`grid cursor-default grid-cols-[16px_14px_minmax(0,1fr)_64px_72px_36px] items-center gap-1 rounded py-1 ${selected ? 'bg-[#0A84FF]/30 outline outline-1 outline-[#0A84FF]' : active ? 'bg-accent/20' : ''}`} style={{ paddingLeft: item.depth * 12 }} onClick={(event) => {
+                          const additive = event.shiftKey || event.metaKey || event.ctrlKey
+                          selectStep(step.id, additive)
+                          // Clicking a step shows that step's cue Get Info (Jake, 2 Dec 2026): the panel follows the highlighted cue, whether it was open on the list or closed. Multi-select clicks (Shift/Cmd/Ctrl) only change the highlight — they pick several steps at once, so no single cue's inspector applies.
+                          if (!additive) openStepInspector(list.id, step.id)
+                        }} onDoubleClick={() => goToCue(list.id, index)} onContextMenu={(event) => openWidgetMenu(event, step.id)} draggable={timelineMode === 'edit' && Boolean(stepCue)} onDragStart={(event) => {
                           // Dragging a cuelist step up onto the timeline
                           // (Jake, 2 Dec 2026): the strip makes a marker
                           // referencing this step's cue — editing the
