@@ -22,8 +22,14 @@ describe('Lightkey-style bottom panel', () => {
     // The workspace takes a masterOverlay flag now (18 Nov 2026): the
     // Master column lives in the bottom panel shell in App.tsx, as an
     // overlay on top of the workspace — the workspace itself still renders
-    // the canvas inline, with no master fader inside it.
-    expect(app).toContain("tab === 'Live' ? <LiveWorkspace masterOverlay toolbarHost={liveToolbarHost} />")
+    // the canvas inline, with no master fader inside it. The Cues section
+    // that used to sit below the workspace is gone (Jake, 26 Nov 2026 —
+    // Option 2, LightKey has no cue list in its Live view): the Live tab
+    // is just the canvas, and the tab body no longer scrolls for a cue
+    // section — only the canvas scrolls internally, when the user's own
+    // buttons need the room.
+    expect(app).toContain("<LiveWorkspace masterOverlay toolbarHost={liveToolbarHost} inspectorWidth={panelSizes.inspectorWidth} onInspectorWidthChange={(width) => setPanelSize('inspectorWidth', width)} />")
+    expect(app).not.toContain('LiveCueButtons')
     expect(live.indexOf('<MasterFader')).toBe(-1)
     expect(app).not.toContain('liveEditorOpen')
     expect(app).not.toContain('<BottomPlayback view={tab}')

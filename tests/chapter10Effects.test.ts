@@ -21,7 +21,9 @@ function effect(overrides: Partial<EffectDef> = {}): EffectDef {
   return {
     id: 'e1',
     name: 'Test effect',
-    fixtureIds: [],
+    // An empty fixtureIds runs on nothing (Jake, 27 Nov 2026), so the
+    // helper names both fixtures explicitly.
+    fixtureIds: ['f1', 'f2'],
     attribute: 'intensity',
     waveform: 'sine',
     speed: 1,
@@ -110,6 +112,7 @@ describe('pattern effects (Guide ch.10, pp.153-160)', () => {
     // in red only — the white foreground is 100% of red, not a white beam.
     const wash: FixtureDef = { id: 'w1', name: 'Wash', type: 'rgba-4ch', channelStart: 1, channels: 4 }
     const fx = effect({
+      fixtureIds: ['w1'],
       kind: 'pattern',
       pattern: 'chase',
       attribute: 'red',
@@ -148,6 +151,7 @@ describe('pattern effects (Guide ch.10, pp.153-160)', () => {
     // base look carries — a red cue chases in red, even at dimmer 0.
     const wash: FixtureDef = { id: 'w1', name: 'Wash', type: 'rgba-4ch', channelStart: 1, channels: 4 }
     const fx = effect({
+      fixtureIds: ['w1'],
       kind: 'pattern',
       pattern: 'chase',
       samples: [{ id: 'sample-bg', value: 100 }, { id: 'sample-1', value: 0 }],
@@ -170,6 +174,7 @@ describe('pattern effects (Guide ch.10, pp.153-160)', () => {
     // fresh Q12BT chases in its default blue, like raising its dimmer.
     const wash: FixtureDef = { id: 'w1', name: 'Wash', type: 'rgba-4ch', channelStart: 1, channels: 4 }
     const fx = effect({
+      fixtureIds: ['w1'],
       kind: 'pattern',
       pattern: 'chase',
       samples: [{ id: 'sample-bg', value: 100 }, { id: 'sample-1', value: 0 }],
@@ -266,6 +271,7 @@ describe('drawable curve effects (Guide ch.10, pp.161-164)', () => {
     // half of the base look's colour — a red cue at half red.
     const wash: FixtureDef = { id: 'w1', name: 'Wash', type: 'rgba-4ch', channelStart: 1, channels: 4 }
     const fx = effect({
+      fixtureIds: ['w1'],
       kind: 'curve',
       curveComponents: [{ component: 'intensity', points: defaultCurvePoints(), curvedSegments: [false] }],
       durationMs: 2000,
@@ -346,13 +352,17 @@ describe('movement effects (Guide ch.10, pp.165-171)', () => {
     })
     const head = fixtures[1]
     const patch = computeEffectPatch(fixtures, [fx], 0, 120)
-    // Circle at t=0: pan fully right, tilt centred.
-    expect(patch[channelOf(head, 'pan')]).toBe(255)
+    // Circle at t=0: pan at 0.8 amplitude, tilt centred. Parametric
+    // paths run at 0.8 — the point-based built-ins and the Position
+    // HUD sample at ±0.8, so the chart and the driven fixture agree
+    // (Jake, 26 Nov 2026); 0.8 of the 540° pan range is 216°, which
+    // is channel 230.
+    expect(patch[channelOf(head, 'pan')]).toBe(230)
     expect(patch[channelOf(head, 'tilt')]).toBe(128)
-    // A quarter cycle later: pan centred, tilt fully up.
+    // A quarter cycle later: pan centred, tilt at 0.8 amplitude.
     const quarter = computeEffectPatch(fixtures, [fx], 1, 120)
     expect(quarter[channelOf(head, 'pan')]).toBe(128)
-    expect(quarter[channelOf(head, 'tilt')]).toBe(255)
+    expect(quarter[channelOf(head, 'tilt')]).toBe(230)
   })
 
   it('produces nothing for an unknown path', () => {

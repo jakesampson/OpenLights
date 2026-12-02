@@ -1,9 +1,10 @@
 /** Missing versions are legacy version 0. */
-export const CURRENT_SCHEMA_VERSION = 4
+export const CURRENT_SCHEMA_VERSION = 8
 import { BUILTIN_PROFILES } from './fixtureProfiles'
 import { proposeShortName } from './shortNames'
 import { frameConfigFor, LIVE_CUE_SIZE, LIVE_LABEL_SIZE, LIVE_LIST_SIZE, styleFor, validLiveSize } from './liveObjectDefaults'
 import type { FixtureProfile, FixtureType, FrameConfig, LiveDefaultStyles, LiveObjectKind, LiveObjectStyle, ShowDef } from './types'
+import { DEFAULT_CUE_PRIORITY } from './types'
 
 type Document = Record<string, unknown>
 const record = (value: unknown): Document => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Document : {}
@@ -131,6 +132,182 @@ const steps: Record<number, (source: Document) => Document> = {
       })
     }
     return doc
+  },
+  // 27 Nov 2026 (Jake): LightKey separates a button's Type from its
+  // Behaviour (guide ch.11, p.204) — Type is Push Button / Fader
+  // Horizontal / Fader Vertical, Behaviour is Toggle (latching, the
+  // default) / Flash (momentary). The old model collapsed them into
+  // one `type` field: 'toggle' was a Push Button with Toggle behaviour,
+  // 'flash' a Push Button with Flash behaviour, 'fader' a horizontal
+  // fader. Nothing is lost: every button keeps exactly the behaviour
+  // it had, under the two-field model.
+  4: (source) => {
+    const doc: Document = { ...source, schemaVersion: 5 }
+    for (const rawPage of Array.isArray(doc.livePages) ? doc.livePages : []) {
+      const page = record(rawPage)
+      if (!Array.isArray(page.controls)) continue
+      page.controls = page.controls.map((rawControl) => {
+        const control = record(rawControl)
+        if (control.type === 'toggle') { control.type = 'push'; control.behavior = 'toggle' }
+        else if (control.type === 'flash') { control.type = 'push'; control.behavior = 'flash' }
+        else if (control.type === 'fader') { control.type = 'faderHorizontal'; delete control.behavior }
+        return control
+      })
+    }
+    return doc
+  },
+  // 27 Nov 2026 (Jake): cues live only inside the button or cuelist
+  // step that holds them — the project-wide `cues` array is gone. Each
+  // Live button / cuelist step that referenced a cue id inlines a COPY
+  // of that cue into itself; a cue referenced by several holders is
+  // copied into each (separate copies — editing one never changes
+  // another, per the model); unreferenced cues are dropped, and after
+  // this step saving writes no `cues` key at the show root. The step's
+  // own fade and the cue's fade are both kept (the step's fadeMs is
+  // the list-transition fade, the cue's fadeMs the standalone fade —
+  // the Demo Show carries both, e.g. Warm Welcome 1500ms vs 1200ms).
+  // The FIRST holder keeps the cue's original id, so startup restore,
+  // MIDI cue targets and effect owners still resolve; later copies get
+  // fresh ids. A button whose cue id no longer exists becomes a
+  // standalone button; a step whose cue id no longer exists is dropped
+  // (it drove nothing — the widget used to show it as "Missing cue").
+  5: (source) => {
+    const doc: Document = { ...source, schemaVersion: 6 }
+    const cues = new Map<string, Document>()
+    for (const raw of Array.isArray(doc.cues) ? doc.cues : []) {
+      const cue = record(raw)
+      if (typeof cue.id === 'string' && !cues.has(cue.id)) cues.set(cue.id, cue)
+    }
+    // Every copy made, keyed by the old cue id: the first entry is the
+    // copy that kept the original id.
+    const copies = new Map<string, { id: string; kind: 'button' | 'step'; pageId?: string; controlId?: string; listId?: string; stepId?: string }[]>()
+    const copyFor = (cueId: string, holder: { kind: 'button' | 'step'; pageId?: string; controlId?: string; listId?: string; stepId?: string }): Document | null => {
+      const cue = cues.get(cueId)
+      if (!cue) return null
+      const made = copies.get(cueId) ?? []
+      const copy = structuredClone(cue)
+      if (made.length) copy.id = crypto.randomUUID()
+      copies.set(cueId, [...made, { id: copy.id as string, ...holder }])
+      return copy
+    }
+    for (const rawPage of Array.isArray(doc.livePages) ? doc.livePages : []) {
+      const page = record(rawPage)
+      if (!Array.isArray(page.controls)) continue
+      page.controls = page.controls.map((rawControl) => {
+        const control = record(rawControl)
+        if (typeof control.cueId === 'string') {
+          const cue = copyFor(control.cueId, { kind: 'button', pageId: typeof page.id === 'string' ? page.id : undefined, controlId: typeof control.id === 'string' ? control.id : undefined })
+          if (cue) control.cue = cue
+          delete control.cueId
+        }
+        return control
+      })
+    }
+    for (const rawList of Array.isArray(doc.cueLists) ? doc.cueLists : []) {
+      const list = record(rawList)
+      if (!Array.isArray(list.steps)) continue
+      list.steps = list.steps.flatMap((rawStep) => {
+        const step = record(rawStep)
+        if (typeof step.cueId !== 'string') return [step]
+        const cue = copyFor(step.cueId, { kind: 'step', listId: typeof list.id === 'string' ? list.id : undefined, stepId: typeof step.id === 'string' ? step.id : undefined })
+        if (!cue) return []
+        step.cue = cue
+        delete step.cueId
+        return [step]
+      })
+    }
+    // Startup restore: the cue id now names the copy that lives on the
+    // startup page's lit button when there is one (that is the copy the
+    // restore can actually fire); otherwise the first copy, which kept
+    // the original id; a cue with no copy anywhere can never restore.
+    const startup = record(doc.startup)
+    if (typeof startup.cueId === 'string') {
+      const made = copies.get(startup.cueId) ?? []
+      if (!made.length) startup.cueId = null
+      else {
+        const startupPage = (Array.isArray(doc.livePages) ? doc.livePages : []).map((p) => record(p)).find((p) => p.id === startup.pageId)
+        const litIds = new Set(Object.entries(record(startup.liveValues)).filter(([, value]) => typeof value === 'number' && value > 0).map(([id]) => id))
+        const litButtonCopy = made.find((copy) => copy.kind === 'button' && copy.pageId === startupPage?.id && copy.controlId !== undefined && litIds.has(copy.controlId))
+        startup.cueId = (litButtonCopy ?? made[0]).id
+      }
+      doc.startup = startup
+    }
+    // MIDI cue targets and effect owners address one holder's copy now:
+    // point them at the first copy (a button's copy when there is one).
+    // A target with no copy anywhere is left exactly as stored — it
+    // fired nothing before, and the MIDI panel re-points it.
+    const firstCopyId = (cueId: string): string | undefined => {
+      const made = copies.get(cueId) ?? []
+      return (made.find((copy) => copy.kind === 'button') ?? made[0])?.id
+    }
+    for (const rawMapping of Array.isArray(doc.midiMappings) ? doc.midiMappings : []) {
+      const mapping = record(rawMapping)
+      if (mapping.targetType === 'cue' && typeof mapping.targetId === 'string') {
+        const next = firstCopyId(mapping.targetId)
+        if (next) mapping.targetId = next
+      }
+    }
+    for (const rawEffect of [...(Array.isArray(doc.effects) ? doc.effects : []), ...(Array.isArray(doc.effectTemplates) ? doc.effectTemplates : [])]) {
+      const effect = record(rawEffect)
+      const owner = record(effect.owner)
+      if (owner.type === 'cue' && typeof owner.id === 'string') {
+        const next = firstCopyId(owner.id)
+        if (next) owner.id = next
+      }
+    }
+    delete doc.cues
+    return doc
+  },
+  // 2 Dec 2026 (Jake): the Timeline — songs with markers that fire
+  // cues from an audio playhead. Old shows have none, so they start
+  // with an empty song list; nothing else changes.
+  6: (source) => {
+    const doc: Document = { ...source, schemaVersion: 7 }
+    if (!Array.isArray(doc.timelines)) doc.timelines = []
+    return doc
+  },
+  // 2 Dec 2026 (Jake): markers become pure references (Timeline v3).
+  // A v1/v2 marker held its own inline cue copy; the marker now holds
+  // only references to the original items, so the copy is converted:
+  // preset / sequence / effect ids become refs of the same kind, and
+  // ad-hoc fixture values — which have no source item to reference —
+  // are minted into a new preset named after the marker (the look is
+  // preserved, and the marker references that preset instead). The
+  // marker's fade is its own cue fade, kept as fadeMs. A marker whose
+  // cue held nothing at all triggers nothing, so it is dropped.
+  7: (source) => {
+    const doc: Document = { ...source, schemaVersion: 8 }
+    if (!Array.isArray(doc.presets)) doc.presets = []
+    const presets = doc.presets as Record<string, unknown>[]
+    for (const rawSong of Array.isArray(doc.timelines) ? doc.timelines : []) {
+      const song = record(rawSong)
+      if (!Array.isArray(song.markers)) { song.markers = []; continue }
+      const next: Record<string, unknown>[] = []
+      for (const rawMarker of song.markers as unknown[]) {
+        const marker = record(rawMarker)
+        const cue = record(marker.cue)
+        if (!marker.cue || typeof marker.cue !== 'object') {
+          // Already a reference marker (or malformed): keep it if it
+          // has refs, drop it if it has nothing to trigger.
+          if (Array.isArray(marker.refs) && marker.refs.length) next.push(marker)
+          continue
+        }
+        const refs: Record<string, unknown>[] = []
+        for (const id of Array.isArray(cue.presetIds) ? cue.presetIds : []) if (typeof id === 'string' && id) refs.push({ kind: 'preset', presetId: id })
+        for (const id of Array.isArray(cue.sequenceIds) ? cue.sequenceIds : []) if (typeof id === 'string' && id) refs.push({ kind: 'sequence', sequenceId: id })
+        for (const id of Array.isArray(cue.effectIds) ? cue.effectIds : []) if (typeof id === 'string' && id) refs.push({ kind: 'effect', effectId: id })
+        const adHoc = record(cue.fixtureValues)
+        if (Object.keys(adHoc).length) {
+          const preset = { id: `marker-preset-${String(marker.id ?? 'x')}`, name: `Marker: ${typeof cue.name === 'string' && cue.name ? cue.name : 'cue'}`, category: 'other', fixtureValues: adHoc }
+          presets.push(preset)
+          refs.push({ kind: 'preset', presetId: preset.id })
+        }
+        if (!refs.length) continue
+        next.push({ id: marker.id, timeSec: typeof marker.timeSec === 'number' ? marker.timeSec : 0, fadeMs: typeof cue.fadeMs === 'number' ? cue.fadeMs : 1000, refs })
+      }
+      song.markers = next
+    }
+    return doc
   }
 }
 
@@ -140,9 +317,14 @@ export function migrateShow(raw: unknown, extraLibraryProfiles: FixtureProfile[]
   let version = typeof doc.schemaVersion === 'number' && Number.isInteger(doc.schemaVersion) && doc.schemaVersion >= 0 ? doc.schemaVersion : 0
   if (version > CURRENT_SCHEMA_VERSION) console.warn(`This show uses schema ${version}; OpenLights supports ${CURRENT_SCHEMA_VERSION}. Unknown fields will be preserved.`)
   while (version < CURRENT_SCHEMA_VERSION) { doc = steps[version](doc); version++ }
+  // A v6-or-earlier file that still carries a stray `cues` key (hand-
+  // edited, or saved by a build from before the inline model) loses
+  // it here — the key no longer exists in the model. A future file
+  // (version above ours) is left exactly as stored.
+  if (version <= CURRENT_SCHEMA_VERSION) delete doc.cues
   const defaults: Document = { id: 'recovered-show', name: 'Recovered show', createdAt: 0, updatedAt: 0, masterIntensity: 255, bpm: 120 }
   for (const [key, fallback] of Object.entries(defaults)) if (typeof doc[key] !== typeof fallback || (typeof doc[key] === 'number' && !Number.isFinite(doc[key]))) doc[key] = fallback
-  for (const key of ['fixtures', 'cues', 'automations', 'presets', 'cueLists', 'midiMappings', 'effects', 'livePages', 'favoriteProfileIds', 'fixtureProfiles', 'colorFavorites']) {
+  for (const key of ['fixtures', 'automations', 'presets', 'cueLists', 'midiMappings', 'effects', 'livePages', 'favoriteProfileIds', 'fixtureProfiles', 'colorFavorites', 'timelines']) {
     if (!Array.isArray(doc[key])) {
       if (doc[key] !== undefined) doc.migrationInvalidFields = { ...record(doc.migrationInvalidFields), [key]: doc[key] }
       doc[key] = []
@@ -162,7 +344,7 @@ export function migrateShow(raw: unknown, extraLibraryProfiles: FixtureProfile[]
         height: validLiveSize(object.height) ? object.height : size.height,
         style: styleFor(kind, record(object.style) as LiveObjectStyle | undefined, pageDefaults),
         ...(kind === 'frame' ? { frame: frameConfigFor(record(object.frame) as FrameConfig | undefined) } : {}),
-        ...(kind === 'cue' ? { sequenceIds: Array.isArray(object.sequenceIds) ? object.sequenceIds.filter((id): id is string => typeof id === 'string') : [], timing: { fadeInMs: 0, fadeOutMs: 0, delayMs: 0, curve: 'linear', ...record(object.timing) }, appearance: { color: '#47235a', releaseOthers: false, ...record(object.appearance) }, modifiers: { intensity: 100, speed: 100, size: 100, ...record(object.modifiers) }, priority: typeof object.priority === 'number' ? object.priority : 0 } : {})
+        ...(kind === 'cue' ? { sequenceIds: Array.isArray(object.sequenceIds) ? object.sequenceIds.filter((id): id is string => typeof id === 'string') : [], effectIds: Array.isArray(object.effectIds) ? object.effectIds.filter((id): id is string => typeof id === 'string') : [], timing: { fadeInMs: 0, fadeOutMs: 0, delayMs: 0, curve: 'linear', ...record(object.timing) }, appearance: { color: '#47235a', releaseOthers: false, ...record(object.appearance) }, modifiers: { intensity: 100, speed: 100, size: 100, ...record(object.modifiers) }, priority: typeof object.priority === 'number' ? object.priority : DEFAULT_CUE_PRIORITY } : {})
       }
     }
     return {
@@ -173,7 +355,7 @@ export function migrateShow(raw: unknown, extraLibraryProfiles: FixtureProfile[]
     }
   })
   if (record(doc.startup).mode !== 'restore' && record(doc.startup).mode !== 'none') doc.startup = { ...record(doc.startup), mode: 'none' }
-  doc.layout = { preview: true, palette: true, inspector: true, ...record(doc.layout) }
+  doc.layout = { preview: true, palette: true, inspector: true, shortcuts: true, timeline: true, ...record(doc.layout) }
   doc.preferences = { defaultFadeMs: 1000, pageFadeMs: 500, theme: 'dark', dmxProtocol: 'open-dmx-usb', ...record(doc.preferences) }
   if (!Array.isArray(doc.stageObjects)) doc.stageObjects = (Array.isArray(doc.previewTrusses) ? doc.previewTrusses : []).map((raw) => { const truss = record(raw); return { ...truss, kind: 'truss', trussShape: truss.shape, fill: 'none', opacity: 1 } })
   // Short names (LightKey Guide p.30): fixtures stored before schema v3
@@ -258,7 +440,175 @@ export function migrateShow(raw: unknown, extraLibraryProfiles: FixtureProfile[]
     const fixtures = doc.fixtures as Record<string, unknown>[]
     doc.fixtureGroups = [...new Set(fixtures.map((f) => typeof f.group === 'string' && f.group.trim() ? f.group.trim() : 'Ungrouped'))].map((name) => ({ id: `group:${encodeURIComponent(name)}`, name, parentId: null, fixtureIds: fixtures.filter((f) => (typeof f.group === 'string' && f.group.trim() ? f.group.trim() : 'Ungrouped') === name).map((f) => f.id) }))
   }
-  for (const key of ['cues', 'presets']) doc[key] = (doc[key] as unknown[]).map((raw) => ({ ...record(raw), fans: Array.isArray(record(raw).fans) ? record(raw).fans : [] }))
+  // Effect fixture membership (Jake, 27 Nov 2026): an empty fixtureIds
+  // used to mean "all fixtures"; it now means "no fixtures" — an
+  // effect with no fixtures runs on nothing — so an old effect (or
+  // saved template) with no list is expanded to every fixture in the
+  // show. Its behaviour is preserved exactly, and the members are now
+  // visible in the editor, where they can be added and removed.
+  {
+    const allFixtureIds = (doc.fixtures as Record<string, unknown>[]).map((f) => f.id as string)
+    for (const key of ['effects', 'effectTemplates'] as const) {
+      doc[key] = ((doc[key] as unknown[] | undefined) ?? []).map((raw) => {
+        const effect = record(raw)
+        return Array.isArray(effect.fixtureIds) && effect.fixtureIds.length === 0
+          ? { ...effect, fixtureIds: [...allFixtureIds] }
+          : effect
+      })
+    }
+  }
+  // Palette membership (Jake, 28 Nov 2026): effects loaded from an old
+  // show keep showing in the Preset Palette — the flag did not exist
+  // when they were created, so a missing flag means "in the palette".
+  // Newly created effects are false (addEffect defaults them out);
+  // saved templates are untouched — applying one creates a new effect,
+  // which stays out until added.
+  for (const raw of (doc.effects as unknown[])) {
+    const effect = record(raw)
+    if (effect.inPalette === undefined) effect.inPalette = true
+  }
+  for (const key of ['presets']) doc[key] = (doc[key] as unknown[]).map((raw) => ({ ...record(raw), fans: Array.isArray(record(raw).fans) ? record(raw).fans : [] }))
+  for (const rawPage of doc.livePages as unknown[]) {
+    const controls = record(rawPage).controls
+    for (const rawControl of Array.isArray(controls) ? controls : []) {
+      const control = record(rawControl)
+      const cue = record(control.cue)
+      if (control.cue) control.cue = { ...cue, fans: Array.isArray(cue.fans) ? cue.fans : [] }
+    }
+  }
+  for (const rawList of doc.cueLists as unknown[]) {
+    const steps = record(rawList).steps
+    for (const rawStep of Array.isArray(steps) ? steps : []) {
+      const step = record(rawStep)
+      const cue = record(step.cue)
+      if (step.cue) step.cue = { ...cue, fans: Array.isArray(cue.fans) ? cue.fans : [] }
+    }
+  }
+  // A cue's effect references heal like the button's own (Jake, 2 Dec
+  // 2026 — Timeline/Cue v2): an effect deleted from the project must
+  // not leave a dangling id in a button's, step's or marker's cue —
+  // the runtime would look it up and find nothing. ids that are not
+  // project effects are dropped; a non-array is reset to empty.
+  const effectIds = new Set((doc.effects as unknown[]).map((raw) => record(raw).id).filter((id): id is string => typeof id === 'string'))
+  const healCueEffects = (cue: Document) => { cue.effectIds = (Array.isArray(cue.effectIds) ? cue.effectIds : []).filter((id): id is string => typeof id === 'string' && effectIds.has(id)) }
+  for (const rawPage of doc.livePages as unknown[]) {
+    const controls = record(rawPage).controls
+    for (const rawControl of Array.isArray(controls) ? controls : []) {
+      const control = record(rawControl)
+      if (control.cue) healCueEffects(record(control.cue))
+    }
+  }
+  for (const rawList of doc.cueLists as unknown[]) {
+    const steps = record(rawList).steps
+    for (const rawStep of Array.isArray(steps) ? steps : []) {
+      const step = record(rawStep)
+      if (step.cue) healCueEffects(record(step.cue))
+    }
+  }
+  // Marker references heal like cue references (Jake, 2 Dec 2026 —
+  // Timeline v3: a marker is just references): a reference whose
+  // target no longer exists is dropped, and a marker left with no
+  // references is removed — it is only a pointer, nothing to trigger.
+  const presetIds = new Set((doc.presets as unknown[]).map((raw) => record(raw).id).filter((id): id is string => typeof id === 'string'))
+  // Sequences are normalised later in this function, so guard here.
+  const sequenceIds = new Set((Array.isArray(doc.sequences) ? doc.sequences : [] as unknown[]).map((raw) => record(raw).id).filter((id): id is string => typeof id === 'string'))
+  const buttonCues = new Set<string>()
+  for (const rawPage of doc.livePages as unknown[]) {
+    const controls = record(rawPage).controls
+    for (const rawControl of Array.isArray(controls) ? controls : []) {
+      const control = record(rawControl)
+      if (control.cue) buttonCues.add(`${String(control.id ?? '')}@${String(record(rawPage).id ?? '')}`)
+    }
+  }
+  const stepCues = new Set<string>()
+  for (const rawList of doc.cueLists as unknown[]) {
+    const steps = record(rawList).steps
+    for (const rawStep of Array.isArray(steps) ? steps : []) {
+      const step = record(rawStep)
+      if (step.cue) stepCues.add(`${String(step.id ?? '')}@${String(record(rawList).id ?? '')}`)
+    }
+  }
+  const refAlive = (ref: Record<string, unknown>): boolean => {
+    switch (ref.kind) {
+      case 'preset': return typeof ref.presetId === 'string' && presetIds.has(ref.presetId)
+      case 'effect': return typeof ref.effectId === 'string' && effectIds.has(ref.effectId)
+      case 'sequence': return typeof ref.sequenceId === 'string' && sequenceIds.has(ref.sequenceId)
+      case 'cue': return typeof ref.controlId === 'string' && typeof ref.pageId === 'string' && buttonCues.has(`${ref.controlId}@${ref.pageId}`)
+      case 'step': return typeof ref.stepId === 'string' && typeof ref.listId === 'string' && stepCues.has(`${ref.stepId}@${ref.listId}`)
+      default: return false
+    }
+  }
+  for (const rawSong of doc.timelines as unknown[]) {
+    const song = record(rawSong)
+    if (!Array.isArray(song.markers)) continue
+    song.markers = (song.markers as unknown[]).map((rawMarker) => {
+      const marker = record(rawMarker)
+      if (!Array.isArray(marker.refs)) return marker
+      return { ...marker, refs: (marker.refs as unknown[]).filter((raw) => refAlive(record(raw))) }
+    }).filter((rawMarker) => {
+      const marker = record(rawMarker)
+      return !Array.isArray(marker.refs) || (marker.refs as unknown[]).length > 0
+    })
+  }
+  // One cue per marker (Jake, 2 Dec 2026 — the marker inspector
+  // shows the cue's Get Info, never a second cue): a marker that
+  // mixes a cue / step reference with standalone preset / effect /
+  // sequence references hands those references to the cue — the
+  // refs that precede the cue reference go before the cue's own
+  // contents, the refs that follow it go after, so the fired look
+  // is unchanged — and the marker keeps only the cue reference. A
+  // marker with two cue references keeps the first; the other cue
+  // is untouched. A marker with no cue reference is unchanged.
+  for (const rawSong of doc.timelines as unknown[]) {
+    const song = record(rawSong)
+    if (!Array.isArray(song.markers)) continue
+    for (const rawMarker of song.markers as unknown[]) {
+      const marker = record(rawMarker)
+      if (!Array.isArray(marker.refs)) continue
+      const refs = marker.refs as unknown[]
+      // A marker holding only its cue reference is already clean —
+      // leave it (and its cue) completely untouched.
+      if (refs.length === 1) continue
+      const cueIndex = refs.findIndex((raw) => { const ref = record(raw); return ref.kind === 'cue' || ref.kind === 'step' })
+      if (cueIndex < 0) continue
+      const cueRef = record(refs[cueIndex])
+      let cueRecord: Record<string, unknown> | null = null
+      if (cueRef.kind === 'step') {
+        for (const rawList of doc.cueLists as unknown[]) {
+          const list = record(rawList)
+          if (list.id !== cueRef.listId || !Array.isArray(list.steps)) continue
+          for (const rawStep of list.steps as unknown[]) {
+            const step = record(rawStep)
+            if (step.id === cueRef.stepId && step.cue) cueRecord = record(step.cue)
+          }
+        }
+      } else {
+        for (const rawPage of doc.livePages as unknown[]) {
+          const page = record(rawPage)
+          if (page.id !== cueRef.pageId || !Array.isArray(page.controls)) continue
+          for (const rawControl of page.controls as unknown[]) {
+            const control = record(rawControl)
+            if (control.id === cueRef.controlId && control.cue) cueRecord = record(control.cue)
+          }
+        }
+      }
+      if (!cueRecord) continue
+      const before = refs.slice(0, cueIndex)
+      const after = refs.slice(cueIndex + 1)
+      const merge = (key: string, kind: string, idKey: string) => {
+        const ids = [
+          ...before.filter((raw) => record(raw).kind === kind).map((raw) => record(raw)[idKey]),
+          ...((cueRecord as Record<string, unknown>)[key] as unknown[] ?? []),
+          ...after.filter((raw) => record(raw).kind === kind).map((raw) => record(raw)[idKey])
+        ].filter((id): id is string => typeof id === 'string')
+        ;(cueRecord as Record<string, unknown>)[key] = [...new Set(ids)]
+      }
+      merge('presetIds', 'preset', 'presetId')
+      merge('sequenceIds', 'sequence', 'sequenceId')
+      merge('effectIds', 'effect', 'effectId')
+      marker.refs = [refs[cueIndex]]
+    }
+  }
   doc.midiMappings = (doc.midiMappings as unknown[]).map((raw) => {
     const mapping = record(raw)
     return { ...mapping, trigger: mapping.trigger ?? (mapping.targetType === 'master' && mapping.midiType === 'cc' ? 'value' : 'press') }

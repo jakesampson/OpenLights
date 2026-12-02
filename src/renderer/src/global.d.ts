@@ -1,4 +1,5 @@
 import type { DmxPortInfo, DmxStatus, SerialDmxProtocol } from '@shared/types'
+import type { NdiReceiveHealth } from '@shared/ndiAmbience'
 
 export {}
 
@@ -53,7 +54,15 @@ declare global {
       disconnectDmx: () => Promise<IpcResult & { status?: DmxStatus }>
       getDmxPorts: () => Promise<DmxPortInfo[]>
       setChannels: (values: Record<number, number>) => void
-      setTitleBarOverlay: (wizardOpen: boolean) => void
+      ndiVersion: () => Promise<{ available: boolean; version?: string; error?: string }>
+      ndiListSources: () => Promise<{ sources: import('@shared/ndiAmbience').NdiSourceInfo[]; error?: string }>
+      ndiStart: (source: import('@shared/ndiAmbience').NdiSourceInfo) => Promise<{ success: boolean; error?: string }>
+      ndiStop: () => Promise<{ success: boolean }>
+      onNdiRegions: (callback: (regions: import('@shared/ndiAmbience').NdiRegionColour[], at: number) => void) => () => void
+      onNdiReceiveStatus: (callback: (status: NdiReceiveHealth) => void) => () => void
+      onNdiFrame: (callback: (dataUrl: string) => void) => () => void
+      onNdiStatus: (callback: (status: { state: 'ready' | 'receiving' | 'stopped' | 'error'; message?: string; source?: import('@shared/ndiAmbience').NdiSourceInfo }) => void) => () => void
+      setTitleBarOverlay: (mode: 'main' | 'wizard' | 'welcome') => void
       closeWindow: () => void
       onMenuCommand: (callback: (command: string) => void) => () => void
       onAppQuitting: (callback: () => void) => () => void

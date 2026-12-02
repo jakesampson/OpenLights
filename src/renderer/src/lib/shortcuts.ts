@@ -35,10 +35,23 @@ export const SHORTCUTS: ShortcutBinding[] = [
   // Show overridden properties (Guide ch.11, p.116: Fixture > Show
   // Properties, Cmd-P) — the Overrides toggle in the header.
   { key: 'Ctrl+P', label: 'Show overridden properties', command: 'showOverrides', code: 'p', ctrl: true },
+  // Settings (LightKey: LightKey > Settings…, Command-Comma — Guide
+  // ch.4, "Choose what happens when you close a project"). Ctrl on
+  // Windows, Cmd on Mac — `ctrl` matches either, as elsewhere here.
+  { key: 'Ctrl+,', label: 'Settings', command: 'settings', code: ',', ctrl: true },
   { key: 'Ctrl+Shift+H', label: 'Highlight mode', command: 'highlight', code: 'h', ctrl: true, shift: true },
   { key: 'Ctrl+Shift+Alt+P', label: 'Beam Direction…', command: 'beamDirection', code: 'p', ctrl: true, shift: true, alt: true },
   // Group (Guide p.35): Layout > Group, Control-click → Group — Command-Option-G on Mac (ctrl matches Cmd there).
   { key: 'Ctrl+Alt+G', label: 'Group', command: 'group', code: 'g', ctrl: true, alt: true },
+  // Select All / Deselect All (Guide pp.53, 72: Edit > Select All,
+  // Cmd-A; Deselect All, Cmd-Shift-A). matchShortcut skips text fields,
+  // so Cmd-A still selects text while typing.
+  { key: 'Ctrl+A', label: 'Select all', command: 'selectAll', code: 'a', ctrl: true },
+  { key: 'Ctrl+Shift+A', label: 'Deselect all', command: 'deselectAll', code: 'a', ctrl: true, shift: true },
+  // Beam Color… (Guide p.61) and Fixture Options… (Guide p.62):
+  // Cmd-Shift-Option-C / -F on Mac (ctrl matches Cmd there).
+  { key: 'Ctrl+Shift+Alt+C', label: 'Beam Color…', command: 'beamColor', code: 'c', ctrl: true, shift: true, alt: true },
+  { key: 'Ctrl+Shift+Alt+F', label: 'Fixture Options…', command: 'fixtureOptions', code: 'f', ctrl: true, shift: true, alt: true },
   { key: 'F11', label: 'Full screen', command: 'fullscreen', code: 'f11' },
   { key: 'B', label: 'Blackout', command: 'blackout', code: 'b' },
   { key: 'Space', label: 'Go / play automation', command: 'go', code: ' ' },
@@ -86,15 +99,23 @@ export const PALETTE_SHORTCUTS: ShortcutRow[] = [
  * identical rows). Every list this builds has unique (section, key,
  * label) triples by construction.
  */
-export function buildShortcutsList(options: { tab: string; liveEditing: boolean; editingPreset: boolean; editingEffect?: boolean }): ShortcutRow[] {
+export function buildShortcutsList(options: { tab: string; liveEditing: boolean; editingPreset: boolean; editingEffect?: boolean; liveAlignmentOff?: boolean }): ShortcutRow[] {
   const rows: ShortcutRow[] = []
   if (options.editingPreset) rows.push({ key: 'esc', label: 'Cancel preset edit', section: 'preset' })
   // While an effect is being edited LightKey shows "esc End editing"
   // (Jake's screenshots, 9.31.29 pm) — Escape ends the edit (App.tsx).
   if (options.editingEffect) rows.push({ key: 'esc', label: 'End editing', section: 'effect' })
   if (options.tab === 'Live' && options.liveEditing) {
+    // Video 2's Shortcuts panel in Edit Mode: arrows = Nudge, A =
+    // Disable alignment. B is NOT listed here — in this app B is
+    // Blackout, so it is not the horizontal-drag key (see the
+    // LiveWorkspace A-key note); the Live rows (arrows = Select
+    // fixtures, A–Z = Select by name, B = Set beat) are likewise not
+    // built: arrows are Next/Previous cue and A–Z type-ahead selection
+    // is a large feature, both parked, not silently renamed.
     rows.push(
       { key: '↑ ← ↓ →', label: 'Nudge', section: 'live-edit' },
+      { key: 'A', label: options.liveAlignmentOff ? 'Enable alignment' : 'Disable alignment', section: 'live-edit' },
       { key: 'esc', label: 'Clear selection', section: 'live-edit' }
     )
     return rows

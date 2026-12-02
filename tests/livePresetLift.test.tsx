@@ -69,12 +69,11 @@ function seedShow() {
   const s = () => useShowStore.getState()
   s().setShow(migrateShow({
     fixtures: FIXTURES,
-    cues: [],
     fixtureGroups: [],
     presets: [RED, FULL],
     livePages: [{ id: 'page1', name: 'Page', fadeMs: 0, controls: [
-      { id: 'pad-red', name: 'Red', type: 'toggle', presetIds: ['red'] },
-      { id: 'pad-full', name: 'Full On', type: 'toggle', presetIds: ['full'] }
+      { id: 'pad-red', name: 'Red', type: 'push', presetIds: ['red'] },
+      { id: 'pad-full', name: 'Full On', type: 'push', presetIds: ['full'] }
     ] }]
   } as unknown as ShowDef))
   act(() => {
@@ -86,7 +85,7 @@ function seedShow() {
       liveActivationOrder: {},
       liveActivationCounter: 0,
       manualOverrides: {},
-      activeCueId: null,
+      activeCueRef: null,
       activeLivePageId: 'page1'
     })
   })
@@ -97,7 +96,7 @@ beforeEach(() => {
   Element.prototype.releasePointerCapture = () => {}
   frames.clear()
   const state = useShowStore.getState()
-  state.setShow(migrateShow({ fixtures: [], cues: [] } as unknown as ShowDef))
+  state.setShow(migrateShow({ fixtures: [] } as unknown as ShowDef))
   state.exitSetupWizard()
   state.setWelcomeOpen(false)
   state.setNewProjectDialogOpen(false)
@@ -120,6 +119,18 @@ const qBlue = () => frame()[21]
 const pRed = () => frame()[1]
 const pIntensity = () => frame()[0]
 const pBlue = () => frame()[3]
+
+/** Run every pending animation frame to the end of the fade — the base
+ *  look now fades over the global Default fade instead of snapping
+ *  (Jake, 24 Nov 2026), so a test asserting the settled look must let
+ *  the fade land first. */
+function finishFade() {
+  const t = performance.now() + 5000
+  let guard = 0
+  while (frames.size && guard++ < 10) {
+    for (const [id, cb] of [...frames]) { frames.delete(id); cb(t) }
+  }
+}
 
 describe('Live pads lift palette presets (whole App)', () => {
   it('A1: palette Red + Live Full On pad gives red at full', () => {
@@ -197,6 +208,9 @@ describe('Live pads lift palette presets (whole App)', () => {
     renderInRoot(<App />)
     const s = () => useShowStore.getState()
     act(() => { s().togglePreset('full') })
+    // The blue comes from the base look, which fades in over the
+    // global Default fade (Jake, 24 Nov 2026).
+    finishFade()
     expect(qBlue()).toBe(255)
     expect(qRed()).toBe(0)
     expect(pBlue()).toBe(255)

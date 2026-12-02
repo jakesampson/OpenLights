@@ -30,8 +30,8 @@ function makePage(): LivePage {
     id: 'page',
     name: 'Page',
     controls: [
-      { id: 'c1', name: 'One', type: 'toggle', presetIds: [], x: 20, y: 20 },
-      { id: 'c2', name: 'Two', type: 'flash', presetIds: [], x: 220, y: 20 }
+      { id: 'c1', name: 'One', type: 'push', presetIds: [], x: 20, y: 20 },
+      { id: 'c2', name: 'Two', type: 'push', behavior: 'flash', presetIds: [], x: 220, y: 20 }
     ],
     cueListWidgets: [{ id: 'w1', cueListId: 'list', x: 20, y: 120 }],
     annotations: [{ id: 'a1', type: 'frame', text: 'Frame', x: 300, y: 200, width: 200, height: 100 }]
@@ -97,10 +97,12 @@ describe('live page multi-object logic (7.5)', () => {
     const clip = copyObjects(page, [cue('c1'), { type: 'list', id: 'w1' }])
     let n = 0
     const { page: next, refs } = pasteObjects(page, clip, () => `new-${++n}`, 10, 10)
-    expect(refs.map((r) => r.id)).toEqual(['new-1', 'new-2'])
+    // One cuelist widget per page (Jake, 27 Nov 2026): the page already
+    // has w1, so the pasted widget is dropped — only the button lands.
+    expect(refs.map((r) => r.id)).toEqual(['new-1'])
     expect(next.controls.map((c) => c.id)).toEqual(['c1', 'c2', 'new-1'])
     expect(next.controls[2]).toMatchObject({ x: 30, y: 30 })
-    expect(next.cueListWidgets!.map((w) => w.id)).toEqual(['w1', 'new-2'])
+    expect(next.cueListWidgets!.map((w) => w.id)).toEqual(['w1'])
     expect(page.controls).toHaveLength(2)
   })
 
@@ -135,8 +137,13 @@ describe('live page object resize and rename (7.6)', () => {
 
   it('resizes cue-list widgets and annotations through the same helper', () => {
     const page = makePage()
-    expect(resizeObject(page, { type: 'list', id: 'w1' }, 300, 250).cueListWidgets![0]).toMatchObject({ width: 300, height: 250 })
+    expect(resizeObject(page, { type: 'list', id: 'w1' }, 700, 250).cueListWidgets![0]).toMatchObject({ width: 700, height: 250 })
     expect(resizeObject(page, { type: 'annotation', id: 'a1' }, 500, 400).annotations![0]).toMatchObject({ width: 500, height: 400 })
+  })
+
+  it('clamps a cue-list widget to LightKey\'s 600x180 minimum (Jake, 28 Nov 2026)', () => {
+    const page = makePage()
+    expect(resizeObject(page, { type: 'list', id: 'w1' }, 300, 100).cueListWidgets![0]).toMatchObject({ width: 600, height: 180 })
   })
 
   it('reports an object\'s current size, falling back to defaults', () => {
@@ -162,9 +169,9 @@ describe('attaching page objects (7.7)', () => {
     id: 'page',
     name: 'Page',
     controls: [
-      { id: 'c1', name: 'One', type: 'toggle', presetIds: [], x: 50, y: 250, attachedTo: 'a1' },
-      { id: 'c2', name: 'Two', type: 'flash', presetIds: [], x: 70, y: 260, attachedTo: 'c1' },
-      { id: 'c3', name: 'Three', type: 'toggle', presetIds: [], x: 600, y: 20 }
+      { id: 'c1', name: 'One', type: 'push', presetIds: [], x: 50, y: 250, attachedTo: 'a1' },
+      { id: 'c2', name: 'Two', type: 'push', behavior: 'flash', presetIds: [], x: 70, y: 260, attachedTo: 'c1' },
+      { id: 'c3', name: 'Three', type: 'push', presetIds: [], x: 600, y: 20 }
     ],
     cueListWidgets: [{ id: 'w1', cueListId: 'list', x: 20, y: 120 }],
     annotations: [{ id: 'a1', type: 'frame', text: 'Frame', x: 300, y: 200, width: 200, height: 100 }]
@@ -247,5 +254,54 @@ describe('live object text styles (7.8)', () => {
 
     const frame = setObjectStyle(page, { type: 'annotation', id: 'a1' }, { italic: true })
     expect(frame.annotations![0].style).toEqual({ ...DEFAULT_OBJECT_STYLES.frame, italic: true })
+  })
+})
+
+describe('one cuelist widget per page (Jake, 27 Nov 2026 — cuelist as a canvas widget, LightKey: a page can\'t contain more than one cuelist)', () => {
+  const widgetClipboard = () => ({
+    controls: [],
+    widgets: [{ id: 'w2', cueListId: 'list', x: 100, y: 100 }],
+    annotations: []
+  })
+
+  it('pasting a widget onto a page that already has one drops it', () => {
+    const page = makePage()
+    const pasted = pasteObjects(page, widgetClipboard(), () => 'new-id')
+    expect(pasted.page.cueListWidgets).toHaveLength(1)
+    expect(pasted.page.cueListWidgets![0].id).toBe('w1')
+    expect(pasted.refs).toEqual([])
+  })
+
+  it('pasting a widget onto a page with none keeps exactly one, even from a clipboard with two', () => {
+    const page = makePage()
+    page.cueListWidgets = []
+    const clipboard = {
+      controls: [],
+      widgets: [
+        { id: 'w2', cueListId: 'list', x: 100, y: 100 },
+        { id: 'w3', cueListId: 'list', x: 200, y: 100 }
+      ],
+      annotations: []
+    }
+    const pasted = pasteObjects(page, clipboard, () => 'new-id')
+    expect(pasted.page.cueListWidgets).toHaveLength(1)
+    expect(pasted.refs).toHaveLength(1)
+    expect(pasted.refs[0]).toEqual({ type: 'list', id: 'new-id' })
+  })
+
+  it('duplicating a widget on its own page does not create a second one', () => {
+    const page = makePage()
+    const duplicated = duplicateObjects(page, [{ type: 'list', id: 'w1' }], () => 'new-id')
+    expect(duplicated.page.cueListWidgets).toHaveLength(1)
+    expect(duplicated.page.cueListWidgets![0].id).toBe('w1')
+    expect(duplicated.refs).toEqual([])
+  })
+
+  it('pasting buttons still works when the widget is dropped', () => {
+    const page = makePage()
+    const clipboard = { controls: [{ id: 'c9', name: 'Nine', type: 'push', presetIds: [], x: 0, y: 0 }], widgets: [{ id: 'w2', cueListId: 'list', x: 100, y: 100 }], annotations: [] }
+    const pasted = pasteObjects(page, clipboard as never, () => 'new-id')
+    expect(pasted.page.controls.map((c) => c.id)).toContain('new-id')
+    expect(pasted.page.cueListWidgets).toHaveLength(1)
   })
 })

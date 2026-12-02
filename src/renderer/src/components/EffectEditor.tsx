@@ -7,6 +7,7 @@ import type {
   EffectFixtureOrder,
   EffectSample,
   EffectWaveform,
+  FixtureDef,
   MovementPathDef,
   PatternEffect
 } from '@shared/types'
@@ -14,12 +15,27 @@ import { useShowStore } from '../stores/showStore'
 import { defaultSamples, isColorAttribute, normalizedPatternSamples } from '../lib/patternRuntime'
 import { colorModelComponents, defaultCurvePoints, evaluateCurve, extraColorComponents, waveformPoints } from '../lib/curveEffects'
 import { BUILTIN_MOVEMENT_PATHS, builtinMovementPathPoints, pathPointAt, resolveMovementPath } from '../lib/movementRuntime'
+import {
+  CHART_READOUT_OVERLAP,
+  CHART_READOUT_PANEL_W,
+  chartOffsetToNormalized,
+  chartOverlayLayout,
+  chartPanDelta,
+  cmdDragTiltSign,
+  formatPanTiltDegrees,
+  nearestSegmentMidpoint,
+  normalizedToChartOffset,
+  samplePathPoints
+} from '../lib/movementChart'
 import { movementPoint } from '../lib/movementEffects'
+import { useClampedMenuPosition } from '../lib/menuPosition'
 import { effectableProperties } from '../lib/availableProperties'
 import {
   EFFECT_TEMPLATE_SECTIONS,
   createEffectFromTemplate,
   defaultCurveComponents,
+  defaultEffectDurationMs,
+  findLightKeyTemplate,
   type LightKeyTemplate
 } from '../lib/effectTemplates'
 import { getEffectTime } from '../lib/output'
@@ -252,6 +268,10 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
   const duplicateEffectTemplate = useShowStore((s) => s.duplicateEffectTemplate)
   const deleteEffectTemplate = useShowStore((s) => s.deleteEffectTemplate)
   const setEditingEffectId = useShowStore((s) => s.setEditingEffectId)
+  const previewEffectTemplateId = useShowStore((s) => s.previewEffectTemplateId)
+  const setPreviewEffect = useShowStore((s) => s.setPreviewEffect)
+  const setEffectInPalette = useShowStore((s) => s.setEffectInPalette)
+  const paletteEffectSaveRequest = useShowStore((s) => s.paletteEffectSaveRequest)
   const [query, setQuery] = useState('')
   const [mode, setMode] = useState<'templates' | 'template-editor'>('templates')
   const [hoveredId, setHoveredId] = useState<string | null>(null)
@@ -269,6 +289,20 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     window.addEventListener('pointerdown', close)
     return () => window.removeEventListener('pointerdown', close)
   }, [templateMenu])
+  // Right-click menu on a built-in template tile (Jake, 2 Dec 2026):
+  // a tile click only previews (transient), so saving it to the palette
+  // has to create the project effect first — the menu does both in one
+  // action. Same outside-click close as the template menu.
+  const [tileMenu, setTileMenu] = useState<{ x: number; y: number; id: string } | null>(null)
+  const tileMenuRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!tileMenu) return
+    const close = (event: PointerEvent) => {
+      if (tileMenuRef.current && !tileMenuRef.current.contains(event.target as Node)) setTileMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    return () => window.removeEventListener('pointerdown', close)
+  }, [tileMenu])
   /** An effect already controls this property — LightKey asks Replace or Overlay (p.152). */
   const [conflict, setConflict] = useState<{ apply: () => void; existing: EffectDef } | null>(null)
   // The template editor opens on the property the wand menu picked.
@@ -279,6 +313,13 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     () => (show?.fixtures ?? []).filter((f) => selectedFixtureIds.includes(f.id)),
     [show?.fixtures, selectedFixtureIds]
   )
+  // Fixtures a new effect is created for (Jake, 27 Nov 2026): an empty
+  // fixtureIds now means "no fixtures", so creating with nothing
+  // selected must spell out all fixtures — the old "no selection =
+  // all" behaviour — instead of minting a dead effect.
+  const targetFixtureIds = selectedFixtureIds.length > 0
+    ? [...selectedFixtureIds]
+    : (show?.fixtures ?? []).map((f) => f.id)
   const effectable = useMemo(
     () => new Set(effectableProperties(fixtures).map((p) => p.attribute)),
     [fixtures]
@@ -320,12 +361,19 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     sectionRefs.current.get(attribute)?.scrollIntoView?.({ block: 'start' })
   }, [attribute, mode])
 
+  // The preview belongs to the selection it was started on; selecting
+  // different fixtures stops it rather than previewing on the old ones.
+  useEffect(() => {
+    if (previewEffectTemplateId) setPreviewEffect(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedFixtureIds])
+
   if (!attribute) return null
   const label = attributeLabel(attribute)
 
   const existingFor = (property: string) =>
     effects.find(
-      (e) => e.enabled && e.attribute === property && (e.fixtureIds.length === 0 || e.fixtureIds.some((id) => selectedFixtureIds.includes(id)))
+      (e) => e.enabled && e.attribute === property && e.fixtureIds.some((id) => selectedFixtureIds.includes(id))
     )
 
   const openEditor = (id: string) => {
@@ -333,9 +381,25 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     setEditingEffectId(id)
   }
 
+  // Clicking a template tile previews it live on the selected fixtures
+  // (Jake, 25 Nov 2026): the effect runs in the Preview without being
+  // added or stored. Clicking the same tile again stops it; clicking
+  // another tile switches to that template. Only the Add button applies
+  // it. The preview effect is session-only (store, never in the show),
+  // so it can never be captured into a cue or survive a reload.
+  const togglePreview = (template: LightKeyTemplate) => {
+    if (previewEffectTemplateId === template.id) { setPreviewEffect(null); return }
+    setPreviewEffect({ ...createEffectFromTemplate(template, targetFixtureIds), enabled: true }, template.id)
+  }
+  const toggleProjectPreview = (template: EffectDef) => {
+    if (previewEffectTemplateId === template.id) { setPreviewEffect(null); return }
+    setPreviewEffect({ ...structuredClone(template), id: crypto.randomUUID(), fixtureIds: [...targetFixtureIds], enabled: true }, template.id)
+  }
+
   const addBuiltIn = (template: LightKeyTemplate) => {
+    setPreviewEffect(null)
     const run = () => {
-      const effect = createEffectFromTemplate(template, selectedFixtureIds)
+      const effect = createEffectFromTemplate(template, targetFixtureIds)
       addEffect(effect)
       openEditor(effect.id)
     }
@@ -347,9 +411,68 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     run()
   }
 
+  // Right-click save on a built-in tile (Jake, 2 Dec 2026): a tile
+  // click only previews, so the save creates the project effect from
+  // the template first, then puts it in the palette — one action, no
+  // extra steps. Same Replace/Overlay conflict flow as Add: a second
+  // enabled effect on the same property asks first instead of
+  // silently stacking on top of the one already running.
+  const saveTileToPalette = (template: LightKeyTemplate) => {
+    setTileMenu(null)
+    setPreviewEffect(null)
+    const run = () => {
+      addEffect({ ...createEffectFromTemplate(template, targetFixtureIds), inPalette: true })
+    }
+    const clash = existingFor(template.property)
+    if (clash && !conflict) {
+      setConflict({ apply: run, existing: clash })
+      return
+    }
+    run()
+  }
+
+  // Right-click save on a saved template (Jake, 2 Dec 2026): applying
+  // a template creates the project effect, then it goes in the palette
+  // — one action. Same conflict flow as Apply.
+  const saveProjectTemplateToPalette = (id: string) => {
+    setTemplateMenu(null)
+    setPreviewEffect(null)
+    const template = projectTemplates.find((t) => t.id === id)
+    if (!template) return
+    const run = () => {
+      const newId = applyEffectTemplate(id)
+      if (newId) setEffectInPalette(newId, true)
+    }
+    const clash = existingFor(template.attribute)
+    if (clash && !conflict) {
+      setConflict({ apply: run, existing: clash })
+      return
+    }
+    run()
+  }
+
+  // The preset palette's right-click save (Jake, 2 Dec 2026): the
+  // palette menu only asks — the save itself runs here, through the same
+  // tile-save paths (and their Replace/Overlay conflict flow) as
+  // right-clicking the tile. A previewing tile is session-only, so
+  // saving it creates the project effect first, exactly like the tile
+  // save. The ref guard keeps a remount from saving twice for one ask:
+  // the request counter only ever moves forward.
+  const lastPaletteSaveRef = useRef(paletteEffectSaveRequest)
+  useEffect(() => {
+    if (paletteEffectSaveRequest <= lastPaletteSaveRef.current) return
+    lastPaletteSaveRef.current = paletteEffectSaveRequest
+    if (!previewEffectTemplateId) return
+    const builtin = findLightKeyTemplate(previewEffectTemplateId)
+    if (builtin) saveTileToPalette(builtin)
+    else saveProjectTemplateToPalette(previewEffectTemplateId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paletteEffectSaveRequest])
+
   const addProjectTemplate = (id: string) => {
     const template = projectTemplates.find((t) => t.id === id)
     if (!template) return
+    setPreviewEffect(null)
     const run = () => {
       const newId = applyEffectTemplate(id)
       if (newId) openEditor(newId)
@@ -369,6 +492,7 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
   const editProjectTemplate = (id: string) => {
     const template = projectTemplates.find((t) => t.id === id)
     if (!template) return
+    setPreviewEffect(null)
     const run = () => {
       const newId = startEditingEffectTemplate(id)
       if (newId) openEditor(newId)
@@ -391,7 +515,7 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     const base: EffectDef = {
       id: newEffectId(),
       name: `${attributeLabel(templateProperty)} Effect`,
-      fixtureIds: [...selectedFixtureIds],
+      fixtureIds: [...targetFixtureIds],
       attribute: templateProperty,
       waveform: 'sine',
       speed: 1,
@@ -401,7 +525,7 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
       phaseSpread: 0,
       enabled: true,
       kind: templateKind,
-      durationMs: 2000,
+      durationMs: defaultEffectDurationMs(templateProperty),
       timingMode: 'fixed'
     }
     if (templateKind === 'pattern') {
@@ -414,6 +538,7 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
   }
 
   const addCustomEffect = () => {
+    setPreviewEffect(null)
     const run = () => {
       const effect = createCustomEffect()
       addEffect(effect)
@@ -469,7 +594,7 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     <button
       type="button"
       className="shrink-0 rounded-full border border-line bg-panel2 px-3 py-1 text-xs font-medium"
-      onClick={() => setMode('template-editor')}
+      onClick={() => { setPreviewEffect(null); setMode('template-editor') }}
     >
       Custom Effect
     </button>
@@ -583,33 +708,82 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     .filter((section) => section.templates.length > 0)
   const visibleProject = projectTemplates.filter((t) => matches(t.name))
 
+  // Clicking a tile previews the template live on the selected fixtures
+  // (Jake, 25 Nov 2026); only the Add pill applies it. The tile is a
+  // div, not a button, because the Add pill is its own button inside
+  // it — a button inside a button is invalid HTML.
   const tile = (template: LightKeyTemplate) => {
     const grayed = !effectable.has(template.property)
+    const previewing = previewEffectTemplateId === template.id
     return (
-      <button
+      <div
         key={template.id}
-        type="button"
-        disabled={grayed}
-        aria-label={`${template.name} template`}
-        className="relative flex min-w-0 items-center gap-2 rounded-lg border border-line bg-panel2 px-2 py-2 text-left text-xs hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-40"
+        data-template-tile
+        role="button"
+        tabIndex={grayed ? -1 : 0}
+        aria-disabled={grayed}
+        aria-label={`${template.name} template${previewing ? ' (previewing)' : ''}`}
+        className={`relative flex min-w-0 cursor-pointer items-center gap-2 rounded-lg border px-2 py-2 text-left text-xs ${grayed ? 'cursor-not-allowed border-line bg-panel2 opacity-40' : previewing ? 'border-[var(--accent)] bg-panel2' : 'border-line bg-panel2 hover:border-[var(--accent)]'}`}
         onMouseEnter={() => setHoveredId(template.id)}
         onMouseLeave={() => setHoveredId((current) => (current === template.id ? null : current))}
         onFocus={() => setHoveredId(template.id)}
-        onBlur={() => setHoveredId((current) => (current === template.id ? null : current))}
-        onClick={() => addBuiltIn(template)}
+        onBlur={(event) => {
+          // Clicking the Add pill moves focus from the tile to the pill
+          // inside it — that must not hide the pill mid-click (the
+          // mousedown focuses the pill, the tile blurs, the pill
+          // unmounts, and the mouseup lands on the Previewing chip
+          // instead, so no click ever fires). Only clear when focus
+          // leaves the tile entirely.
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+          setHoveredId((current) => (current === template.id ? null : current))
+        }}
+        onClick={() => { if (!grayed) togglePreview(template) }}
+        onContextMenu={(event) => {
+          // Right-click save (Jake, 2 Dec 2026): a tile click only
+          // previews, so the palette save lives on right-click. A
+          // greyed tile (not effectable for the selection) offers
+          // nothing — there is no effect to save.
+          if (grayed) return
+          event.preventDefault(); event.stopPropagation()
+          setTileMenu({ x: event.clientX, y: event.clientY, id: template.id })
+        }}
+        onKeyDown={(event) => {
+          if (grayed || event.repeat || (event.key !== 'Enter' && event.key !== ' ')) return
+          event.preventDefault()
+          togglePreview(template)
+        }}
       >
         <TemplateIcon template={template} />
         <span className="min-w-0 flex-1 truncate font-medium">{template.name}</span>
         {template.beat && <span className="shrink-0 text-dim" title="Beat-controlled"><BeatGlyph /></span>}
-        {hoveredId === template.id && !grayed && (
-          <span className="absolute right-2 rounded bg-[#22c55e] px-2 py-0.5 text-xs font-semibold text-white">Add</span>
+        {previewing && hoveredId !== template.id && !grayed && (
+          <span className="absolute right-2 rounded bg-[var(--accent)] px-2 py-0.5 text-xs font-semibold text-white">Previewing</span>
         )}
-      </button>
+        {hoveredId === template.id && !grayed && (
+          <button
+            type="button"
+            aria-label={`Add ${template.name}`}
+            onClick={(event) => { event.stopPropagation(); addBuiltIn(template) }}
+            className="absolute right-2 rounded bg-[#22c55e] px-2 py-0.5 text-xs font-semibold text-white"
+          >
+            Add
+          </button>
+        )}
+      </div>
     )
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 overflow-y-auto p-2" data-testid="effects-chooser">
+    <div
+      className="flex h-full min-h-0 flex-col gap-2 overflow-y-auto p-2"
+      data-testid="effects-chooser"
+      onPointerDown={(event) => {
+        // Clicking blank space in the chooser stops a running template
+        // preview (like the preset palette's blank-space clear); clicks
+        // on tiles, buttons or the search field leave it running.
+        if (!(event.target as HTMLElement).closest('button, input, [data-template-tile], [role="button"], a')) setPreviewEffect(null)
+      }}
+    >
       {chooserHeader}
       {conflictAlert}
       {visibleSections.map((section) => (
@@ -637,10 +811,12 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
             {visibleProject.map((template) => {
               const beingEdited = editingEffectTemplateId === template.id
               const renaming = renamingTemplate?.id === template.id
+              const previewing = previewEffectTemplateId === template.id
               return (
                 <div
                   key={template.id}
-                  className={`relative flex min-w-0 items-center gap-2 rounded-lg border px-2 py-2 text-left text-xs ${beingEdited ? 'border-yellow-400 bg-yellow-400/15' : 'border-line bg-panel2 hover:border-[var(--accent)]'}`}
+                  data-template-tile
+                  className={`relative flex min-w-0 items-center gap-2 rounded-lg border px-2 py-2 text-left text-xs ${beingEdited ? 'border-yellow-400 bg-yellow-400/15' : previewing ? 'border-[var(--accent)] bg-panel2' : 'border-line bg-panel2 hover:border-[var(--accent)]'}`}
                   onMouseEnter={() => setHoveredId(template.id)}
                   onMouseLeave={() => setHoveredId((current) => (current === template.id ? null : current))}
                   onContextMenu={(event) => {
@@ -650,9 +826,9 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
                 >
                   <button
                     type="button"
-                    aria-label={`${template.name} template`}
+                    aria-label={`${template.name} template${previewing ? ' (previewing)' : ''}`}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                    onClick={() => addProjectTemplate(template.id)}
+                    onClick={() => toggleProjectPreview(template)}
                   >
                     {renaming ? (
                       <input
@@ -677,7 +853,12 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
                   {/* Hovering a saved template shows a yellow Edit button
                       (LightKey Guide ch.9, p.128); while it is being
                       edited the row shows a yellow Update button instead
-                      (Jake's 10.40.51 pm screenshot). */}
+                      (Jake's 10.40.51 pm screenshot). Clicking the row
+                      previews the template (Jake, 25 Nov 2026); the green
+                      Add button applies it. */}
+                  {previewing && hoveredId !== template.id && !renaming && !beingEdited && (
+                    <span className="absolute right-2 rounded bg-[var(--accent)] px-2 py-0.5 text-xs font-semibold text-white">Previewing</span>
+                  )}
                   {beingEdited ? (
                     <button
                       type="button"
@@ -688,14 +869,24 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
                       Update
                     </button>
                   ) : hoveredId === template.id && !renaming && (
-                    <button
-                      type="button"
-                      aria-label={`Edit ${template.name}`}
-                      className="absolute right-2 shrink-0 rounded bg-yellow-400 px-2 py-0.5 text-xs font-semibold text-black"
-                      onClick={() => editProjectTemplate(template.id)}
-                    >
-                      Edit
-                    </button>
+                    <span className="absolute right-2 flex gap-1">
+                      <button
+                        type="button"
+                        aria-label={`Add ${template.name}`}
+                        className="shrink-0 rounded bg-[#22c55e] px-2 py-0.5 text-xs font-semibold text-white"
+                        onClick={() => addProjectTemplate(template.id)}
+                      >
+                        Add
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Edit ${template.name}`}
+                        className="shrink-0 rounded bg-yellow-400 px-2 py-0.5 text-xs font-semibold text-black"
+                        onClick={() => editProjectTemplate(template.id)}
+                      >
+                        Edit
+                      </button>
+                    </span>
                   )}
                 </div>
               )
@@ -721,6 +912,8 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
           } else if (action === 'duplicate') duplicateEffectTemplate(id)
           else if (action === 'delete') {
             if (template && confirm(`Delete template “${template.name}”?`)) deleteEffectTemplate(id)
+          } else if (action === 'add-to-palette') {
+            saveProjectTemplateToPalette(id)
           } else if (action === 'new-preset' || action === 'new-preset-snapshot' || action === 'new-group' || action === 'new-sequence') {
             // The palette owns the composer; ask it to open (same event
             // shape the palette's own menu uses internally).
@@ -728,12 +921,27 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
           }
         }}
       />}
+      {tileMenu && (() => {
+        const template = [...visibleSections.flatMap((s) => s.templates)].find((t) => t.id === tileMenu.id)
+        if (!template) return null
+        return (
+          <TileContextMenu
+            x={tileMenu.x}
+            y={tileMenu.y}
+            templateName={template.name}
+            menuRef={tileMenuRef}
+            onClose={() => setTileMenu(null)}
+            onAddToPalette={() => saveTileToPalette(template)}
+          />
+        )
+      })()}
     </div>
   )
 }
 
 type EffectTemplateMenuAction =
   | 'apply' | 'edit' | 'rename' | 'duplicate' | 'delete'
+  | 'add-to-palette'
   | 'new-preset' | 'new-preset-snapshot' | 'new-group' | 'new-sequence'
 
 // Right-click menu on a saved effect template, modelled on LightKey's
@@ -755,17 +963,10 @@ function EffectTemplateContextMenu({ x, y, templateId, templateName, menuRef, on
 }) {
   // The chooser lives in the bottom panel, so a menu opened at the
   // click point can run off the bottom of the window (its lower items
-  // then can't be clicked). Clamp it into the viewport after mount.
-  const [pos, setPos] = useState({ left: x, top: y })
-  useLayoutEffect(() => {
-    const el = menuRef.current
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    setPos({
-      left: Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)),
-      top: Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))
-    })
-  }, [x, y, menuRef])
+  // then can't be clicked). Clamp it into the viewport after mount
+  // (shared helper in lib/menuPosition — the same clamp every other
+  // menu uses).
+  const pos = useClampedMenuPosition(x, y, menuRef)
   const item = (action: EffectTemplateMenuAction, label: string) => (
     <button key={action} type="button" role="menuitem"
       className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2"
@@ -776,6 +977,8 @@ function EffectTemplateContextMenu({ x, y, templateId, templateName, menuRef, on
       {item('apply', 'Apply')}
       {item('edit', 'Edit')}
       <div className="my-1 border-t border-line" />
+      {item('add-to-palette', 'Add to Preset Palette')}
+      <div className="my-1 border-t border-line" />
       {item('rename', 'Rename')}
       {item('duplicate', 'Duplicate')}
       {item('delete', 'Delete')}
@@ -784,6 +987,26 @@ function EffectTemplateContextMenu({ x, y, templateId, templateName, menuRef, on
       {item('new-preset-snapshot', 'New Preset With Snapshot')}
       {item('new-group', 'New Group')}
       {item('new-sequence', 'New Sequence')}
+      <div className="my-1 border-t border-line" />
+      <button type="button" role="menuitem" className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2" onClick={onClose}>Close</button>
+    </div>
+  )
+}
+
+/** Right-click menu on a built-in template tile (Jake, 2 Dec 2026): the
+ *  tile click only previews, so the one action here saves the template
+ *  as a project effect and puts it in the palette. Same clamp and
+ *  styling as the saved-template menu. */
+function TileContextMenu({ x, y, templateName, menuRef, onClose, onAddToPalette }: {
+  x: number; y: number; templateName: string
+  menuRef: { current: HTMLDivElement | null }
+  onClose: () => void
+  onAddToPalette: () => void
+}) {
+  const pos = useClampedMenuPosition(x, y, menuRef)
+  return (
+    <div ref={menuRef} role="menu" aria-label={`${templateName} actions`} className="fixed z-[300] min-w-56 rounded border border-line bg-panel p-1 shadow-xl" style={{ left: pos.left, top: pos.top }}>
+      <button type="button" role="menuitem" className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2" onClick={onAddToPalette}>Add to Preset Palette</button>
       <div className="my-1 border-t border-line" />
       <button type="button" role="menuitem" className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2" onClick={onClose}>Close</button>
     </div>
@@ -1015,18 +1238,19 @@ function useClampedMenu(open: boolean, ref: React.RefObject<HTMLDivElement | nul
  *  Honest gaps, flagged (Jake, 21 Nov 2026): Custom Direction's drag
  *  across fixtures in the Preview is not built — the menu sets the
  *  order and the angle is edited in the menu's footer (LightKey sets
- *  it by dragging). Custom Order's number-editing in the Preview is
- *  not built — the menu sets the order and the numbers have nowhere
- *  to be edited yet. Change Fixtures… applies the fixtures currently
+ *  it by dragging). Change Fixtures… applies the fixtures currently
  *  selected in the Preview; LightKey opens a picking mode with an OK
  *  button instead. The Grouping/Repeat submenu contents (a number
  *  field each) are our own presentation — the guide defines the
  *  semantics, not the menu. The fixture-order hover preview (Guide
- *  p.151) is not built. */
+ *  p.151) is not built. Custom Order's number-editing in the Preview
+ *  IS built (Guide pp.152-153): picking Custom Order… opens editable
+ *  number badges in the Preview with OK / Cancel (Esc cancels). */
 function FixtureOrderControls({ effect, update }: { effect: EffectDef; update: (patch: Partial<EffectDef>) => void }) {
   const order = effect.fixtureOrder ?? 'forward'
   const kind = effect.kind ?? 'curve'
   const selectedFixtureIds = useShowStore((s) => s.selectedFixtureIds)
+  const startCustomOrderEditing = useShowStore((s) => s.startCustomOrderEditing)
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null)
   const [submenu, setSubmenu] = useState<{ kind: 'origin' | 'grouping' | 'repeat'; top: number; left: number } | null>(null)
@@ -1067,7 +1291,18 @@ function FixtureOrderControls({ effect, update }: { effect: EffectDef; update: (
     setMenuOpen(true)
   }
   const closeMenu = () => { setMenuOpen(false); setSubmenu(null) }
-  const pickOrder = (value: EffectFixtureOrder) => { update({ fixtureOrder: value }); closeMenu() }
+  const pickOrder = (value: EffectFixtureOrder) => {
+    // Guide p.151: picking Random (Fixed) re-rolls the order — a fresh seed
+    // is stored on the effect so the new order stays fixed afterwards
+    // (including across reloads); merely reopening the editor does not.
+    if (value === 'random-fixed') update({ fixtureOrder: value, randomOrderSeed: Math.floor(Math.random() * 0x7fffffff) })
+    // Guide pp.152-153: picking Custom Order… opens number editing in the
+    // Preview — the order itself only changes when OK is clicked, so
+    // cancelling leaves the effect exactly as it was.
+    else if (value === 'custom') startCustomOrderEditing(effect.id)
+    else update({ fixtureOrder: value })
+    closeMenu()
+  }
   const openSubmenu = (event: React.MouseEvent<HTMLButtonElement>, kind: 'origin' | 'grouping' | 'repeat') => {
     const rect = event.currentTarget.getBoundingClientRect()
     setSubmenu({ kind, top: rect.top - 4, left: rect.left - 196 })
@@ -1129,6 +1364,8 @@ function FixtureOrderControls({ effect, update }: { effect: EffectDef; update: (
           <FixtureOrderMenuItem
             label="Select Beams"
             checked={(effect.pixelMode ?? 'beams') === 'beams'}
+            disabled={order === 'custom'}
+            title={order === 'custom' ? 'A custom order applies to whole fixtures only (Guide p.153)' : undefined}
             onClick={() => { update({ pixelMode: 'beams' }); closeMenu() }}
           />
           <div role="separator" className="my-1 border-t border-line" />
@@ -1166,7 +1403,7 @@ function FixtureOrderControls({ effect, update }: { effect: EffectDef; update: (
           )}
           {order === 'custom' && (
             <div className="mt-1 border-t border-line px-2 pt-2 text-[11px] text-dim">
-              Custom Order is set by editing the fixture numbers in the Preview.
+              Custom Order is set by editing the fixture numbers in the Preview — click OK to apply, Cancel or Esc to discard.
             </div>
           )}
         </div>,
@@ -1732,7 +1969,11 @@ function curvePointToSvg(point: CurveControlPoint): { x: number; y: number } {
 }
 
 function svgToCurvePoint(clientX: number, clientY: number, rect: DOMRect): CurveControlPoint {
-  const x = Math.max(0, Math.min(1, ((clientX - rect.left) / rect.width) * CURVE_WIDTH - CURVE_PAD) / (CURVE_WIDTH - CURVE_PAD * 2))
+  // The division by the inner width must happen BEFORE clamping to 0..1:
+  // clamping the raw SVG-pixel value first collapsed every x to 1/616
+  // (≈0%), so added and dragged points always landed at the left edge
+  // (Jake, 26 Nov 2026). The y line below already had the right order.
+  const x = Math.max(0, Math.min(1, (((clientX - rect.left) / rect.width) * CURVE_WIDTH - CURVE_PAD) / (CURVE_WIDTH - CURVE_PAD * 2)))
   const y = Math.max(0, Math.min(1, 1 - (((clientY - rect.top) / rect.height) * CURVE_HEIGHT - CURVE_PAD) / (CURVE_HEIGHT - CURVE_PAD * 2)))
   return { id: '', x, y }
 }
@@ -2159,18 +2400,71 @@ function CurveEditor({ effect, update, activeComponent, onActiveComponent }: {
 /* Movement editor (Guide ch.10, pp.165-171)                       */
 /* ------------------------------------------------------------------ */
 
-const PATH_SIZE = 280
+/* LightKey's Position HUD (Guide ch.10, pp.167-169; Jake's "Effects
+ * Showcase" screenshots and his LightKey recording, 26 Nov 2026): a
+ * LARGE circular pan/tilt chart that floats over the Preview, centred
+ * over the fixture being edited, with the PAN/TILT readout in a dark
+ * panel overlapping the chart's right edge. Measured from the
+ * recording's Flower frame at its real 1274×798: the chart is ≈315px
+ * across in a 790×440 Preview — ~72% of the Preview height — with the
+ * fixture's label visible inside it at the top of the blue centre
+ * disc. The mapping is the Rotation dial's (see
+ * lib/movementChart.ts): pan angle around the circle (0° at the
+ * bottom, +90° at the right, ±180° at the top), radius from the centre
+ * is |tilt|. The path is drawn with the runtime's own interpolation,
+ * so the live dot sits on the drawn curve. The hint is LightKey's
+ * exact wording, dismissible for the session. The chart is sized from
+ * the real Preview it opens in (chartOverlayLayout) and centred on
+ * the edited fixture's icon — always full size (72% of the Preview
+ * height, Jake 26 Nov 2026), never shrunk: when the chart would
+ * extend past the visible Preview, the Preview pans once so the
+ * fixture and the whole chart fit on screen (see the pan-to-fit guard
+ * in the tick below and `openlights-preview-pan-by` in StagePreview).
+ * It is NOT a small panel docked top-left: an earlier reading claimed
+ * that from a downscaled frame, and the frame measured at full size
+ * proved it wrong. */
+const HUD_SIZE = 280
+const HUD_C = HUD_SIZE / 2
+const HUD_R = 118
+const HUD_HINT =
+  'Click in the center of a connection line to add a control point. Hold down Command and drag a point beyond the center to move it to a negative tilt angle.'
 
-function PathCanvas({ path, onChange, durationMs, range }: {
+export function PositionHud({ path, onChange, durationMs, range, fixtureId }: {
   path: MovementPathDef
   onChange: (next: MovementPathDef) => void
   durationMs: number
   range: { pan: number; tilt: number }
+  /** Fixture being edited — the chart centres over its Preview icon. */
+  fixtureId?: string
 }) {
   const svgRef = useRef<SVGSVGElement>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [dot, setDot] = useState<{ pan: number; tilt: number } | null>(null)
+  const [showHint, setShowHint] = useState(true)
+  // Overlay geometry, measured live: the host (the Preview-sized
+  // overlay layer App provides) and the edited fixture's icon centre,
+  // so the chart stays centred over the fixture through zooms, pans
+  // and resizes. Null until measured — the HUD renders the compact
+  // panel until then (and always, in tests, where there is no host).
+  const [hostBox, setHostBox] = useState<{ w: number; h: number } | null>(null)
+  const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null)
+  // Pan-to-fit guard (Jake, 26 Nov 2026: full-size chart, move the
+  // Preview so the fixture fits on screen with it): the fixture id
+  // the Preview was already panned for. The pan fires once, when the
+  // HUD first measures its host and anchor — never again on later
+  // frames, and never after the user pans or zooms manually. A new
+  // fixture (or a reopened editor, which remounts the HUD) pans once
+  // for that fixture. Null until the first pan check runs.
+  const pannedForRef = useRef<string | null>(null)
+  // Tilt-sign state for the current drag (lib/movementChart.ts): a
+  // chart position is two (pan, tilt) pairs at once — (pan α, tilt +ρ)
+  // and (pan α + 180°, tilt −ρ) draw at the same point (Guide p.91) —
+  // so the sign is sticky per drag to pick the branch: without Command
+  // it stays the point's sign; with Command held it flips when the
+  // pointer crosses the centre.
+  const dragSignRef = useRef<{ sign: number; armed: boolean }>({ sign: 1, armed: false })
 
   useEffect(() => {
     let frame = 0
@@ -2178,38 +2472,69 @@ function PathCanvas({ path, onChange, durationMs, range }: {
       const duration = Math.max(50, durationMs) / 1000
       const t = ((getEffectTime() / duration) % 1 + 1) % 1
       setDot(pathPointAt(path.points, path.type, t))
+      // Re-measure the overlay geometry every frame (same cadence as
+      // the live dot): cheap getBoundingClientRect calls, state only
+      // updated when a value actually moved, so a still Preview does
+      // not re-render.
+      const host = rootRef.current?.parentElement
+      if (host) {
+        const rect = host.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          setHostBox((prev) => (prev && Math.abs(prev.w - rect.width) < 0.5 && Math.abs(prev.h - rect.height) < 0.5 ? prev : { w: rect.width, h: rect.height }))
+          const icon = fixtureId ? document.querySelector(`[data-fixture-icon="${CSS.escape(fixtureId)}"]`) : null
+          const box = icon?.getBoundingClientRect()
+          const ax = box && box.width > 0 ? box.left + box.width / 2 - rect.left : rect.width / 2
+          const ay = box && box.height > 0 ? box.top + box.height / 2 - rect.top : rect.height / 2
+          setAnchor((prev) => (prev && Math.abs(prev.x - ax) < 0.5 && Math.abs(prev.y - ay) < 0.5 ? prev : { x: ax, y: ay }))
+          // Pan to fit, once per fixture: the chart is always
+          // full-size and centred on the fixture, so a fixture near
+          // an edge puts part of it outside the host — ask the
+          // Preview to move its view so the whole chart (and the
+          // readout panel) fits on screen. The chart follows the
+          // fixture as the view moves, so one shift is enough; the
+          // guard above stops it ever firing again for this fixture,
+          // so a manual pan or zoom afterwards is left alone.
+          if (fixtureId && pannedForRef.current !== fixtureId) {
+            const layout = chartOverlayLayout(rect.width, rect.height, ax, ay)
+            const { dx, dy } = chartPanDelta(rect.width, rect.height, layout.left, layout.top, layout.containerW, layout.containerH)
+            if (dx !== 0 || dy !== 0) {
+              window.dispatchEvent(new CustomEvent('openlights-preview-pan-by', { detail: { dx, dy } }))
+            }
+            pannedForRef.current = fixtureId
+          }
+        }
+      }
       frame = requestAnimationFrame(tick)
     }
     frame = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(frame)
-  }, [path.points, path.type, durationMs])
-
-  const toSvg = (pan: number, tilt: number) => ({
-    x: PATH_SIZE / 2 + (pan / 1) * (PATH_SIZE / 2 - 8),
-    y: PATH_SIZE / 2 - (tilt / 1) * (PATH_SIZE / 2 - 8)
-  })
-  const fromSvg = (clientX: number, clientY: number): { pan: number; tilt: number } | null => {
-    const rect = svgRef.current?.getBoundingClientRect()
-    if (!rect) return null
-    const x = ((clientX - rect.left) / rect.width) * PATH_SIZE
-    const y = ((clientY - rect.top) / rect.height) * PATH_SIZE
-    return {
-      pan: Math.max(-1, Math.min(1, (x - PATH_SIZE / 2) / (PATH_SIZE / 2 - 8))),
-      tilt: Math.max(-1, Math.min(1, (PATH_SIZE / 2 - y) / (PATH_SIZE / 2 - 8)))
-    }
-  }
+  }, [path.points, path.type, durationMs, fixtureId])
 
   const points = path.points
-  const polyline = points.length > 1
-    ? [...points, points[0]].map((p) => { const s = toSvg(p.pan, p.tilt); return `${s.x},${s.y}` }).join(' ')
-    : ''
+
+  /** Chart coordinates for a normalized point, clamped to the rim. The
+   *  chart angle is the pan angle in degrees, so the mapping needs the
+   *  fixture's pan range (lib/movementChart.ts). */
+  const toSvg = (pan: number, tilt: number) => {
+    const at = normalizedToChartOffset(pan, tilt, HUD_R, range.pan)
+    const length = Math.hypot(at.x, at.y)
+    const scale = length > HUD_R ? HUD_R / length : 1
+    return { x: HUD_C + at.x * scale, y: HUD_C + at.y * scale }
+  }
+  /** Pointer offset from the chart centre, in chart units. */
+  const pointerOffset = (clientX: number, clientY: number): { dx: number; dy: number } | null => {
+    const rect = svgRef.current?.getBoundingClientRect()
+    if (!rect) return null
+    const x = ((clientX - rect.left) / rect.width) * HUD_SIZE
+    const y = ((clientY - rect.top) / rect.height) * HUD_SIZE
+    return { dx: x - HUD_C, dy: y - HUD_C }
+  }
 
   const onPointerDown = (event: React.PointerEvent) => {
-    const at = fromSvg(event.clientX, event.clientY)
+    const at = pointerOffset(event.clientX, event.clientY)
     if (!at) return
-    const rect = svgRef.current!.getBoundingClientRect()
-    const px = ((event.clientX - rect.left) / rect.width) * PATH_SIZE
-    const py = ((event.clientY - rect.top) / rect.height) * PATH_SIZE
+    const px = HUD_C + at.dx
+    const py = HUD_C + at.dy
     const hit = points.findIndex((p) => {
       const s = toSvg(p.pan, p.tilt)
       return Math.hypot(s.x - px, s.y - py) < 12
@@ -2217,18 +2542,57 @@ function PathCanvas({ path, onChange, durationMs, range }: {
     if (hit >= 0) {
       setSelectedIndex(hit)
       setDragIndex(hit)
+      dragSignRef.current = { sign: points[hit].tilt < 0 ? -1 : 1, armed: false }
       ;(event.target as Element).setPointerCapture?.(event.pointerId)
       return
     }
-    onChange({ ...path, points: [...points, at] })
-    setSelectedIndex(points.length)
+    // Click near the middle of a connection line inserts a point there
+    // (smooth/line types, Guide p.169); a 'points' path has no lines.
+    if (path.type !== 'points') {
+      const mid = nearestSegmentMidpoint(points, path.type, at.dx, at.dy, HUD_R, 12, range.pan)
+      if (mid) {
+        const next = [...points.slice(0, mid.index + 1), mid.point, ...points.slice(mid.index + 1)]
+        onChange({ ...path, points: next })
+        setSelectedIndex(mid.index + 1)
+        setDragIndex(mid.index + 1)
+        dragSignRef.current = { sign: mid.point.tilt < 0 ? -1 : 1, armed: false }
+        ;(event.target as Element).setPointerCapture?.(event.pointerId)
+        return
+      }
+    }
+    // Clicking empty space clears the selection (Guide p.168).
+    setSelectedIndex(null)
   }
 
   const onPointerMove = (event: React.PointerEvent) => {
     if (dragIndex === null) return
-    const at = fromSvg(event.clientX, event.clientY)
+    const at = pointerOffset(event.clientX, event.clientY)
     if (!at) return
-    onChange({ ...path, points: points.map((p, i) => (i === dragIndex ? at : p)) })
+    const radiusFraction = Math.hypot(at.dx, at.dy) / HUD_R
+    if (event.metaKey || event.ctrlKey) {
+      dragSignRef.current = cmdDragTiltSign(dragSignRef.current, radiusFraction)
+    }
+    const sign = dragSignRef.current.sign
+    // The chart position is two (pan, tilt) pairs at once (Guide p.91),
+    // so the inverse reads the representative nearest the dragged
+    // point's current pan — otherwise a point with |pan| > 180° would
+    // jump a full turn on the first move.
+    const next = chartOffsetToNormalized(at.dx, at.dy, HUD_R, sign, range.pan, points[dragIndex].pan)
+    // At the centre the pan angle is undefined — keep the point's pan
+    // until the pointer comes out the other side.
+    const pan = radiusFraction < 0.03 ? points[dragIndex].pan : next.pan
+    onChange({ ...path, points: points.map((p, i) => (i === dragIndex ? { pan, tilt: next.tilt } : p)) })
+  }
+
+  const onDoubleClick = (event: React.MouseEvent) => {
+    // A 'points' path has no connection lines: double-click anywhere
+    // adds a point (Guide p.169).
+    if (path.type !== 'points') return
+    const at = pointerOffset(event.clientX, event.clientY)
+    if (!at) return
+    const next = chartOffsetToNormalized(at.dx, at.dy, HUD_R, 1, range.pan)
+    onChange({ ...path, points: [...points, next] })
+    setSelectedIndex(points.length)
   }
 
   const deleteSelected = () => {
@@ -2250,31 +2614,77 @@ function PathCanvas({ path, onChange, durationMs, range }: {
   }
 
   const dotDegrees = dot
-    ? { pan: Math.round(dot.pan * (range.pan / 2)), tilt: Math.round(dot.tilt * (range.tilt / 2)) }
+    ? { pan: formatPanTiltDegrees(dot.pan * (range.pan / 2)), tilt: formatPanTiltDegrees(dot.tilt * (range.tilt / 2)) }
     : null
+  const drawn = samplePathPoints(points, path.type)
+  const drawnLine = drawn.length > 1
+    ? [...drawn, drawn[0]].map((p) => { const s = toSvg(p.pan, p.tilt); return `${s.x},${s.y}` }).join(' ')
+    : ''
+  const degreeLabels = [0, 30, 60, 90, 120, 150, 180, -150, -120, -90, -60, -30]
 
-  return (
-    <div className="flex flex-col gap-1">
-      <svg
-        ref={svgRef}
-        viewBox={`0 0 ${PATH_SIZE} ${PATH_SIZE}`}
-        className="w-full max-w-xs touch-none select-none rounded border border-line bg-bg"
-        role="img"
-        aria-label={`Movement path ${path.name}`}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={() => setDragIndex(null)}
-      >
-        <line x1={PATH_SIZE / 2} y1={8} x2={PATH_SIZE / 2} y2={PATH_SIZE - 8} stroke="var(--line, #333)" strokeWidth="0.5" />
-        <line x1={8} y1={PATH_SIZE / 2} x2={PATH_SIZE - 8} y2={PATH_SIZE / 2} stroke="var(--line, #333)" strokeWidth="0.5" />
-        {polyline && <polygon points={polyline} fill="none" stroke="#0A84FF" strokeWidth="1.5" />}
+  // Overlay geometry (measured live): when the host and the fixture
+  // anchor are known, the HUD renders as LightKey's big chart overlay;
+  // until then — and in tests, where there is no host — it renders the
+  // compact panel below.
+  const overlay = hostBox && anchor ? chartOverlayLayout(hostBox.w, hostBox.h, anchor.x, anchor.y) : null
+  const chartSvg = (
+    <svg
+      ref={svgRef}
+      viewBox={`0 0 ${HUD_SIZE} ${HUD_SIZE}`}
+      className="touch-none select-none"
+      style={overlay ? { width: overlay.chartD, height: overlay.chartD } : { width: '100%' }}
+      role="img"
+      aria-label={`Movement path ${path.name}`}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={() => setDragIndex(null)}
+      onDoubleClick={onDoubleClick}
+    >
+      {/* Translucent dark disc behind the chart (LightKey's overlay
+          dims the Preview beneath it); the corners stay transparent
+          so the Preview shows around the circle. */}
+      <circle cx={HUD_C} cy={HUD_C} r={HUD_R + 16} fill="rgba(8,16,32,0.78)" />
+        {/* Concentric tilt rings (0.25 / 0.5 / 0.75 / full tilt). */}
+        {[0.25, 0.5, 0.75, 1].map((fraction) => (
+          <circle key={fraction} cx={HUD_C} cy={HUD_C} r={HUD_R * fraction} fill="none" stroke="var(--line, #333)" strokeWidth={fraction === 1 ? 1 : 0.5} opacity={fraction === 1 ? 1 : 0.6} />
+        ))}
+        {/* Radial spokes every 30° of pan. */}
+        {Array.from({ length: 12 }, (_, i) => {
+          const angle = i * 30
+          const at = normalizedToChartOffset(angle / (range.pan / 2), 1, HUD_R)
+          return <line key={angle} x1={HUD_C} y1={HUD_C} x2={HUD_C + at.x} y2={HUD_C + at.y} stroke="var(--line, #333)" strokeWidth="0.5" opacity="0.35" />
+        })}
+        {/* Rim ticks every 5°, longer every 30°. */}
+        {Array.from({ length: 72 }, (_, i) => {
+          const angle = i * 5
+          const outer = normalizedToChartOffset(angle / (range.pan / 2), 1, HUD_R)
+          const inner = normalizedToChartOffset(angle / (range.pan / 2), 1, HUD_R - (angle % 30 === 0 ? 8 : 4))
+          return <line key={angle} x1={HUD_C + inner.x} y1={HUD_C + inner.y} x2={HUD_C + outer.x} y2={HUD_C + outer.y} stroke="var(--dim, #888)" strokeWidth={angle % 30 === 0 ? 1.5 : 0.75} />
+        })}
+        {/* Degree labels around the rim: 0° at the bottom, ±180° at the top. */}
+        {degreeLabels.map((angle) => {
+          const at = normalizedToChartOffset(angle / (range.pan / 2), 1, HUD_R + 13)
+          const label = angle === 180 ? '±180°' : angle === 0 ? '0°' : `${angle > 0 ? '+' : ''}${angle}°`
+          return <text key={angle} x={HUD_C + at.x} y={HUD_C + at.y} textAnchor="middle" dominantBaseline="middle" fill="var(--dim, #888)" fontSize="9">{label}</text>
+        })}
+        <circle cx={HUD_C} cy={HUD_C} r="2" fill="var(--dim, #888)" />
+        {/* Blue centre disc (LightKey's recording: the fixture sits
+            inside it at the chart centre, its label just above) —
+            drawn over the grid, under the path and points. */}
+        <circle cx={HUD_C} cy={HUD_C} r={34} fill="none" stroke="var(--line, #333)" strokeWidth="1" />
+        <circle cx={HUD_C} cy={HUD_C} r={30} fill="#2563eb" />
+        {path.type !== 'points' && drawnLine && <polyline points={drawnLine} fill="none" stroke="#22d3ee" strokeWidth="1.5" />}
+        {path.type === 'points' && points.map((p, i) => {
+          const s = toSvg(p.pan, p.tilt)
+          return <circle key={`dot-${i}`} cx={s.x} cy={s.y} r="2" fill="#22d3ee" />
+        })}
         {points.map((p, i) => {
           const s = toSvg(p.pan, p.tilt)
           const selected = i === selectedIndex
           return (
             <g key={i}>
-              <circle cx={s.x} cy={s.y} r={selected ? 6 : 4.5} fill={i === 0 ? '#22c55e' : selected ? '#0A84FF' : '#fff'} stroke="#0A84FF" strokeWidth="1.5" />
-              {i === 0 && <text x={s.x + 8} y={s.y - 6} fontSize="9" fill="var(--dim, #888)">start</text>}
+              <circle cx={s.x} cy={s.y} r={selected ? 6.5 : 5} fill={i === 0 ? '#22c55e' : selected ? '#0A84FF' : '#fff'} stroke="#0A84FF" strokeWidth="1.5" />
+              {i === 0 && <text x={s.x + 9} y={s.y - 7} fontSize="9" fill="var(--dim, #888)">start</text>}
             </g>
           )
         })}
@@ -2282,34 +2692,131 @@ function PathCanvas({ path, onChange, durationMs, range }: {
           <circle cx={toSvg(dot.pan, dot.tilt).x} cy={toSvg(dot.pan, dot.tilt).y} r="4" fill="#22c55e" />
         )}
       </svg>
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <button type="button" className="text-xs text-dim" disabled={selectedIndex === null || points.length <= 2} onClick={deleteSelected}>Delete point</button>
-        <button type="button" className="text-xs text-dim" onClick={() => flip('pan')}>Flip horizontal</button>
-        <button type="button" className="text-xs text-dim" onClick={() => flip('tilt')}>Flip vertical</button>
-        <button type="button" className="text-xs text-dim" onClick={reverse}>Reverse</button>
-        <button type="button" className="text-xs text-dim" disabled={selectedIndex === null || selectedIndex === 0} onClick={setAsStart}>Set as Start</button>
-        <span className="text-[11px] text-dim">Click to add a point · drag to move · green dot is the start</span>
-        {dotDegrees && <span className="ml-auto font-mono text-[11px] text-dim">Pan {dotDegrees.pan}° · Tilt {dotDegrees.tilt}°</span>}
+  )
+  const readoutRow = (
+    <div className="flex items-center justify-between px-1 text-[11px] text-dim">
+      <span>PAN</span>
+      <span className="font-mono text-sm text-[var(--text)]">{dotDegrees ? dotDegrees.pan : '—'}</span>
+      <span>TILT</span>
+      <span className="font-mono text-sm text-[var(--text)]">{dotDegrees ? dotDegrees.tilt : '—'}</span>
+    </div>
+  )
+  const hintEl = showHint ? (
+    <div className="flex items-start gap-1.5 rounded border border-line bg-panel2 px-2 py-1.5 text-[11px] text-dim" data-testid="movement-chart-hint">
+      <span className="flex-1">{HUD_HINT}</span>
+      <button type="button" aria-label="Dismiss hint" className="shrink-0 leading-none" onClick={() => setShowHint(false)}>×</button>
+    </div>
+  ) : null
+  const actionsEl = (
+    <div className="flex flex-wrap items-center gap-2 px-1 text-xs">
+      <button type="button" className="text-xs text-dim" disabled={selectedIndex === null || points.length <= 2} onClick={deleteSelected}>Delete point</button>
+      <button type="button" className="text-xs text-dim" onClick={() => flip('pan')}>Flip horizontal</button>
+      <button type="button" className="text-xs text-dim" onClick={() => flip('tilt')}>Flip vertical</button>
+      <button type="button" className="text-xs text-dim" onClick={reverse}>Reverse</button>
+      <button type="button" className="text-xs text-dim" disabled={selectedIndex === null || selectedIndex === 0} onClick={setAsStart}>Set as Start</button>
+    </div>
+  )
+
+  if (overlay) {
+    // LightKey's layout (recording, 26 Nov 2026): the big chart
+    // centred over the fixture, with the readout in a dark panel
+    // overlapping the chart's right edge — hint and actions live in
+    // that panel, so the whole HUD is exactly as tall as the chart
+    // and never clips against the Preview (the failure of the first
+    // overlay attempt, which stacked everything vertically).
+    return (
+      <div
+        ref={rootRef}
+        className="pointer-events-auto absolute"
+        style={{ left: overlay.left, top: overlay.top, width: overlay.containerW, height: overlay.containerH }}
+        data-testid="movement-chart"
+      >
+        <div className="absolute left-0 top-0" style={{ width: overlay.chartD, height: overlay.chartD }}>
+          {chartSvg}
+        </div>
+        <div
+          className="absolute flex flex-col gap-2 overflow-y-auto rounded border border-line bg-panel p-2 shadow-lg"
+          style={{
+            left: overlay.chartD - CHART_READOUT_OVERLAP, top: 0, width: CHART_READOUT_PANEL_W,
+            // At least as tall as the chart (LightKey's panel), and
+            // capped so it never leaves the Preview: the Preview pans
+            // to fit the chart container, so the panel's top is inside
+            // the host and its max height leaves room for the chart.
+            height: 'auto', minHeight: overlay.chartD,
+            maxHeight: (hostBox?.h ?? overlay.chartD) - overlay.top
+          }}
+        >
+          <div className="flex items-center gap-1.5 px-1 text-xs font-semibold text-[var(--text)]">
+            <span className="inline-block h-2 w-2 rounded-full bg-[#0A84FF]" />
+            Position
+          </div>
+          <div className="px-1">
+            <div className="text-[11px] text-dim">PAN</div>
+            <div className="font-mono text-xl text-[var(--text)]">{dotDegrees ? dotDegrees.pan : '—'}</div>
+          </div>
+          <div className="px-1">
+            <div className="text-[11px] text-dim">TILT</div>
+            <div className="font-mono text-xl text-[var(--text)]">{dotDegrees ? dotDegrees.tilt : '—'}</div>
+          </div>
+          {hintEl}
+          {actionsEl}
+        </div>
       </div>
+    )
+  }
+
+  // Compact panel (no measured host — tests, and the first frame
+  // before the portal host exists): the chart, readout, hint and
+  // actions stacked, as before.
+  return (
+    <div
+      ref={rootRef}
+      className="pointer-events-auto flex w-[300px] flex-col gap-1 rounded border border-line bg-panel p-2 shadow-lg"
+      data-testid="movement-chart"
+    >
+      {chartSvg}
+      {readoutRow}
+      {hintEl}
+      {actionsEl}
     </div>
   )
 }
 
 /** A miniature of a movement path for the gallery (Guide p.165: the
- *  path gallery — click a path to use it). */
+ *  path gallery — click a path to use it). LightKey's tiles are all the
+ *  same size and each is a small preview of the circular movement chart
+ *  (Jake's "Effects Showcase" screenshots, 26 Nov 2026), so every tile
+ *  renders this same 56×56 polar chart — built-in, user or copy. */
+const TILE_CHART_SIZE = 56
+const TILE_CHART_C = TILE_CHART_SIZE / 2
+const TILE_CHART_R = 24
+
 function PathPreview({ pathId, userPaths }: { pathId: string; userPaths: MovementPathDef[] }) {
   const resolved = resolveMovementPath(pathId, userPaths)
-  if (!resolved) return <span className="block h-8 w-12" aria-hidden="true" />
-  const points = Array.isArray(resolved.path)
-    ? resolved.path
+  if (!resolved) return <span className="block h-14 w-14" aria-hidden="true" />
+  const parametric = Array.isArray(resolved.path)
+    ? null
     : Array.from({ length: 16 }, (_, i) => movementPoint(resolved.path, i / 16))
-  if (points.length === 0) return <span className="block h-8 w-12" aria-hidden="true" />
-  const toXY = (p: { pan: number; tilt: number }) => `${24 + p.pan * 21},${16 - p.tilt * 13}`
+  const rawPoints = Array.isArray(resolved.path) ? resolved.path : parametric!
+  // The drawn curve uses the runtime's interpolation (samplePathPoints),
+  // so the tile matches the Position HUD; a 'points' path shows its
+  // control points as dots only, with no connection lines.
+  const drawPoints = resolved.type === 'points' ? rawPoints : samplePathPoints(rawPoints, resolved.type, 32)
+  if (drawPoints.length === 0) return <span className="block h-14 w-14" aria-hidden="true" />
+  const toXY = (p: { pan: number; tilt: number }) => {
+    const at = normalizedToChartOffset(p.pan, p.tilt, TILE_CHART_R)
+    return `${TILE_CHART_C + at.x},${TILE_CHART_C + at.y}`
+  }
   return (
-    <svg viewBox="0 0 48 32" width="48" height="32" aria-hidden="true" className="shrink-0">
+    <svg viewBox={`0 0 ${TILE_CHART_SIZE} ${TILE_CHART_SIZE}`} width={TILE_CHART_SIZE} height={TILE_CHART_SIZE} aria-hidden="true" className="shrink-0">
+      <circle cx={TILE_CHART_C} cy={TILE_CHART_C} r={TILE_CHART_R} fill="none" stroke="var(--line, #333)" strokeWidth="0.75" />
+      <circle cx={TILE_CHART_C} cy={TILE_CHART_C} r={TILE_CHART_R / 2} fill="none" stroke="var(--line, #333)" strokeWidth="0.5" opacity="0.6" />
       {resolved.type === 'points'
-        ? points.map((p, i) => <circle key={i} cx={24 + p.pan * 21} cy={16 - p.tilt * 13} r="1.8" fill="#22d3ee" />)
-        : <polyline points={[...points, points[0]].map(toXY).join(' ')} fill="none" stroke="#22d3ee" strokeWidth="1.5" />}
+        ? drawPoints.map((p, i) => {
+          const [cx, cy] = toXY(p).split(',').map(Number)
+          return <circle key={i} cx={cx} cy={cy} r="1.8" fill="#22d3ee" />
+        })
+        : <polyline points={[...drawPoints, drawPoints[0]].map(toXY).join(' ')} fill="none" stroke="#22d3ee" strokeWidth="1.5" />}
     </svg>
   )
 }
@@ -2350,7 +2857,15 @@ function MovementParams({ effect, update }: { effect: EffectDef; update: (patch:
   )
 }
 
-function MovementEditor({ effect, update }: { effect: EffectDef; update: (patch: Partial<EffectDef>) => void }) {
+/** One movement-path tile (LightKey's gallery, Jake's "Effects Showcase"
+ *  screenshots, 26 Nov 2026): every tile — built-in, user path or copy —
+ *  has identical dimensions, a 56×56 polar chart preview and a one-line
+ *  name label. Selection, and the user tiles' rename/delete affordances
+ *  (small overlay buttons that never change the tile's size), never
+ *  change a tile's size. */
+const MOVEMENT_TILE_CLASS = 'flex w-[76px] shrink-0 flex-col items-center gap-0.5 rounded border px-1 py-1 text-[11px]'
+
+function MovementEditor({ effect, update, movementChartHost }: { effect: EffectDef; update: (patch: Partial<EffectDef>) => void; movementChartHost?: HTMLElement | null }) {
   const show = useShowStore((s) => s.show)
   const selectedFixtureIds = useShowStore((s) => s.selectedFixtureIds)
   const addMovementPath = useShowStore((s) => s.addMovementPath)
@@ -2417,6 +2932,18 @@ function MovementEditor({ effect, update }: { effect: EffectDef; update: (patch:
 
   return (
     <div className="flex min-h-0 flex-col gap-2">
+      {/* The Position HUD lives over the Preview (portalled into the
+          preview-stack host App provides); without a host — standalone
+          tests — it renders inline here instead. It appears whenever
+          this editor is open and leaves with it. */}
+      {editablePath && (movementChartHost
+        ? createPortal(
+          <PositionHud path={editablePath} onChange={onPathChange} durationMs={effect.durationMs ?? 2000} range={range} fixtureId={firstFixture?.id} />,
+          movementChartHost
+        )
+        : (
+          <PositionHud path={editablePath} onChange={onPathChange} durationMs={effect.durationMs ?? 2000} range={range} fixtureId={firstFixture?.id} />
+        ))}
       <div className="flex flex-wrap items-center gap-1" role="listbox" aria-label="Movement paths">
         {BUILTIN_MOVEMENT_PATHS.map((path) => (
           <button
@@ -2424,53 +2951,72 @@ function MovementEditor({ effect, update }: { effect: EffectDef; update: (patch:
             type="button"
             role="option"
             aria-selected={selectedPathId === path.id}
-            className={`flex flex-col items-center gap-0.5 rounded border px-1.5 py-1 text-[11px] ${selectedPathId === path.id ? 'border-[#0A84FF] bg-panel2' : 'border-line'}`}
+            data-testid="movement-path-tile"
+            className={`${MOVEMENT_TILE_CLASS} ${selectedPathId === path.id ? 'border-[#0A84FF] bg-panel2' : 'border-line'}`}
             onClick={() => update({ movementPathId: path.id })}
           >
             <PathPreview pathId={path.id} userPaths={userPaths} />
-            {path.name}
+            <span className="h-4 max-w-full truncate leading-4">{path.name}</span>
           </button>
         ))}
         {userPaths.map((path) => (
-          <span key={path.id} className={`flex items-center gap-1 rounded border px-1 py-0.5 text-xs ${selectedPathId === path.id ? 'border-[#0A84FF] bg-panel2' : 'border-line'}`}>
+          <div
+            key={path.id}
+            data-testid="movement-path-tile"
+            className={`${MOVEMENT_TILE_CLASS} relative ${selectedPathId === path.id ? 'border-[#0A84FF] bg-panel2' : 'border-line'}`}
+          >
             {renameId === path.id ? (
-              <input
-                aria-label="Path name"
-                value={renameName}
-                autoFocus
-                onChange={(event) => setRenameName(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' && renameName.trim()) {
-                    updateMovementPath(path.id, { name: renameName.trim() })
-                    setRenameId(null)
-                  } else if (event.key === 'Escape') setRenameId(null)
-                }}
-                onBlur={() => setRenameId(null)}
-                className="w-24 rounded bg-bg px-1 py-0.5 text-xs"
-              />
+              <>
+                <PathPreview pathId={path.id} userPaths={userPaths} />
+                <input
+                  aria-label="Path name"
+                  value={renameName}
+                  autoFocus
+                  onChange={(event) => setRenameName(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && renameName.trim()) {
+                      updateMovementPath(path.id, { name: renameName.trim() })
+                      setRenameId(null)
+                    } else if (event.key === 'Escape') setRenameId(null)
+                  }}
+                  onBlur={() => setRenameId(null)}
+                  className="h-4 w-full rounded bg-bg px-1 text-[11px] leading-4"
+                />
+              </>
             ) : (
-              <button type="button" role="option" aria-selected={selectedPathId === path.id} onClick={() => update({ movementPathId: path.id })}>
-                {path.name}
+              <button
+                type="button"
+                role="option"
+                aria-selected={selectedPathId === path.id}
+                aria-label={`Use path ${path.name}`}
+                onClick={() => update({ movementPathId: path.id })}
+                className="flex flex-col items-center gap-0.5"
+              >
+                <PathPreview pathId={path.id} userPaths={userPaths} />
+                <span className="h-4 max-w-full truncate leading-4">{path.name}</span>
               </button>
             )}
-            <button type="button" className="text-dim" title="Rename path" aria-label="Rename path" onClick={() => { setRenameId(path.id); setRenameName(path.name) }}>✎</button>
-            <button
-              type="button"
-              className="text-dim"
-              title="Delete path"
-              aria-label="Delete path"
-              onClick={() => {
-                if (selectedPathId === path.id) update({ movementPathId: 'builtin-circle' })
-                removeMovementPath(path.id)
-              }}
-            >
-              ✕
-            </button>
-          </span>
+            <span className="absolute right-0.5 top-0.5 flex gap-0.5">
+              <button type="button" className="px-0.5 text-[10px] leading-none text-dim hover:text-[var(--text)]" title="Rename path" aria-label="Rename path" onClick={() => { setRenameId(path.id); setRenameName(path.name) }}>✎</button>
+              <button
+                type="button"
+                className="px-0.5 text-[10px] leading-none text-dim hover:text-[var(--text)]"
+                title="Delete path"
+                aria-label="Delete path"
+                onClick={() => {
+                  if (selectedPathId === path.id) update({ movementPathId: 'builtin-circle' })
+                  removeMovementPath(path.id)
+                }}
+              >
+                ✕
+              </button>
+            </span>
+          </div>
         ))}
         <button
           type="button"
-          className="rounded border border-dashed border-line px-2 py-1 text-xs text-dim"
+          data-testid="movement-path-tile"
+          className={`${MOVEMENT_TILE_CLASS} border-dashed text-dim`}
           onClick={() => {
             const path: MovementPathDef = {
               id: newEffectId(),
@@ -2482,7 +3028,8 @@ function MovementEditor({ effect, update }: { effect: EffectDef; update: (patch:
             update({ movementPathId: path.id })
           }}
         >
-          + New Path
+          <span className="flex h-14 w-14 items-center justify-center text-xl leading-none" aria-hidden="true">+</span>
+          <span className="h-4 leading-4">New Path</span>
         </button>
       </div>
       {editablePath && (
@@ -2507,14 +3054,6 @@ function MovementEditor({ effect, update }: { effect: EffectDef; update: (patch:
           {resolved && <span className="text-[11px] text-dim">{resolved.type === 'smooth' ? 'Smooth' : resolved.type === 'line' ? 'Line' : 'Points'} path</span>}
         </div>
       )}
-      {editablePath && (
-        <PathCanvas
-          path={editablePath}
-          onChange={onPathChange}
-          durationMs={effect.durationMs ?? 2000}
-          range={range}
-        />
-      )}
     </div>
   )
 }
@@ -2525,32 +3064,149 @@ function MovementEditor({ effect, update }: { effect: EffectDef; update: (patch:
 
 /** The effect icon LightKey shows in Design in place of a property's normal
  *  controls when that property is effect-controlled (Guide ch.10, p.149).
- *  Clicking it opens the effect in the editor. */
+ *  Clicking it opens the effect in the editor. Right-clicking it offers
+ *  Add to / Remove from Preset Palette (Jake, 28 Nov 2026): a newly
+ *  created effect is not in the palette, so this indicator — where the
+ *  user just made the effect — is the reachable surface for adding it;
+ *  the palette row's own menu offers the same pair once it is in. */
 export function EffectIndicator({ effect, onEdit }: { effect: EffectDef; onEdit: () => void }) {
+  const setEffectInPalette = useShowStore((s) => s.setEffectInPalette)
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const pos = useClampedMenuPosition(menu?.x ?? 0, menu?.y ?? 0, menuRef)
+  useEffect(() => {
+    if (!menu) return
+    const close = (event: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) setMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    return () => window.removeEventListener('pointerdown', close)
+  }, [menu])
+  const inPalette = effect.inPalette !== false
   return (
-    <button
-      type="button"
-      onClick={(event) => { event.stopPropagation(); onEdit() }}
-      title={`Edit effect ${effect.name}`}
-      className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 rounded border border-line bg-panel2 px-1 py-2 text-[11px] text-dim hover:border-[#0A84FF]"
-    >
-      <span aria-hidden="true" className="text-base leading-none">∿</span>
-      <span className="max-w-full truncate">{effect.name}</span>
-      <span className="text-[10px] uppercase tracking-wider">Effect</span>
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={(event) => { event.stopPropagation(); onEdit() }}
+        onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setMenu({ x: event.clientX, y: event.clientY }) }}
+        title={`Edit effect ${effect.name}`}
+        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 rounded border border-line bg-panel2 px-1 py-2 text-[11px] text-dim hover:border-[#0A84FF]"
+      >
+        <span aria-hidden="true" className="text-base leading-none">∿</span>
+        <span className="max-w-full truncate">{effect.name}</span>
+        <span className="text-[10px] uppercase tracking-wider">Effect</span>
+      </button>
+      {menu && (
+        <div ref={menuRef} role="menu" aria-label="Effect actions" className="fixed z-[300] min-w-48 rounded border border-line bg-panel p-1 shadow-xl" style={{ left: pos.left, top: pos.top }}>
+          <button
+            type="button" role="menuitem"
+            className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2"
+            onClick={() => { setEffectInPalette(effect.id, !inPalette); setMenu(null) }}
+          >
+            {inPalette ? 'Remove from Preset Palette' : 'Add to Preset Palette'}
+          </button>
+          <button
+            type="button" role="menuitem"
+            className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2"
+            onClick={() => { setMenu(null); onEdit() }}
+          >
+            Edit
+          </button>
+        </div>
+      )}
+    </>
   )
 }
 
-export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost?: HTMLElement | null; effectToolsHost?: HTMLElement | null } = {}) {
+/**
+ * Fixtures this effect runs on (Jake, 27 Nov 2026 — K.I.T.T./PB1):
+ * the editor used to show no membership at all, and the only way to
+ * change it was the Fixture Order menu's "Change Fixtures…", which
+ * silently replaced the whole list from the Preview selection. This
+ * section lists the members, removes one at a time, and adds fixtures
+ * — one at a time from a dropdown, or the Preview's current selection
+ * with "Add selected". Removing the last fixture is allowed: an
+ * effect with no fixtures runs on nothing (empty fixtureIds no
+ * longer means "all fixtures" — old shows are migrated on load).
+ * Edits write live into the effect like every other editor field, so
+ * Update keeps them and Cancel restores the snapshot.
+ */
+function EffectFixturesSection({ effect, update }: { effect: EffectDef; update: (patch: Partial<EffectDef>) => void }) {
+  const fixtures = useShowStore((s) => s.show?.fixtures ?? [])
+  const selectedFixtureIds = useShowStore((s) => s.selectedFixtureIds)
+  const [addId, setAddId] = useState('')
+  const members = effect.fixtureIds
+    .map((id) => fixtures.find((f) => f.id === id))
+    .filter((f): f is FixtureDef => Boolean(f))
+  const staleIds = effect.fixtureIds.filter((id) => !fixtures.some((f) => f.id === id))
+  const addable = fixtures.filter((f) => !effect.fixtureIds.includes(f.id))
+  const addableSelected = selectedFixtureIds.filter((id) => !effect.fixtureIds.includes(id))
+  const remove = (id: string) => update({ fixtureIds: effect.fixtureIds.filter((member) => member !== id) })
+  const add = (id: string) => {
+    if (!id || effect.fixtureIds.includes(id)) return
+    update({ fixtureIds: [...effect.fixtureIds, id] })
+    setAddId('')
+  }
+  return (
+    <section aria-label="Effect fixtures" className="flex flex-wrap items-center gap-2 rounded border border-line bg-panel2 p-2 text-xs">
+      <strong className="shrink-0">Fixtures</strong>
+      {members.length === 0 && staleIds.length === 0 ? (
+        <span className="text-dim">No fixtures — this effect runs on nothing.</span>
+      ) : (
+        <ul className="flex flex-wrap items-center gap-1">
+          {members.map((fixture) => (
+            <li key={fixture.id} className="flex items-center gap-1 rounded bg-bg px-2 py-0.5">
+              <span>{fixture.name}</span>
+              <button type="button" aria-label={`Remove ${fixture.name} from effect`} className="rounded px-1 text-dim hover:text-[var(--text)]" onClick={() => remove(fixture.id)}>✕</button>
+            </li>
+          ))}
+          {staleIds.map((id) => (
+            <li key={id} className="flex items-center gap-1 rounded bg-bg px-2 py-0.5 text-dim">
+              <span title="Fixture no longer in this show">{id}</span>
+              <button type="button" aria-label={`Remove ${id} from effect`} className="rounded px-1 text-dim hover:text-[var(--text)]" onClick={() => remove(id)}>✕</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <span className="ml-auto flex flex-wrap items-center gap-1">
+        <select
+          aria-label="Add fixture to effect"
+          value={addId}
+          disabled={addable.length === 0}
+          onChange={(event) => setAddId(event.target.value)}
+          className="min-w-32 rounded bg-bg px-2 py-1 text-xs disabled:opacity-50"
+        >
+          <option value="">{addable.length === 0 ? 'All fixtures are in this effect' : 'Add a fixture…'}</option>
+          {addable.map((fixture) => (
+            <option key={fixture.id} value={fixture.id}>{fixture.name}</option>
+          ))}
+        </select>
+        <button type="button" className="btn-theme text-xs" disabled={!addId} onClick={() => add(addId)}>Add</button>
+        <button
+          type="button"
+          title="Add the fixtures currently selected in the Preview"
+          className="btn-theme text-xs"
+          disabled={addableSelected.length === 0}
+          onClick={() => update({ fixtureIds: [...effect.fixtureIds, ...addableSelected] })}
+        >
+          Add selected
+        </button>
+      </span>
+    </section>
+  )
+}
+
+export function EffectEditor({ effectTabHost, effectToolsHost, movementChartHost }: { effectTabHost?: HTMLElement | null; effectToolsHost?: HTMLElement | null; movementChartHost?: HTMLElement | null } = {}) {
   const editingEffectId = useShowStore((s) => s.editingEffectId)
   const setEditingEffectId = useShowStore((s) => s.setEditingEffectId)
   const effect = useShowStore((s) => s.effects.find((e) => e.id === s.editingEffectId))
-  const effects = useShowStore((s) => s.effects)
+  const setEffectChooserAttribute = useShowStore((s) => s.setEffectChooserAttribute)
   const updateEffect = useShowStore((s) => s.updateEffect)
   const removeEffect = useShowStore((s) => s.removeEffect)
   const duplicateEffect = useShowStore((s) => s.duplicateEffect)
   const deleteEffectAndKeepValues = useShowStore((s) => s.deleteEffectAndKeepValues)
   const saveEffectTemplate = useShowStore((s) => s.saveEffectTemplate)
+  const setEffectInPalette = useShowStore((s) => s.setEffectInPalette)
   const editingEffectTemplateId = useShowStore((s) => s.editingEffectTemplateId)
   const cancelEditingEffectTemplate = useShowStore((s) => s.cancelEditingEffectTemplate)
   const [savingTemplate, setSavingTemplate] = useState(false)
@@ -2558,6 +3214,34 @@ export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost
   const [includeFixtureOrder, setIncludeFixtureOrder] = useState(true)
   const [menuOpen, setMenuOpen] = useState(false)
   const [activeCurveComponent, setActiveCurveComponent] = useState('')
+  // Right-click menu on the editor itself (Jake, 2 Dec 2026): saving
+  // the effect being built to the palette has to be reachable while
+  // adding it, not only from the Design indicator or the palette row.
+  // Same Add/Remove pair and wording as those surfaces.
+  const [paletteMenu, setPaletteMenu] = useState<{ x: number; y: number } | null>(null)
+  const paletteMenuRef = useRef<HTMLDivElement>(null)
+  const paletteMenuPos = useClampedMenuPosition(paletteMenu?.x ?? 0, paletteMenu?.y ?? 0, paletteMenuRef)
+  useEffect(() => {
+    if (!paletteMenu) return
+    const close = (event: PointerEvent) => {
+      if (paletteMenuRef.current && !paletteMenuRef.current.contains(event.target as Node)) setPaletteMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    return () => window.removeEventListener('pointerdown', close)
+  }, [paletteMenu])
+
+  // The preset palette's right-click save (Jake, 2 Dec 2026): the
+  // editor's effect is already a project effect, so saving it is just
+  // marking it in the palette — the editor stays open. Same ref guard
+  // as the chooser's half of the request.
+  const paletteEffectSaveRequest = useShowStore((s) => s.paletteEffectSaveRequest)
+  const lastPaletteSaveRef = useRef(paletteEffectSaveRequest)
+  useEffect(() => {
+    if (paletteEffectSaveRequest <= lastPaletteSaveRef.current) return
+    lastPaletteSaveRef.current = paletteEffectSaveRequest
+    if (editingEffectId) setEffectInPalette(editingEffectId, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paletteEffectSaveRequest])
 
   useEffect(() => {
     setActiveCurveComponent(effect?.curveComponents?.[0]?.component ?? '')
@@ -2567,7 +3251,7 @@ export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost
   if (!editingEffectId || !effect) return null
   const update = (patch: Partial<EffectDef>) => updateEffect(effect.id, patch)
   const kind = effect.kind ?? 'curve'
-  const sameProperty = effects.filter((e) => e.attribute === effect.attribute)
+  const label = attributeLabel(effect.attribute)
 
   // Closing the editor ends a template-edit session: the working copy
   // Edit created is discarded (the saved template is untouched). An
@@ -2586,12 +3270,13 @@ export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost
   // is no On toggle and no × here (Jake, 22 Nov 2026): effects are
   // built into cues and triggered when desired, there is no on/off
   // switch — and exiting is via Design/Live or Esc, as LightKey does
-  // ("esc End editing"). The dropdown's menu is the guide's
-  // name-menu actions (Guide pp.173-174: switch between effects on
-  // this property, Duplicate, Save as Template…, Delete and Keep
-  // Values, Delete) — the button just shows the type, as LightKey
-  // does. Rename is not in the menu: it lives in the preset
-  // browser's right-click menu (Guide p.174).
+  // ("esc End editing"). The dropdown's menu is LightKey's, per Jake's
+  // 25 Nov 2026 "Effects Showcase" screenshot: only the effect being
+  // edited, checked, then Add Effect…, Save as Template…, Duplicate,
+  // Delete, Delete and Keep Values — in that order. It is NOT an
+  // effect switcher: no other effects are listed, neither from the
+  // project nor from the fixture. Rename is not in the menu: it lives
+  // in the preset browser's right-click menu (Guide p.174).
   const effectTypeTab = (
     <div className="relative">
       <button
@@ -2605,29 +3290,28 @@ export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost
       </button>
       {menuOpen && (
         <div className="absolute left-0 z-10 mt-1 flex max-h-60 min-w-52 flex-col overflow-y-auto rounded border border-line bg-panel2 p-1 text-xs shadow-lg" role="menu">
-          {sameProperty.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="menuitem"
-              className="rounded px-2 py-1 text-left hover:bg-panel"
-              onClick={() => { setMenuOpen(false); setEditingEffectId(item.id) }}
-            >
-              {item.name}{item.id === effect.id ? ' ✓' : ''}
-            </button>
-          ))}
-          <hr className="my-1 border-line" />
           <button
             type="button"
+            role="menuitem"
+            className="rounded px-2 py-1 text-left hover:bg-panel"
+            onClick={() => setMenuOpen(false)}
+          >
+            {label} Effect ✓
+          </button>
+          <button
+            type="button"
+            role="menuitem"
             className="rounded px-2 py-1 text-left hover:bg-panel"
             onClick={() => {
-              const id = duplicateEffect(effect.id)
+              // Opening the chooser exits the editor (store action);
+              // after adding, the new effect's editor opens as usual.
               setMenuOpen(false)
-              if (id) setEditingEffectId(id)
+              setEffectChooserAttribute(effect.attribute)
             }}
           >
-            Duplicate
+            Add Effect…
           </button>
+          <hr className="my-1 border-line" />
           <button
             type="button"
             className="rounded px-2 py-1 text-left hover:bg-panel"
@@ -2643,16 +3327,27 @@ export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost
           <button
             type="button"
             className="rounded px-2 py-1 text-left hover:bg-panel"
-            onClick={() => { deleteEffectAndKeepValues(effect.id); close() }}
+            onClick={() => {
+              const id = duplicateEffect(effect.id)
+              setMenuOpen(false)
+              if (id) setEditingEffectId(id)
+            }}
           >
-            Delete and Keep Values
+            Duplicate {label} Effect
           </button>
           <button
             type="button"
             className="rounded px-2 py-1 text-left text-red-400 hover:bg-panel"
             onClick={() => { removeEffect(effect.id); close() }}
           >
-            Delete
+            Delete {label} Effect
+          </button>
+          <button
+            type="button"
+            className="rounded px-2 py-1 text-left hover:bg-panel"
+            onClick={() => { deleteEffectAndKeepValues(effect.id); close() }}
+          >
+            Delete {label} Effect and Keep Values
           </button>
         </div>
       )}
@@ -2666,7 +3361,20 @@ export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost
   const hasHosts = Boolean(effectTabHost && effectToolsHost)
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 overflow-y-auto p-2" data-testid="effect-editor">
+    <div
+      className="flex h-full min-h-0 flex-col gap-2 overflow-y-auto p-2"
+      data-testid="effect-editor"
+      onContextMenu={(event) => {
+        // Right-click save (Jake, 2 Dec 2026). Text fields keep their
+        // native menu (copy/paste); everywhere else the editor offers
+        // the palette save. A template working copy saves its own flag:
+        // Cancel discards the copy (and the flag with it), Update keeps
+        // the copy as an ordinary effect, flag included.
+        if ((event.target as HTMLElement).closest('input, textarea, select, [contenteditable]')) return
+        event.preventDefault(); event.stopPropagation()
+        setPaletteMenu({ x: event.clientX, y: event.clientY })
+      }}
+    >
       {hasHosts ? (
         <>{tabNode}{toolsNode}</>
       ) : (
@@ -2704,12 +3412,13 @@ export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost
           <button type="button" className="text-xs text-dim" onClick={() => setSavingTemplate(false)}>Cancel</button>
         </div>
       )}
-      {/* Body (Jake's screenshots): the timing column on the left, the
-          pattern samples / curve canvas / movement path in the centre,
-          and the pattern picker + parameters on the right. The centre
-          column is a flex column so the sample strip (pattern) and
-          the canvas (curve) stretch to fill the panel height instead
-          of scrolling. */}
+      {/* Body (Jake's screenshots): the fixture membership on top, then
+          the timing column on the left, the pattern samples / curve
+          canvas / movement path in the centre, and the pattern picker
+          + parameters on the right. The centre column is a flex column
+          so the sample strip (pattern) and the canvas (curve) stretch
+          to fill the panel height instead of scrolling. */}
+      <EffectFixturesSection effect={effect} update={update} />
       <div className="flex min-h-0 flex-1 gap-3">
         <TimingColumn effect={effect} update={update} />
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -2722,7 +3431,7 @@ export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost
               onActiveComponent={setActiveCurveComponent}
             />
           )}
-          {kind === 'movement' && <MovementEditor effect={effect} update={update} />}
+          {kind === 'movement' && <MovementEditor effect={effect} update={update} movementChartHost={movementChartHost} />}
         </div>
         <div className="flex w-56 shrink-0 flex-col gap-2">
           {kind === 'pattern' && <PatternParams effect={effect} update={update} />}
@@ -2730,6 +3439,18 @@ export function EffectEditor({ effectTabHost, effectToolsHost }: { effectTabHost
           {kind === 'movement' && <MovementParams effect={effect} update={update} />}
         </div>
       </div>
+      {paletteMenu && (
+        <div ref={paletteMenuRef} role="menu" aria-label="Effect actions" className="fixed z-[300] min-w-48 rounded border border-line bg-panel p-1 shadow-xl" style={{ left: paletteMenuPos.left, top: paletteMenuPos.top }}>
+          <button
+            type="button" role="menuitem"
+            className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2"
+            onClick={() => { setEffectInPalette(effect.id, effect.inPalette === false); setPaletteMenu(null) }}
+          >
+            {effect.inPalette === false ? 'Add to Preset Palette' : 'Remove from Preset Palette'}
+          </button>
+          <button type="button" role="menuitem" className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2" onClick={() => setPaletteMenu(null)}>Close</button>
+        </div>
+      )}
     </div>
   )
 }

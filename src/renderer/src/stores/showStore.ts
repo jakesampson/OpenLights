@@ -1,21 +1,21 @@
-import type { FanDef, FrameConfig, LiveControl, LiveObjectStyle } from '@shared/types'
+import type { FanDef, FaderControlProperty, FrameConfig, LiveControl, LiveObjectStyle, SpeedModifierAspect } from '@shared/types'
 import { cuesToPresets } from '@shared/cueConversion'
 import { resolveCue, resolveCueValues, fanPresetFixtureValues } from '@shared/cueResolution'
 import { fanColourToBeams } from '@shared/fixtureProfiles'
 import { prunePageValues, switchLivePage, type PageActiveValues } from '../lib/pageSwitch'
-import { exclusiveSiblings, liveOutputLevels, setFrameConfig, touchingGroupSiblings } from '../lib/liveFrames'
+import { exclusiveSiblings, frameForCue, frameMembers, liveOutputLevels, setFrameConfig, touchingGroupSiblings } from '../lib/liveFrames'
 import { orderedLiveControls } from '../lib/cuePriority'
-import { applyLiveDrop, type LiveDropPayload, type LiveDropTarget } from '../lib/liveDrops'
-import { applyCueContents, type CueContentsCommand } from '../lib/cueContents'
-import { editCueList as applyCueListCommand, type CueListCommand } from '../lib/cueListEditing'
-import { manualCrossfade, manualCrossfadeNextIndex, manualCrossfadeProgress } from '../lib/cueListPlayback'
+import { isLatchingControl } from '../lib/liveControlBehavior'
+import { applyLiveDrop, normalizeDropPayload, type LiveDropPayload, type LiveDropTarget } from '../lib/liveDrops'
+import { applyCueContents, applyCueDefContents, type CueContentsCommand } from '../lib/cueContents'
+import { editCueList as applyCueListCommand, type CueListCommand, nextListCueName, renumberCueNames, addCueListGroup as buildCueListGroup } from '../lib/cueListEditing'
+import { manualCrossfade, manualCrossfadeNextIndex, manualCrossfadeProgress, nextEnabledIndex } from '../lib/cueListPlayback'
 import { stepFrame } from '../lib/frameStepping'
 import {
-  copyObjects, deleteObjects, duplicateObjects, isClipboardEmpty, moveObjects,
-  objectsInRect, pasteObjects, renameObject, resizeObject, setAttachment, setObjectStyle,
+  copyObjects, deleteObjects, duplicateObjects, isClipboardEmpty, moveObjects, newCueObject,
+  objectsInRect, pasteObjects, renameObject, resizeObject, resizeObjectTo, setAttachment, setObjectStyle,
   type PageClipboard, type PageObjectRef, type Rect
 } from '../lib/livePageObjects'
-import { addOverridesTargetIds } from '../lib/liveOverrideTargets'
 import { evaluateFan } from '../lib/fanning'
 import { matchesPresetCategory } from '../lib/presetProperties'
 import { autoPresetName, derivePresetCategory, uniquePresetName } from '../lib/presetAutoName'
@@ -33,6 +33,7 @@ import { nextGroupName } from '../lib/fixtureGroups'
 import { sanitizeStageObjectPatch } from '../lib/stageObjectGeometry'
 import { locateFixturePatch } from '../lib/locateFixtures'
 import { configureLocateOutput } from '../lib/output'
+import { emptyTimelineLayer, resolveMarkerCue, timelineRefKey, type TimelineLayerState } from '../lib/timelineLayer'
 import type {
   AutomationDef,
   CueListDef,
@@ -46,7 +47,10 @@ import type {
   PresetCategory,
   PreviewTruss,
   CueDef,
-  ShowDef
+  ShowDef,
+  TimelineMarkerDef,
+  TimelineRef,
+  TimelineSongDef
 } from '@shared/types'
 import type { LivePage } from '@shared/types'
 import type { StageObject } from '@shared/types'
@@ -64,9 +68,11 @@ import { releaseOverrides } from '../lib/propertyOverrides'
 import { computeCueChannels, fixtureAttributes } from '../lib/automationRuntime'
 import { completePresetBaseColour } from '../lib/presetColor'
 import { effectiveIntensityLevels, liveIntensityLevels, resolvedActiveCueValues, withEffectiveIntensity } from '../lib/effectiveIntensity'
-import { allZeroPatch, getCurrentPatch, getEffectTime, sendChannels, sendImmediate, setBlindOutput, setFreezeOutput, setHighlightOutput, setEffectBlackout, configureSequences, configurePresetOutput, configureLiveOutput, configureOverrideOutput, suppressPresetsForCue } from '../lib/output'
-import { computeEffectPatch } from '../lib/effects'
+import { allZeroPatch, completedSequenceIds, getCurrentPatch, getEffectTime, sendChannels, sendImmediate, setBlindOutput, setFreezeOutput, setHighlightOutput, setEffectBlackout, configureSequences, configurePresetOutput, configureLiveOutput, configureOverrideOutput, suppressPresetsForCue, patchBrightness, lerpLevels, reassertBase } from '../lib/output'
+import { resolveFadeMs, activeLivePageFadeMs } from '../lib/fadeTimes'
+import { computeEffectPatch, orderedEffectFixtures } from '../lib/effects'
 import { fixtureChannelMap } from '@shared/fixtureProfiles'
+import { LIVE_CUE_SIZE, LIVE_FADER_HORIZONTAL_SIZE, LIVE_FADER_VERTICAL_SIZE } from '@shared/liveObjectDefaults'
 
 interface ShowState {
   locked: boolean
@@ -81,7 +87,6 @@ interface ShowState {
   undo: () => void
   redo: () => void
   show: ShowDef | null
-  cues: CueDef[]
   presets: PresetDef[]
   activeSequenceIds: string[]
   toggleSequence: (id: string) => void
@@ -95,6 +100,79 @@ interface ShowState {
   /** Live Edit mode for the active Live page (LightKey "Edit Live View"). UI-only state, like the page selection: it is not persisted in the show, not undo history, and it does not gate firing — cues fire the same in Live and in Edit (see LiveWorkspace). */
   liveEditing: boolean
   setLiveEditing: (editing: boolean) => void
+  /** Timeline mode (Jake, 2 Dec 2026): Edit lets the operator place
+   *  and move markers and drop cues onto the strip; Playback locks
+   *  the strip — markers cannot move, drops are rejected, and the
+   *  palette / Live drag sources are disabled — so nothing can be
+   *  accidentally edited while a song is playing live. Transport
+   *  still works in both modes. Session-only, never persisted. */
+  timelineMode: 'edit' | 'playback'
+  setTimelineMode: (mode: 'edit' | 'playback') => void
+  /** The marker whose Get Info inspector is open (Jake, 2 Dec 2026):
+   *  the inspector beside the Live canvas is the editing surface
+   *  for a timeline marker — its references resolved live, its time,
+   *  length and fade. Session-only, never persisted, never in the
+   *  undo history. Null when no marker inspector is open. */
+  inspectorMarker: { songId: string; markerId: string } | null
+  setInspectorMarker: (ref: { songId: string; markerId: string } | null) => void
+  /** Timeline songs (Jake, 2 Dec 2026): add / remove / rename a song,
+   *  place / move / remove markers, and drop references onto markers.
+   *  The songs live in the show file (show.timelines); the actions
+   *  below are the only writers, one undo entry each. A marker holds
+   *  NO cue of its own — only references to the palette preset /
+   *  effect / sequence, Live button cue or cuelist step cue it was
+   *  dragged from (Timeline v3: the marker is just a reference). */
+  addTimelineSong: (name: string, audioPath?: string, bpm?: number) => string
+  removeTimelineSong: (songId: string) => void
+  updateTimelineSong: (songId: string, patch: Partial<TimelineSongDef>) => void
+  addTimelineMarker: (songId: string, marker: TimelineMarkerDef) => void
+  /** Place a marker holding the given references (a palette drop of
+   *  one or several presets / sequences / effects, already converted
+   *  to refs by the drop site). Returns the marker id, or null when
+   *  the refs list is empty. */
+  addTimelineMarkerFromDrop: (songId: string, timeSec: number, refs: TimelineRef[], fadeMs?: number) => string | null
+  /** Place a marker holding one reference (a Live button's cue or a
+   *  cuelist step's cue, dragged from its holder). Returns the marker
+   *  id. */
+  addTimelineMarkerFromRef: (songId: string, timeSec: number, ref: TimelineRef, fadeMs?: number) => string | null
+  /** Drop references onto an EXISTING marker: they join its list
+   *  (the drop-onto-a-button rule — see dropOnLivePage). References
+   *  already on the marker are not duplicated. */
+  addToTimelineMarker: (songId: string, markerId: string, refs: TimelineRef[]) => void
+  updateTimelineMarker: (songId: string, markerId: string, patch: Partial<TimelineMarkerDef>) => void
+  /** Remove one reference from a marker. A marker left with no
+   *  references is removed with it — it is only a pointer, nothing
+   *  to trigger (Jake, 2 Dec 2026). */
+  removeTimelineMarkerRef: (songId: string, markerId: string, ref: TimelineRef) => void
+  /** Deleting a marker does not touch the items it references — the
+   *  marker is a view, not the owner. */
+  removeTimelineMarker: (songId: string, markerId: string) => void
+  /** The Timeline layer (Jake, 2 Dec 2026 — Timeline v3): which
+   *  markers have fired, in firing order, for the song now playing.
+   *  Session-only, never persisted, never in the undo history —
+   *  playback actions, not editing commands. The layer's values are
+   *  derived from the fired markers' live-resolved references (see
+   *  lib/timelineLayer), so editing a source updates a fired marker
+   *  automatically. */
+  timelineLayer: TimelineLayerState
+  /** A marker has fired: its references join the layer (moved to the
+   *  end when already fired, so a re-fire wins again). */
+  applyTimelineMarker: (songId: string, markerId: string, fadeMs: number) => void
+  /** A length-marker's end was crossed: its references leave the
+   *  layer, falling back to the underlying look over the marker's
+   *  own fade. A marker that never fired is a no-op. */
+  expireTimelineMarker: (songId: string, markerId: string) => void
+  /** The timeline stopped or the track ended: the whole layer clears
+   *  and the rig returns to the underlying look. */
+  clearTimelineLayer: () => void
+  /** Rebuild the layer from exactly these markers (a seek backwards
+   *  re-applies the markers at or before the playhead). */
+  rebuildTimelineLayer: (songId: string, markerIds: string[], fadeMs: number) => void
+  /** Alignment guides off (Video 2 Shortcuts panel, "A = Disable
+   * alignment"): while off, dragging and resizing snap to the 10px
+   * grid only, with no edge guides and no edge snapping. UI-only. */
+  liveAlignmentOff: boolean
+  setLiveAlignmentOff: (off: boolean) => void
   /** Preview edit mode (LightKey Guide p.53, "Edit the Preview"): the header Edit button toggles it, and the StagePreview becomes editable — fixtures and trusses can be moved, the grid is shown. UI-only state, like liveEditing: not persisted, not undo history. */
   previewEditing: boolean
   setPreviewEditing: (editing: boolean) => void
@@ -111,6 +189,13 @@ interface ShowState {
   selectedPageObjects: PageObjectRef[]
   pageClipboard: PageClipboard | null
   manualOverrides: Record<string, Record<string, number>>
+  /** Fanned values saved in Design without a cue being edited ad-hoc
+   * live here, beside the overrides they ride on (Guide ch.8, p.122:
+   * fanned properties appear in Overrides) — session-only, never
+   * persisted, so a fan stays re-editable from the Design panel without
+   * minting a cue. A fan id lives in exactly one place: here, or on
+   * the cue being edited ad-hoc (its `fans`). */
+  manualFans: FanDef[]
   /** The OFL library as the main process last reported it (Jake,
    *  20 Nov 2026, image-18): the migration needs it to heal stale OFL
    *  fixture snapshots, and migrateShow cannot see the main process on
@@ -118,6 +203,12 @@ interface ShowState {
    *  not undo history. */
   oflProfiles: FixtureProfile[]
   setOflProfiles: (profiles: FixtureProfile[]) => void
+  /** Counts the OFL heals that actually changed the open show's fixtures
+   *  (Jake, 23 Nov 2026 — the quit hang): the heal is load-time
+   *  normalisation, not a user edit, so ProjectBar re-bases the saved
+   *  snapshot when this changes instead of marking the show Unsaved.
+   *  Not persisted in the show, not undo history. */
+  oflHealRevision: number
   automations: AutomationDef[]
   effects: EffectDef[]
   cueLists: CueListDef[]
@@ -164,7 +255,12 @@ interface ShowState {
   setNewProjectTemplate: (template: ShowTemplate | null) => void
   bpm: number
   isPlaying: boolean
-  activeCueId: string | null
+  /** The active cue, identified by its HOLDER (Jake, 27 Nov 2026 — the
+   *  project-wide cue store is gone). Resolve it with resolveActiveCue()
+   *  (exported below); its id is activeCueId(state). A button's cue is
+   *  { kind: 'button', pageId, controlId }; a cuelist step's cue is
+   *  { kind: 'step', listId, stepId }. */
+  activeCueRef: ActiveCueRef | null
   selectedFixtureIds: string[]
   selectedBeams: { fixtureId: string; beamId: string }[]
   selectFixtureBeam: (fixtureId: string, beamId: string, additive?: boolean) => void
@@ -176,6 +272,10 @@ interface ShowState {
   activeCueListId: string | null
   activeCueIndex: number
   cuePlaying: boolean
+  /** Playback paused (the ❚❚ transport button, Guide ch.11, p.218):
+   *  the current cue stays lit but its hold time stops running. A Go,
+   *  a jump or Stop clears it. Session-only, never persisted. */
+  cuePaused: boolean
   cueRevision: number
   manualCrossfade: number
   /**
@@ -194,6 +294,13 @@ interface ShowState {
   setStartupMode: (mode: 'none' | 'restore') => void
   showForSave: () => ShowDef | null
   setLivePages: (pages: LivePage[]) => void
+  /** Link a cue into a button, or clear it (cue undefined). The cue is
+   *  COPIED into the button — pass a CueDef, never an id — and the copy
+   *  gets a fresh id when its id is already held elsewhere, so two
+   *  holders never share one cue id. Clearing the button drops its cue
+   *  outright (there is nothing left to sweep). Editing a button's cue
+   *  goes through updateCue, not this. */
+  setControlCue: (controlId: string, cue?: CueDef) => void
   dropOnLivePage: (payload: LiveDropPayload, target: LiveDropTarget, split?: boolean) => void
   setLiveValue: (id: string, value: number) => void
   getLiveOutputLevels: () => Record<string, number>
@@ -206,14 +313,64 @@ interface ShowState {
   clearPageObjectSelection: () => void
   moveSelectedPageObjects: (dx: number, dy: number) => void
   resizePageObject: (ref: PageObjectRef, width: number, height: number) => void
+  /** Resize anchored at any corner/edge (8-handle resize): the new
+   * top-left as well as the size, so the opposite edge stays put. */
+  resizePageObjectTo: (ref: PageObjectRef, x: number, y: number, width: number, height: number) => void
   renamePageObject: (ref: PageObjectRef, name: string) => void
   attachPageObject: (ref: PageObjectRef, targetId: string | null) => void
   setPageObjectStyle: (ref: PageObjectRef, patch: Partial<LiveObjectStyle>) => void
   configureFrame: (frameId: string, patch: Partial<FrameConfig>) => void
   editCueContents: (controlId: string, command: CueContentsCommand) => void
+  /** The same contents commands against a cue definition — its preset /
+   * sequence references and its own ad-hoc fixtureValues (Jake, 27 Nov
+   * 2026: a button's Get Info list edits the CUE's ingredients). */
+  editCueDefContents: (cueId: string, command: CueContentsCommand) => void
+  /**
+   * Promote a cue's / button's ad-hoc values to a reusable preset
+   * (Video 2: right-click Ad hoc properties → Add to Palette): the
+   * preset joins the cue's (or button's) contents and the ad-hoc values
+   * are cleared, so the look is unchanged. Returns the new preset id,
+   * or null when there was nothing to promote.
+   */
+  promoteAdHocToPreset: (source: { cueId: string } | { controlId: string }) => string | null
+  /**
+   * Add Previous/Next step buttons to a frame (Guide ch.11 p.188):
+   * 'previous' / 'next' / 'both' create the small step buttons at the
+   * frame's bottom edge; 'none' removes them.
+   */
+  configureFramePrevNext: (frameId: string, mode: 'none' | 'previous' | 'next' | 'both') => void
+  /** Move a button out of its frame (LightKey's "Remove From Frame"):
+   * it drops just below the frame, so frame stepping and the frame's
+   * Previous/Next buttons no longer include it. No-op when the button
+   * is not in a frame. */
+  removeFromFrame: (controlId: string) => void
+  /** Release the buttons / cues running sequences that have finished
+   * their last pass (Video 2: run-once sequences auto-deactivate when
+   * finished; looping ones never complete). */
+  deactivateCompletedSequences: () => void
   configureCueTiming: (controlId: string, patch: Partial<NonNullable<LiveControl['timing']>>) => void
   configureCueAppearance: (controlId: string, patch: Partial<NonNullable<LiveControl['appearance']>>) => void
+  /** Change a button's type (LightKey's Control Type menu, guide
+   * p.204): Push Button, Fader Horizontal or Fader Vertical. The
+   * button is released first, then the type is patched. Behaviour is
+   * a separate field — see configureControlBehavior. */
+  configureControlType: (controlId: string, type: LiveControl['type']) => void
+  /** Change a Push Button's behaviour (LightKey's Behavior menu, guide
+   * p.204): Toggle latches, Flash is momentary. The button is released
+   * first, then the behaviour is patched. Faders have no behaviour. */
+  configureControlBehavior: (controlId: string, behavior: NonNullable<LiveControl['behavior']>) => void
+  /** Toggle one of LightKey's modifiers in the button's selected set
+   * (guide ch.11, pp.205–207 — the Modifiers submenu). The selection
+   * is what the menu proves; the Live-view value control and output
+   * application are not built yet. */
+  toggleCueModifier: (controlId: string, modifier: string) => void
   configureCueModifiers: (controlId: string, patch: Partial<NonNullable<LiveControl['modifiers']>>) => void
+  /** Set a fader's Controls scope (LightKey guide ch.11, p.204): 'all'
+   *  or the one property the fader value affects. */
+  configureFaderControls: (controlId: string, controls: 'all' | FaderControlProperty) => void
+  /** Set which aspects the Speed modifier affects (guide pp.206–207,
+   *  the Speed modifier's Options menu). */
+  configureSpeedModifierOptions: (controlId: string, options: SpeedModifierAspect[]) => void
   configureCuePriority: (controlId: string, priority: number) => void
   configureCueFrameStep: (controlId: string, action?: 'next' | 'previous') => void
   editCueListCommand: (listId: string, command: CueListCommand) => void
@@ -243,6 +400,21 @@ interface ShowState {
    * the selection moves away or the preset is deleted. */
   previewPresetId: string | null
   setPreviewPresetId: (id: string | null) => void
+  /**
+   * The contents row selected in a cue button's Get Info inspector
+   * (Jake, 27 Nov 2026 — LightKey cue editing, Video 2): the palette
+   * highlights the item and the Preview labels the fixtures its values
+   * touch. Session-only, never persisted.
+   */
+  contentsPreview: { kind: 'preset' | 'sequence' | 'effect' | 'ad-hoc'; id: string; values: Record<string, Record<string, number>> } | null
+  setContentsPreview: (preview: ShowState['contentsPreview']) => void
+  /**
+   * Ask the palette to reveal an item (Show in Palette): the panel
+   * expands the group holding it and scrolls it into view. The nonce
+   * makes a repeat reveal of the same item fire again.
+   */
+  paletteReveal: { kind: 'preset' | 'sequence' | 'effect'; id: string; nonce: number } | null
+  setPaletteReveal: (kind: 'preset' | 'sequence' | 'effect', id: string) => void
   locateFixtures: (ids: string[]) => void
   setBpm: (bpm: number) => void
   setAudioPath: (path: string | null) => void
@@ -266,6 +438,13 @@ interface ShowState {
   parentFixtureGroup: (id: string, parentId: string | null) => void
   moveFixtureGroup: (id: string, direction: -1 | 1) => void
   removeFixtureGroup: (id: string) => void
+  /** Dissolve every group containing a selected fixture (Layout >
+   *  Ungroup / right-click → Ungroup, Guide p.64). The fixtures stay
+   *  selected and become ungrouped; groups that contained no selected
+   *  fixture are untouched. Unlike the Fixture groups panel's Delete
+   *  (which removes one named group record), this works from the
+   *  canvas selection. */
+  ungroupSelectedFixtures: () => void
   updateSelectedFixtures: (values: Record<string, number>, manual?: boolean) => void
   setSelectedColor: (color: RgbColor, manual?: boolean) => void
   /** Set the base colour (the wheel's hue / saturation / brightness) on
@@ -295,13 +474,19 @@ interface ShowState {
   saveFan: (fan: FanDef) => void
   deleteFan: (id: string, keepValues: boolean) => void
   activateCue: (id: string) => void
+  /** Turn the active cue off (Jake, 26 Nov 2026): clicking the lit cue
+   * in the Live tab's Cues section deactivates it — the rig fades back
+   * to the base look with no cue. Activation-only callers (wizard,
+   * cue-list playback, MIDI, number keys, search) keep using
+   * activateCue; only the LiveTab cue button toggles. */
+  deactivateCue: () => void
   /** Re-send the base look (the active cue, or the defaults when no cue
    * is active) with the current effective intensities — the base is
    * otherwise only recomputed when a cue activates, so a dimmer drag
    * after that would leave it stale (Jake, 20 Nov 2026: the dimmer
    * drags but no light appears). Called after any manual-override
    * change. A no-op under blackout or with no show open. */
-  refreshBaseOutput: () => void
+  refreshBaseOutput: (fadeMs?: number) => void
   flashCue: (id: string) => void
   endFlash: () => void
   capturePreset: (name: string, category: PresetCategory) => void
@@ -364,15 +549,33 @@ interface ShowState {
   duplicateSequenceStep: (id: string, stepId: string) => void
   moveSequenceStep: (id: string, stepId: string, toIndex: number) => void
   reorderSequenceSteps: (id: string, order: 'backward' | 'random', seed?: number) => void
-  addCue: () => CueDef
-  /** Create a cue AND make it active when no cue is active (the write
-      paths' model — mirroring updateSelectedFixtures). addCue on its own
-      deliberately does not activate (the Add-cue button's behaviour), so
-      write paths that assumed it did must call this instead. */
-  ensureActiveCue: () => void
-  duplicateCue: (id: string) => void
+  /** Build a new cue from the active look (LightKey, Guide ch.11
+   *  p.191) — a FACTORY, not a store write (Jake, 27 Nov 2026: there
+   *  is no cue list to add it to any more). Place the returned cue
+   *  with setControlCue (button) or addCueToList / addCueToListAt
+   *  (cuelist step); until then it lives only in the caller's hands. */
+  addCue: (ids?: { presetIds?: string[]; sequenceIds?: string[] }, name?: string) => CueDef
+  /** Create a cue AND append it to a cuelist in one update (LightKey,
+      Guide ch.11 pp.191–192): the cuelist "+ Cue" button and a palette
+      drag onto a cuelist widget both land here, so "+ Cue" works from
+      zero cues and a drag mints the cue it drops. Returns the new cue
+      id, or '' when the list does not exist. */
+  addCueToList: (listId: string, ids?: { presetIds?: string[]; sequenceIds?: string[] }, name?: string) => string
+  /**
+   * LightKey's New Cue (Guide ch.11, p.191): add a cue to a cuelist at
+   * an index — below the clicked step, above it with Shift, at the end
+   * with no anchor. The cue is auto-numbered ("001 New Cue", …) and
+   * captures the active presets and sequences plus overridden
+   * properties as ad-hoc properties, exactly as buildNewCue does. A
+   * new cue's fade time is 500ms — LightKey's default, proven by
+   * Jake's screenshots (both new steps show 00:00.5). Returns the new
+   * cue's id so the caller can open its inspector.
+   */
+  addCueToListAt: (listId: string, index?: number, ids?: { presetIds?: string[]; sequenceIds?: string[] }, name?: string) => string
+  /** Patch the inline cue with this id, wherever it lives (its button
+   *  or its cuelist step) — the edit lands in that one holder's copy
+   *  only. Re-sends the output when the patched cue is the active one. */
   updateCue: (id: string, patch: Partial<CueDef>) => void
-  deleteCue: (id: string) => void
 
   addFixture: (preset: FixturePreset, name?: string, group?: string) => void
   addProfileFixtures: (profile: FixtureProfile, options: PatchOptions) => void
@@ -396,7 +599,7 @@ interface ShowState {
   pasteStageObjects: () => string[]
   duplicateStageObjects: (ids: string[]) => string[]
   flipStageObjects: (ids: string[], axis: 'x' | 'y') => void
-  orderStageObjects: (ids: string[], side: 'front' | 'back') => void
+  orderStageObjects: (ids: string[], side: 'front' | 'back' | 'forward' | 'backward') => void
   removeFixture: (id: string) => void
   duplicateFixture: (id: string) => void
   reassignFixtureProfile: (id: string, profile: FixtureProfile, modeId?: string) => void
@@ -409,6 +612,12 @@ interface ShowState {
 
   addEffect: (effect: EffectDef) => void
   updateEffect: (id: string, patch: Partial<EffectDef>) => void
+  /** Add / remove an effect from the Preset Palette (Jake, 28 Nov
+   *  2026): creating an effect does not put it in the palette — it is
+   *  added explicitly from the effect row's right-click menu, and can
+   *  be removed the same way. Removing it from the palette does not
+   *  delete or stop the effect; it only hides the row. */
+  setEffectInPalette: (id: string, inPalette: boolean) => void
   removeEffect: (id: string) => void
   /** Duplicate an effect — the guide's Overlay path (p.173): a second effect
    *  for the same property, added on top of the first. */
@@ -420,10 +629,41 @@ interface ShowState {
    *  Preview. Session-only: never persisted. */
   editingEffectId: string | null
   setEditingEffectId: (id: string | null) => void
+  /** Custom-order number editing in the Preview (Guide pp.152-153): the
+   *  effect being numbered and the draft numbers. Session-only: never
+   *  persisted — OK writes the numbers onto the effect, Cancel / Esc
+   *  discards the draft, and closing or switching the effect editor
+   *  cancels the mode. */
+  customOrderEditing: { effectId: string; numbers: Record<string, number> } | null
+  startCustomOrderEditing: (effectId: string) => void
+  setCustomOrderNumber: (fixtureId: string, value: number) => void
+  confirmCustomOrder: () => void
+  cancelCustomOrderEditing: () => void
   /** The property the effects chooser (Guide ch.10) is open for, below the
    *  Preview. Session-only: never persisted. */
   effectChooserAttribute: string | null
   setEffectChooserAttribute: (attribute: string | null) => void
+  /** The template effect currently previewing from the chooser (Jake,
+   *  25 Nov 2026: click a template tile to preview it live on the
+   *  selected fixtures, click the Add button to apply it). Session-only:
+   *  never stored on a fixture, never captured into cues, never
+   *  persisted — it runs only through the output runtime, and stops
+   *  when the chooser closes, the editor opens, or another show loads. */
+  previewEffect: EffectDef | null
+  /** Id of the template the preview effect was built from (for the
+   *  click-again-to-stop toggle). */
+  previewEffectTemplateId: string | null
+  /** Start a chooser preview (effect + its template id), or stop it
+   *  with null. */
+  setPreviewEffect: (effect: EffectDef | null, templateId?: string | null) => void
+  /** The preset palette's right-click menu asked to save the effect
+   *  currently being designed (Jake, 2 Dec 2026) — a counter, not a
+   *  flag, so a repeat ask fires again. The save itself runs in
+   *  EffectEditor, where the tile-save paths (and their Replace/Overlay
+   *  conflict flow) already live; the palette menu only has to ask.
+   *  Session-only: never persisted. */
+  paletteEffectSaveRequest: number
+  requestPaletteEffectSave: () => void
   effectClipboard: EffectDef | null
   copyEffect: (id: string) => void
   pasteEffect: () => string | null
@@ -484,18 +724,48 @@ interface ShowState {
   removeMovementPath: (id: string) => void
   duplicateMovementPath: (id: string) => string | null
 
-  addCueList: (name?: string) => void
+  addCueList: (name?: string) => string
   updateCueList: (id: string, patch: Partial<CueListDef>) => void
   renameCueList: (id: string, name: string) => void
   removeCueList: (id: string) => void
+  /** Renumber (Guide ch.11, p.195): re-number the given steps (or all
+   *  steps when none are given) in list order, starting from the first
+   *  step's leading number, or 1. Renames each step's OWN cue — a cue
+   *  copied into a button or another list keeps its name (Jake,
+   *  27 Nov 2026 — inline copies are separate). */
+  renumberCueList: (listId: string, stepIds?: string[]) => void
+  /** New Group (Guide ch.11, p.192): an empty named group below the
+   *  given step (or at the end). Returns the group's id. */
+  addCueListGroup: (listId: string, name: string, afterStepId?: string | null) => string
+  /** New Group From Selection (Guide ch.11, p.192): wrap the given
+   *  steps in a new named group. Returns the group's id. */
+  addCueListGroupFromSelection: (listId: string, stepIds: string[], name: string) => string
+  renameCueListGroup: (listId: string, groupId: string, name: string) => void
+  /** Delete a group: the group header goes away and its steps stay,
+   *  ungrouped, in place — the cues are not deleted. (LightKey's
+   *  guide does not say what deleting a group does to its cues; this
+   *  is the conservative reading, reported to Jake.) */
+  removeCueListGroup: (listId: string, groupId: string) => void
   addCueStep: (listId: string, cueId?: string) => void
   updateCueStep: (listId: string, stepId: string, patch: Partial<CueStepDef>) => void
   removeCueStep: (listId: string, stepId: string) => void
   moveCueStep: (listId: string, stepId: string, direction: -1 | 1) => void
+  /** Duplicate cue step(s) (Guide ch.11, p.189 — "When you add a new
+   *  cue or duplicate a cue, Lightkey automatically increments the new
+   *  cue's number"): each given step's cue is copied (new id, all
+   *  contents, timing and step settings) and inserted immediately
+   *  after the original, named with the next number in the list
+   *  ("003 New Cue", …). The LIST itself is never duplicated — a page
+   *  can only hold one cuelist (Guide ch.11, p.190). One undo step. */
+  duplicateCueSteps: (listId: string, stepIds: string[]) => void
   setActiveCueList: (id: string | null) => void
-  goToCue: (listId: string, index: number) => void
+  goToCue: (listId: string, index: number, fadeMsOverride?: number) => void
   cueNext: () => void
   cuePrev: () => void
+  /** Pause or resume cuelist playback (Guide ch.11, p.218). Pausing
+   *  holds the current cue lit and stops its hold time; it has no
+   *  effect unless the current cue has a hold time. */
+  setCuePaused: (paused: boolean) => void
   setManualCrossfade: (value: number) => void
   stepLiveFrame: (frameId: string, direction: -1 | 1) => void
   stopCue: () => void
@@ -555,7 +825,7 @@ function nextCueNumber(cues: CueDef[]): number {
 }
 
 /** Momentary flash: remembers the look to return to on release. */
-let flashState: { patch: Record<number, number>; activeCueId: string | null } | null = null
+let flashState: { patch: Record<number, number>; activeCueRef: ActiveCueRef | null } | null = null
 
 /** In-place preset editing (LightKey, Guide ch.9): the preset as it was when
  * editing started, plus the active-preset and fixture selection to restore
@@ -579,6 +849,45 @@ function mergeManualOverrides(current: Record<string, Record<string, number>>, p
   const next = { ...current }
   for (const [fixtureId, values] of Object.entries(patch)) next[fixtureId] = { ...next[fixtureId], ...values }
   return next
+}
+
+/** Remove exactly the keys a fan's evaluation wrote, from a
+ * fixture-values map (a cue's fixtureValues or the manual overrides).
+ * The evaluated keys — not the fan's attribute name — so a beam fan
+ * (whose keys are the beams' own properties) and a colour fan (whose
+ * values land as red/green/blue, or cyan/magenta/yellow on a CMY
+ * fixture) scrub precisely what was written. Empty fixture entries
+ * are kept, as deleteFan always has. */
+function scrubFanValues(
+  fixtureValues: Record<string, Record<string, number>>,
+  values: Record<string, Record<string, number>>
+): Record<string, Record<string, number>> {
+  const next = structuredClone(fixtureValues)
+  for (const [fixtureId, patch] of Object.entries(values)) {
+    if (!next[fixtureId]) continue
+    for (const attr of Object.keys(patch)) delete next[fixtureId][attr]
+  }
+  return next
+}
+
+/** Drop session fans whose values no longer exist in the overrides:
+ * clearing a fanned property (brush, per-fixture ✕, Clear all)
+ * removes the fan with it (Guide p.123: delete fanning and clear
+ * the property) — otherwise a fan with no values would sit in the
+ * Design panel and re-create them on its next commit. A fan
+ * survives while any of its fixtures still holds one of its
+ * evaluated attributes. */
+function pruneManualFans(
+  manualOverrides: Record<string, Record<string, number>>,
+  manualFans: FanDef[],
+  fixtures: FixtureDef[]
+): FanDef[] {
+  if (!manualFans.length) return manualFans
+  return manualFans.filter((fan) => {
+    const values = evaluateFan(fixtures, fan)
+    return Object.entries(values).some(([fixtureId, patch]) =>
+      Object.keys(patch).some((attr) => manualOverrides[fixtureId]?.[attr] !== undefined))
+  })
 }
 
 /** Merge the current overrides into an ad-hoc layer (a cue's
@@ -615,10 +924,189 @@ function capturableAttributes(fixture: FixtureDef): Set<string> {
   return attrs
 }
 
-function newCueFixtureValues(fixtures: FixtureDef[], manualOverrides: Record<string, Record<string, number>>): CueDef['fixtureValues'] {
+/** The cue's ad-hoc layer (LightKey's "Ad hoc properties", Guide ch.11
+ * p.191): ONLY the overridden properties. The full default set must NOT
+ * be written here — resolveCueValues applies the cue's own values after
+ * its presets, so defaults carried in the cue would clobber the presets
+ * it references (a drag-created cue would resolve to defaults, not the
+ * dragged preset). The output path fills missing attributes with the
+ * fixture defaults itself (computeCueChannels zeroMissing), so a
+ * preset-less cue still comes out at its defaults. */
+function newCueAdHocValues(fixtures: FixtureDef[], manualOverrides: Record<string, Record<string, number>>): CueDef['fixtureValues'] {
   const fixtureValues: CueDef['fixtureValues'] = {}
-  for (const fixture of fixtures) fixtureValues[fixture.id] = { ...defaultFixtureValues(fixture), ...manualOverrides[fixture.id] }
+  for (const fixture of fixtures) {
+    const override = manualOverrides[fixture.id]
+    if (override && Object.keys(override).length > 0) fixtureValues[fixture.id] = { ...override }
+  }
   return fixtureValues
+}
+
+/** Build a new cue the LightKey way (Guide ch.11, p.191): the active
+ * presets and sequences, plus the overridden fixture properties as ad
+ * hoc values. Explicit ids (a palette drag onto a cuelist) replace the
+ * active look — the dragged objects are the cue; the ad hoc layer is
+ * always the current overrides, in both cases. */
+function buildNewCue(state: ShowState, explicit?: { presetIds?: string[]; sequenceIds?: string[]; effectIds?: string[] }, name?: string): CueDef {
+  const fixtures = state.show?.fixtures ?? []
+  return {
+    id: crypto.randomUUID(),
+    name: name?.trim() || `Cue ${nextCueNumber(collectInlineCues(state.show, state.cueLists))}`,
+    presetIds: explicit
+      ? [...new Set(explicit.presetIds ?? [])].filter((id) => state.presets.some((p) => p.id === id))
+      : [...state.activePresetIds].filter((id) => state.presets.some((p) => p.id === id)),
+    sequenceIds: explicit
+      ? [...new Set(explicit.sequenceIds ?? [])].filter((id) => state.show?.sequences?.some((s) => s.id === id))
+      : [...state.activeSequenceIds].filter((id) => state.show?.sequences?.some((s) => s.id === id)),
+    // Effects join the cue the same way (Jake, 2 Dec 2026 —
+    // Timeline/Cue v2: a cue can hold effects); ids that are not
+    // project effects are dropped, as presets/sequences are above.
+    effectIds: explicit
+      ? [...new Set(explicit.effectIds ?? [])].filter((id) => state.effects.some((e) => e.id === id))
+      : [],
+    fixtureValues: newCueAdHocValues(fixtures, state.manualOverrides),
+    fadeMs: state.show?.preferences?.defaultFadeMs ?? 1000
+  }
+}
+
+/** The holder of a cue (Jake, 27 Nov 2026 — the project-wide cue
+ *  store is gone, so a cue is identified by WHERE it lives). The active
+ *  cue is one of these (see activeCueRef); a cue on a button and the
+ *  "same" cue in a list are two separate copies in two holders. */
+export type ActiveCueRef =
+  | { kind: 'button'; pageId: string; controlId: string }
+  | { kind: 'step'; listId: string; stepId: string }
+
+/** Every cue in the show, collected from its holders — Live buttons'
+ *  inline cues and cuelist steps' cues. The replacement for the old
+ *  top-level `cues` slice: there is no cue list any more, only these.
+ *  (Timeline markers hold references, not cues, so they contribute
+ *  none — Jake, 2 Dec 2026, Timeline v3.) */
+export function collectInlineCues(show: ShowDef | null, cueLists: CueListDef[]): CueDef[] {
+  const cues: CueDef[] = []
+  for (const page of show?.livePages ?? []) for (const control of page.controls) if (control.cue) cues.push(control.cue)
+  for (const list of cueLists) for (const step of list.steps) cues.push(step.cue)
+  return cues
+}
+
+/** Find the inline cue with this id, with its holder. Cue ids are
+ *  unique per holder (migration, copy and duplicate all mint fresh
+ *  ids), so a scan finds at most one. */
+export function findInlineCue(show: ShowDef | null, cueLists: CueListDef[], cueId: string): { cue: CueDef; ref: ActiveCueRef } | undefined {
+  for (const page of show?.livePages ?? []) for (const control of page.controls) if (control.cue?.id === cueId) return { cue: control.cue, ref: { kind: 'button', pageId: page.id, controlId: control.id } }
+  for (const list of cueLists) for (const step of list.steps) if (step.cue.id === cueId) return { cue: step.cue, ref: { kind: 'step', listId: list.id, stepId: step.id } }
+  return undefined
+}
+
+/** Resolve a holder reference back to its inline cue (undefined when
+ *  the holder is gone — e.g. after an undo restored a show without it). */
+export function resolveCueRef(show: ShowDef | null, cueLists: CueListDef[], ref: ActiveCueRef | null): CueDef | undefined {
+  if (!ref) return undefined
+  if (ref.kind === 'button') return show?.livePages?.find((p) => p.id === ref.pageId)?.controls.find((c) => c.id === ref.controlId)?.cue
+  if (ref.kind === 'step') return cueLists.find((l) => l.id === ref.listId)?.steps.find((s) => s.id === ref.stepId)?.cue
+  return undefined
+}
+
+/** The active cue, resolved through its holder reference. */
+export function resolveActiveCue(state: Pick<ShowState, 'show' | 'cueLists' | 'activeCueRef'>): CueDef | undefined {
+  return resolveCueRef(state.show, state.cueLists, state.activeCueRef)
+}
+
+/** The active cue's id, or null. Convenience for the paths that only
+ *  need the id (startup save, undo guards, ad-hoc editing). */
+export function activeCueId(state: Pick<ShowState, 'show' | 'cueLists' | 'activeCueRef'>): string | null {
+  return resolveActiveCue(state)?.id ?? null
+}
+
+/** Does this holder reference still resolve in this show? */
+function refResolves(show: ShowDef | null, cueLists: CueListDef[], ref: ActiveCueRef | null): boolean {
+  return ref ? resolveCueRef(show, cueLists, ref) !== undefined : false
+}
+
+/** Rewrite the inline cue with this id (button cue or cuelist step
+ *  cue) and return the show pieces carrying the change, plus the
+ *  updated cue. Returns null when no holder carries the id. Callers
+ *  persist the pieces with persistWithCuePatch (one undo entry,
+ *  however many fields the call changes). */
+function patchInlineCue(
+  state: ShowState,
+  cueId: string,
+  update: (cue: CueDef) => CueDef
+): { livePages?: LivePage[]; cueLists?: CueListDef[]; cue: CueDef } | null {
+  for (const page of state.show?.livePages ?? []) {
+    const control = page.controls.find((c) => c.cue?.id === cueId)
+    if (!control?.cue) continue
+    const cue = update(control.cue)
+    const livePages = state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((c) => c.id === control.id ? { ...c, cue } : c) } : item)
+    return { livePages, cue }
+  }
+  for (const list of state.cueLists) {
+    const step = list.steps.find((s) => s.cue.id === cueId)
+    if (!step) continue
+    const cue = update(step.cue)
+    const cueLists = state.cueLists.map((item) => item.id === list.id ? { ...item, steps: item.steps.map((s) => s.id === step.id ? { ...s, cue } : s) } : item)
+    return { cueLists, cue }
+  }
+  return null
+}
+
+/** persistState for a change that touches inline cues (plus any extra
+ *  show / state fields the call changes) — one undo entry. */
+function persistWithCuePatch(
+  state: ShowState,
+  cuePatch: { livePages?: LivePage[]; cueLists?: CueListDef[] },
+  extraShow: Partial<ShowDef> = {},
+  extraState: Partial<ShowState> = {}
+): Partial<ShowState> {
+  return persistState(
+    state,
+    { ...extraShow, ...(cuePatch.livePages ? { livePages: cuePatch.livePages } : {}), ...(cuePatch.cueLists ? { cueLists: cuePatch.cueLists } : {}) },
+    { ...extraState, ...(cuePatch.cueLists ? { cueLists: cuePatch.cueLists } : {}) }
+  )
+}
+
+/** Rewrite EVERY inline cue and return the show pieces. Used by the
+ *  fixture patch paths (a new / removed / duplicated fixture seeds or
+ *  strips its values in every cue) — the cue contents change, the
+ *  holders do not move. */
+function mapAllInlineCues(
+  state: ShowState,
+  update: (cue: CueDef) => CueDef
+): { livePages: LivePage[]; cueLists: CueListDef[] } {
+  const livePages = (state.show?.livePages ?? []).map((page) => ({ ...page, controls: page.controls.map((control) => control.cue ? { ...control, cue: update(control.cue) } : control) }))
+  const cueLists = state.cueLists.map((list) => ({ ...list, steps: list.steps.map((step) => ({ ...step, cue: update(step.cue) })) }))
+  return { livePages, cueLists }
+}
+
+/** Drop one reference from every Timeline marker (Jake, 2 Dec 2026 —
+ *  Timeline v3: a marker is just references). A marker left with no
+ *  references is removed — it is only a pointer, nothing to trigger.
+ *  Returns the new timelines array plus the markers that were
+ *  removed, so the caller can also drop them from the layer. */
+function stripTimelineRef(timelines: TimelineSongDef[], ref: TimelineRef): { timelines: TimelineSongDef[]; removedMarkers: TimelineMarkerDef[] } {
+  const removedMarkers: TimelineMarkerDef[] = []
+  const next = timelines.map((song) => {
+    const markers: TimelineMarkerDef[] = []
+    for (const marker of song.markers) {
+      const refs = marker.refs.filter((r) => timelineRefKey(r) !== timelineRefKey(ref))
+      if (refs.length) markers.push({ ...marker, refs })
+      else removedMarkers.push(marker)
+    }
+    return { ...song, markers }
+  })
+  return { timelines: next, removedMarkers }
+}
+
+/** Drop removed markers from the layer (Jake, 2 Dec 2026 — Timeline
+ *  v3): deleting a marker that has already fired removes its layer
+ *  entries, and the values fall back to the underlying look over
+ *  that marker's fade. */
+function dropMarkersFromLayer(layer: TimelineLayerState, removedMarkers: TimelineMarkerDef[]): TimelineLayerState {
+  const removedIds = new Set(removedMarkers.map((m) => m.id))
+  const fired = layer.firedMarkerIds.filter((id) => !removedIds.has(id))
+  if (fired.length === layer.firedMarkerIds.length) return layer
+  const removedFired = layer.firedMarkerIds.filter((id) => removedIds.has(id))
+  const lastRemoved = removedMarkers.find((m) => m.id === removedFired[removedFired.length - 1])
+  return { ...layer, firedMarkerIds: fired, lastFiredMarkerId: fired[fired.length - 1] ?? null, fadeMs: lastRemoved?.fadeMs ?? layer.fadeMs }
 }
 
 export function nextFreeChannel(fixtures: FixtureDef[]): number {
@@ -658,16 +1146,16 @@ export function defaultFixtureValues(fixture: FixtureDef): Record<string, number
  * liveIntensityLevels) so the base and the layers never disagree.
  */
 function liveLevelsForState(
-  state: Pick<ShowState, 'show' | 'cues' | 'activeLiveValues' | 'liveActivationOrder'>
+  state: Pick<ShowState, 'show' | 'cueLists' | 'activeLiveValues' | 'liveActivationOrder'>
 ): Record<string, number> {
   const fixtures = state.show?.fixtures ?? []
   const outputLevels = liveOutputLevels(state.show?.livePages, state.activeLiveValues ?? {})
   const controls = orderedLiveControls(state.show?.livePages, outputLevels, state.liveActivationOrder ?? {})
-  return liveIntensityLevels({ controls, levels: outputLevels, presets: state.show?.presets ?? [], cues: state.cues ?? [], fixtures })
+  return liveIntensityLevels({ controls, levels: outputLevels, presets: state.show?.presets ?? [], cues: collectInlineCues(state.show, state.cueLists), fixtures })
 }
 
 function cuePatch(
-  state: Pick<ShowState, 'show' | 'master' | 'manualOverrides' | 'activePresetIds' | 'cues' | 'activeLiveValues' | 'liveActivationOrder'>,
+  state: Pick<ShowState, 'show' | 'master' | 'manualOverrides' | 'activePresetIds' | 'cueLists' | 'activeLiveValues' | 'liveActivationOrder'>,
   cue: CueDef
 ): Record<number, number> {
   // The cue resolves through its preset references first (Piece 8): a
@@ -712,11 +1200,11 @@ function cuePatch(
  * send zeros.
  */
 function defaultsPatch(
-  state: Pick<ShowState, 'show' | 'master' | 'manualOverrides' | 'activePresetIds' | 'activeCueId' | 'cues' | 'activeLiveValues' | 'liveActivationOrder'>
+  state: Pick<ShowState, 'show' | 'master' | 'manualOverrides' | 'activePresetIds' | 'activeCueRef' | 'cueLists' | 'activeLiveValues' | 'liveActivationOrder'>
 ): Record<number, number> {
   const fixtures = state.show?.fixtures ?? []
   const levels = effectiveIntensityLevels({
-    cueValues: resolvedActiveCueValues(state.cues ?? [], state.show?.presets ?? [], state.activeCueId ?? null, fixtures),
+    cueValues: resolvedActiveCueValues(collectInlineCues(state.show, state.cueLists), state.show?.presets ?? [], activeCueId(state) ?? null, fixtures),
     activePresetIds: state.activePresetIds ?? [],
     presets: state.show?.presets ?? [],
     manualOverrides: state.manualOverrides ?? {},
@@ -733,7 +1221,7 @@ function defaultsPatch(
  * leave the last values latched on the DMX interface.
  */
 function cueOutput(
-  state: Pick<ShowState, 'show' | 'master' | 'manualOverrides' | 'activePresetIds' | 'cues' | 'activeLiveValues' | 'liveActivationOrder'>,
+  state: Pick<ShowState, 'show' | 'master' | 'manualOverrides' | 'activePresetIds' | 'cueLists' | 'activeLiveValues' | 'liveActivationOrder'>,
   cue: CueDef
 ): Record<number, number> {
   suppressPresetsForCue(Boolean(cue.blackout))
@@ -751,9 +1239,12 @@ function resendActiveCueForPreset(
   presetId: string,
   presets: PresetDef[]
 ) {
-  const cue = state.cues.find((s) => s.id === state.activeCueId)
+  const cue = resolveActiveCue(state)
   if (!cue || !(cue.presetIds ?? []).includes(presetId) || state.blackout) return
-  sendImmediate(cueOutput({ ...state, show: state.show ? { ...state.show, presets } : null }, cue))
+  // A live edit, not a transition: re-assert without a fade time, so
+  // it reaches the output at once when idle and retargets a fade in
+  // flight instead of snapping it (Jake, 24 Nov 2026).
+  reassertBase(cueOutput({ ...state, show: state.show ? { ...state.show, presets } : null }, cue))
 }
 
 /** Merge a patch into the persisted show, and optionally into top-level state. */
@@ -779,6 +1270,21 @@ function activeLivePage(state: ShowState): LivePage | undefined {
   return state.show?.livePages?.find((page) => page.id === state.activeLivePageId) ?? state.show?.livePages?.[0]
 }
 
+/** Fade time for a Live-driven base change with no explicit time of
+ *  its own (Jake, 24 Nov 2026): the active Live page's own fade
+ *  where set, else the global Default fade. Used by preset toggles
+ *  and Live toggle presses — the base lift they cause (including the
+ *  default blue on a virtual-dimmer fixture, whose brightness only
+ *  the base carries) fades over the page's time, not the global.
+ *  Deliberately NOT used for fader drags, flash presses or Design
+ *  edits, which must stay immediate. */
+function liveTransitionFadeMs(state: ShowState): number {
+  return resolveFadeMs({
+    pageFadeMs: activeLivePageFadeMs(state.show?.livePages, state.activeLivePageId),
+    defaultFadeMs: state.show?.preferences?.defaultFadeMs
+  })
+}
+
 function saveLivePages(state: ShowState, livePages: LivePage[]): Partial<ShowState> {
   return {
     ...persistState(state, { livePages }),
@@ -798,50 +1304,6 @@ const productionDefaultShow: ShowDef = {
     { id: 'f2', name: 'Blue Fill Back', type: 'led-wash', channelStart: 5, channels: 7, group: 'Back' },
     { id: 'f3', name: 'Center Moving Head', type: 'moving-head', channelStart: 12, channels: 8, group: 'Center' }
   ],
-  cues: [
-    {
-      id: 's1',
-      name: 'Warm Welcome',
-      presetIds: [], sequenceIds: [],
-      fixtureValues: {
-        f1: { intensity: 220, red: 255, green: 160, blue: 80 },
-        f2: { intensity: 80, red: 30, green: 80, blue: 255, white: 0, amber: 0, uv: 0 },
-        f3: { intensity: 0, pan: 128, tilt: 128, red: 0, green: 0, blue: 0, gobo: 0, strobe: 0 }
-      },
-      fadeMs: 1200
-    },
-    {
-      id: 's2',
-      name: 'Sermon Focus',
-      presetIds: [], sequenceIds: [],
-      fixtureValues: {
-        f1: { intensity: 180, red: 255, green: 220, blue: 180 },
-        f2: { intensity: 120, red: 80, green: 160, blue: 255, white: 0, amber: 0, uv: 0 },
-        f3: {
-          intensity: 200,
-          pan: 128,
-          tilt: 96,
-          red: 255,
-          green: 255,
-          blue: 255,
-          gobo: 0,
-          strobe: 0
-        }
-      },
-      fadeMs: 800
-    },
-    {
-      id: 's3',
-      name: 'Communion Glow',
-      presetIds: [], sequenceIds: [],
-      fixtureValues: {
-        f1: { intensity: 140, red: 200, green: 80, blue: 40 },
-        f2: { intensity: 160, red: 120, green: 40, blue: 90, white: 0, amber: 0, uv: 0 },
-        f3: { intensity: 120, pan: 128, tilt: 160, red: 255, green: 120, blue: 60, gobo: 0, strobe: 0 }
-      },
-      fadeMs: 2000
-    }
-  ],
   automations: [],
   effects: [],
   cueLists: [
@@ -849,9 +1311,48 @@ const productionDefaultShow: ShowDef = {
       id: 'c1',
       name: 'Sunday Set',
       steps: [
-        { id: 'cs1', cueId: 's1', fadeMs: 1500, holdMs: 0 },
-        { id: 'cs2', cueId: 's2', fadeMs: 1000, holdMs: 0 },
-        { id: 'cs3', cueId: 's3', fadeMs: 2000, holdMs: 0 }
+        { id: 'cs1', cue: {
+          id: 's1',
+          name: 'Warm Welcome',
+          presetIds: [], sequenceIds: [],
+          fixtureValues: {
+            f1: { intensity: 220, red: 255, green: 160, blue: 80 },
+            f2: { intensity: 80, red: 30, green: 80, blue: 255, white: 0, amber: 0, uv: 0 },
+            f3: { intensity: 0, pan: 128, tilt: 128, red: 0, green: 0, blue: 0, gobo: 0, strobe: 0 }
+          },
+          fadeMs: 1200
+        }, fadeMs: 1500, holdMs: 0 },
+        { id: 'cs2', cue: {
+          id: 's2',
+          name: 'Sermon Focus',
+          presetIds: [], sequenceIds: [],
+          fixtureValues: {
+            f1: { intensity: 180, red: 255, green: 220, blue: 180 },
+            f2: { intensity: 120, red: 80, green: 160, blue: 255, white: 0, amber: 0, uv: 0 },
+            f3: {
+              intensity: 200,
+              pan: 128,
+              tilt: 96,
+              red: 255,
+              green: 255,
+              blue: 255,
+              gobo: 0,
+              strobe: 0
+            }
+          },
+          fadeMs: 800
+        }, fadeMs: 1000, holdMs: 0 },
+        { id: 'cs3', cue: {
+          id: 's3',
+          name: 'Communion Glow',
+          presetIds: [], sequenceIds: [],
+          fixtureValues: {
+            f1: { intensity: 140, red: 200, green: 80, blue: 40 },
+            f2: { intensity: 160, red: 120, green: 40, blue: 90, white: 0, amber: 0, uv: 0 },
+            f3: { intensity: 120, pan: 128, tilt: 160, red: 255, green: 120, blue: 60, gobo: 0, strobe: 0 }
+          },
+          fadeMs: 2000
+        }, fadeMs: 2000, holdMs: 0 }
       ],
       loop: false
     }
@@ -954,50 +1455,6 @@ const developmentDefaultShow: ShowDef = {
   createdAt: Date.now(),
   updatedAt: Date.now(),
   fixtures: showBuddyFixtures,
-  cues: [
-    {
-      id: 's1',
-      name: 'Warm Welcome',
-      presetIds: [], sequenceIds: [],
-      fixtureValues: showBuddyCueValues({
-        red: 220,
-        green: 110,
-        blue: 30,
-        white: 24,
-        amber: 36,
-        intensity: 128
-      }),
-      fadeMs: 1200
-    },
-    {
-      id: 's2',
-      name: 'Sermon Focus',
-      presetIds: [], sequenceIds: [],
-      fixtureValues: showBuddyCueValues({
-        red: 50,
-        green: 110,
-        blue: 220,
-        white: 110,
-        amber: 0,
-        intensity: 150
-      }),
-      fadeMs: 800
-    },
-    {
-      id: 's3',
-      name: 'Communion Glow',
-      presetIds: [], sequenceIds: [],
-      fixtureValues: showBuddyCueValues({
-        red: 180,
-        green: 50,
-        blue: 20,
-        white: 12,
-        amber: 160,
-        intensity: 100
-      }),
-      fadeMs: 2000
-    }
-  ],
   automations: [],
   effects: [],
   cueLists: [
@@ -1005,9 +1462,48 @@ const developmentDefaultShow: ShowDef = {
       id: 'c1',
       name: 'Sunday Set',
       steps: [
-        { id: 'cs1', cueId: 's1', fadeMs: 1500, holdMs: 0 },
-        { id: 'cs2', cueId: 's2', fadeMs: 1000, holdMs: 0 },
-        { id: 'cs3', cueId: 's3', fadeMs: 2000, holdMs: 0 }
+        { id: 'cs1', cue: {
+          id: 's1',
+          name: 'Warm Welcome',
+          presetIds: [], sequenceIds: [],
+          fixtureValues: showBuddyCueValues({
+            red: 220,
+            green: 110,
+            blue: 30,
+            white: 24,
+            amber: 36,
+            intensity: 128
+          }),
+          fadeMs: 1200
+        }, fadeMs: 1500, holdMs: 0 },
+        { id: 'cs2', cue: {
+          id: 's2',
+          name: 'Sermon Focus',
+          presetIds: [], sequenceIds: [],
+          fixtureValues: showBuddyCueValues({
+            red: 50,
+            green: 110,
+            blue: 220,
+            white: 110,
+            amber: 0,
+            intensity: 150
+          }),
+          fadeMs: 800
+        }, fadeMs: 1000, holdMs: 0 },
+        { id: 'cs3', cue: {
+          id: 's3',
+          name: 'Communion Glow',
+          presetIds: [], sequenceIds: [],
+          fixtureValues: showBuddyCueValues({
+            red: 180,
+            green: 50,
+            blue: 20,
+            white: 12,
+            amber: 160,
+            intensity: 100
+          }),
+          fadeMs: 2000
+        }, fadeMs: 2000, holdMs: 0 }
       ],
       loop: false
     }
@@ -1027,13 +1523,18 @@ let sessionPasscode = ''
 function writeColourToActiveCue(get: () => ShowState, patch: Record<string, Record<string, number>>) {
   // While a cue's ad-hoc layer is being edited, the wheel writes to that
   // cue even if the operator switched the active cue mid-edit.
-  const targetId = get().editingCueAdHocId ?? get().activeCueId
-  if (!targetId) get().ensureActiveCue()
-  const cue = get().cues.find((s) => s.id === (get().editingCueAdHocId ?? get().activeCueId))
-  if (!cue) return
-  const fixtureValues = { ...cue.fixtureValues }
+  const targetId = get().editingCueAdHocId ?? activeCueId(get())
+  if (!targetId) return
+  // No active cue, no write (Jake, 27 Nov 2026 — inline cues: there is
+  // no free-floating cue to mint any more; a Design write with no
+  // active cue has nowhere to land, so it is dropped, not silently
+  // stored in a cue nobody can see. Normal Design writes are manual
+  // overrides and never reach here).
+  const found = findInlineCue(get().show, get().cueLists, targetId)
+  if (!found) return
+  const fixtureValues = { ...found.cue.fixtureValues }
   for (const [id, values] of Object.entries(patch)) fixtureValues[id] = { ...fixtureValues[id], ...values }
-  get().updateCue(cue.id, { fixtureValues })
+  get().updateCue(found.cue.id, { fixtureValues })
 }
 
 export const useShowStore = create<ShowState>((set, get) => {
@@ -1063,17 +1564,61 @@ const actions: ShowState = {
       if (get().editingPresetId) get().saveEditingPreset()
       if (get().editingCueAdHocId) get().saveEditingCueAdHoc()
     }
-    set({ editingEffectId: id })
+    // Opening the editor is another panel: a chooser preview stops.
+    // Closing the editor — or switching to a different effect — cancels a
+    // custom-order numbering session: the draft belongs to the editor.
+    set({ editingEffectId: id, ...(id === state.editingEffectId ? {} : { customOrderEditing: null }), ...(id ? { previewEffect: null, previewEffectTemplateId: null } : {}) })
   },
+  customOrderEditing: null,
+  startCustomOrderEditing: (effectId) => {
+    const state = get()
+    const effect = state.effects.find((item) => item.id === effectId)
+    if (!effect) return
+    const fixtures = (state.show?.fixtures ?? []).filter((f) => effect.fixtureIds.includes(f.id))
+    // Initial numbers: the stored ones where the effect already has them,
+    // otherwise 1..n in the effect's current order.
+    const ordered = orderedEffectFixtures(effect, fixtures, 0)
+    const stored = effect.customFixtureNumbers ?? {}
+    let maxStored = 0
+    for (const f of ordered) {
+      const n = stored[f.id]
+      if (n !== undefined && n > maxStored) maxStored = n
+    }
+    const numbers: Record<string, number> = {}
+    let next = maxStored + 1
+    for (const f of ordered) {
+      const n = stored[f.id]
+      numbers[f.id] = n !== undefined ? n : next++
+    }
+    set({ customOrderEditing: { effectId, numbers } })
+  },
+  setCustomOrderNumber: (fixtureId, value) => {
+    const current = get().customOrderEditing
+    if (!current) return
+    set({ customOrderEditing: { ...current, numbers: { ...current.numbers, [fixtureId]: value } } })
+  },
+  confirmCustomOrder: () => {
+    const current = get().customOrderEditing
+    if (!current) return
+    get().updateEffect(current.effectId, { customFixtureNumbers: { ...current.numbers }, fixtureOrder: 'custom' })
+    set({ customOrderEditing: null })
+  },
+  cancelCustomOrderEditing: () => set({ customOrderEditing: null }),
   editingEffectTemplateId: null,
   effectChooserAttribute: null,
+  previewEffect: null,
+  previewEffectTemplateId: null,
+  setPreviewEffect: (effect, templateId = null) => set({ previewEffect: effect, previewEffectTemplateId: effect ? templateId : null }),
+  paletteEffectSaveRequest: 0,
+  requestPaletteEffectSave: () => set((state) => ({ paletteEffectSaveRequest: state.paletteEffectSaveRequest + 1 })),
   setEffectChooserAttribute: (attribute) => {
     // Opening the chooser is starting work elsewhere, so it exits the
     // editor first (Cancel semantics for a template session) — the
     // chooser and the editor are mutually exclusive views, and leaving
-    // the editor open would hide the chooser behind it.
+    // the editor open would hide the chooser behind it. Closing the
+    // chooser stops any template preview running from it.
     if (attribute) get().exitEffectEditor()
-    set({ effectChooserAttribute: attribute })
+    set({ effectChooserAttribute: attribute, ...(attribute ? {} : { previewEffect: null, previewEffectTemplateId: null }) })
   },
   selectedBeams: [],
   stageClipboard: [],
@@ -1086,25 +1631,26 @@ const actions: ShowState = {
     const state = get(), previous = state.undoStack.at(-1)
     if (!previous || !state.show) return
     const next = structuredClone(previous)
-    // Restoring an older cue list can drop the cue the active id points
-    // at — a dangling id makes every later wheel write silently drop
-    // (Jake, 20 Nov 2026), so the id is cleared unless the cue survives.
-    const activeCueId = next.cues.some((item) => item.id === state.activeCueId) ? state.activeCueId : null
-    set({ show: next, cues: next.cues, presets: next.presets ?? [], effects: next.effects ?? [], automations: next.automations, cueLists: next.cueLists ?? [], midiMappings: next.midiMappings ?? [], master: next.masterIntensity ?? 255, bpm: next.bpm ?? 120, undoStack: state.undoStack.slice(0, -1), redoStack: [...state.redoStack, structuredClone(state.show)].slice(-200), historyGrouping: false, historyGroupRecorded: false, selectedPageObjects: [], activeCueId })
-    const cue = next.cues.find((item) => item.id === activeCueId)
+    // Restoring an older show can drop the holder the active cue lives
+    // in — a dangling reference makes every later wheel write silently
+    // drop (Jake, 20 Nov 2026), so the reference is cleared unless the
+    // holder survives. The button / step comes back with its cue: undo
+    // restores both together, because the cue lives inside the holder.
+    const activeCueRef = refResolves(next, next.cueLists ?? [], state.activeCueRef) ? state.activeCueRef : null
+    set({ show: next, presets: next.presets ?? [], effects: next.effects ?? [], automations: next.automations, cueLists: next.cueLists ?? [], midiMappings: next.midiMappings ?? [], master: next.masterIntensity ?? 255, bpm: next.bpm ?? 120, undoStack: state.undoStack.slice(0, -1), redoStack: [...state.redoStack, structuredClone(state.show)].slice(-200), historyGrouping: false, historyGroupRecorded: false, selectedPageObjects: [], activeCueRef })
+    const cue = resolveCueRef(next, next.cueLists ?? [], activeCueRef)
     if (!state.blackout) sendImmediate(cue ? cueOutput(get(), cue) : defaultsPatch(get()))
   },
   redo: () => {
     const state = get(), following = state.redoStack.at(-1)
     if (!following || !state.show) return
     const next = structuredClone(following)
-    const activeCueId = next.cues.some((item) => item.id === state.activeCueId) ? state.activeCueId : null
-    set({ show: next, cues: next.cues, presets: next.presets ?? [], effects: next.effects ?? [], automations: next.automations, cueLists: next.cueLists ?? [], midiMappings: next.midiMappings ?? [], master: next.masterIntensity ?? 255, bpm: next.bpm ?? 120, undoStack: [...state.undoStack, structuredClone(state.show)].slice(-200), redoStack: state.redoStack.slice(0, -1), historyGrouping: false, historyGroupRecorded: false, selectedPageObjects: [], activeCueId })
-    const cue = next.cues.find((item) => item.id === activeCueId)
+    const activeCueRef = refResolves(next, next.cueLists ?? [], state.activeCueRef) ? state.activeCueRef : null
+    set({ show: next, presets: next.presets ?? [], effects: next.effects ?? [], automations: next.automations, cueLists: next.cueLists ?? [], midiMappings: next.midiMappings ?? [], master: next.masterIntensity ?? 255, bpm: next.bpm ?? 120, undoStack: [...state.undoStack, structuredClone(state.show)].slice(-200), redoStack: state.redoStack.slice(0, -1), historyGrouping: false, historyGroupRecorded: false, selectedPageObjects: [], activeCueRef })
+    const cue = resolveCueRef(next, next.cueLists ?? [], activeCueRef)
     if (!state.blackout) sendImmediate(cue ? cueOutput(get(), cue) : defaultsPatch(get()))
   },
   show: defaultShow,
-  cues: defaultShow.cues,
   presets: defaultShow.presets ?? [],
   activeSequenceIds: [],
   activePresetIds: [],
@@ -1114,6 +1660,10 @@ const actions: ShowState = {
   activeLivePageId: null,
   pageActiveValues: {},
   liveEditing: false,
+  timelineMode: 'edit',
+  timelineLayer: emptyTimelineLayer(),
+  inspectorMarker: null,
+  liveAlignmentOff: false,
   previewEditing: false,
   selectedPreviewTrussId: null,
   selectedLayoutTrussIds: [],
@@ -1122,10 +1672,14 @@ const actions: ShowState = {
   editingCueAdHocId: null,
   showOverrideLabels: false,
   previewPresetId: null,
+  contentsPreview: null,
+  paletteReveal: null,
   selectedPageObjects: [],
   pageClipboard: null,
   manualOverrides: {},
+  manualFans: [],
   oflProfiles: [],
+  oflHealRevision: 0,
   automations: defaultShow.automations,
   effects: defaultShow.effects ?? [],
   cueLists: defaultShow.cueLists ?? [],
@@ -1141,12 +1695,13 @@ const actions: ShowState = {
   newProjectTemplate: null,
   bpm: 120,
   isPlaying: false,
-  activeCueId: null,
+  activeCueRef: null,
   selectedFixtureIds: [],
   newFixtureIds: [],
   activeCueListId: defaultShow.cueLists?.[0]?.id ?? null,
   activeCueIndex: -1,
   cuePlaying: false,
+  cuePaused: false,
   cueRevision: 0,
   manualCrossfade: 1,
   manualCrossfadeAnchor: 1,
@@ -1163,7 +1718,16 @@ const actions: ShowState = {
     // re-sends its defaults to the hardware through the normal path.
     const healed = migrateShow(state.show, profiles)
     if (JSON.stringify(healed.fixtures) === JSON.stringify(state.show.fixtures)) { set({ oflProfiles: profiles }); return }
-    set({ oflProfiles: profiles, ...persistState(state, { fixtures: healed.fixtures }) })
+    // The heal is load-time normalisation, not a user edit (Jake,
+    // 23 Nov 2026 — the quit hang): the startup heal used to mark the
+    // untouched demo "Unsaved" and the autosave then silently rewrote
+    // it, so a red-dot close or opening a recent prompted for changes
+    // nobody made. Apply the healed fixtures without persistState — no
+    // updatedAt bump, no undo entry — and bump oflHealRevision so
+    // ProjectBar re-bases the saved snapshot onto the healed fixtures.
+    // The healed fixtures still reach disk with the next real save;
+    // until then the heal re-applies idempotently on the next load.
+    set({ oflProfiles: profiles, oflHealRevision: state.oflHealRevision + 1, show: { ...state.show, fixtures: healed.fixtures } })
   },
 
   setShow: (show) => {
@@ -1183,19 +1747,43 @@ const actions: ShowState = {
     setFreezeOutput(false, 0)
     setHighlightOutput(false, [])
     sendImmediate(allZeroPatch())
+    // Startup restore (Guide ch.11, p.176): only the cues on VISIBLE
+    // pages have an effect on fixtures — so a restore only brings back
+    // the restored page's lit buttons, never buttons lit on a hidden
+    // page (those used to come back driving the rig with nothing
+    // visibly lit on the page in front of the operator — Jake, 27 Nov
+    // 2026, "Full On keeps activating with nothing selected"). The
+    // active cue comes back only when a lit button on that visible page
+    // points at it; a cue with no lit control on the visible page (an
+    // orphan, or one left over from a cuelist that is not playing on
+    // load) stays off.
+    const restoring = show?.startup?.mode === 'restore'
+    const restoredPageId = restoring && show?.livePages?.some((p) => p.id === show?.startup?.pageId) ? show?.startup?.pageId ?? null : show?.livePages?.[0]?.id ?? null
+    const restoredPage = show?.livePages?.find((p) => p.id === restoredPageId)
+    const restoredLiveValues: Record<string, number> = restoring
+      ? Object.fromEntries(Object.entries(show?.startup?.liveValues ?? {}).filter(([id, value]) => Number.isFinite(value) && restoredPage?.controls.some((c) => c.id === id)).map(([id, value]) => [id, clamp(value)]))
+      : {}
+    // The startup cue is resolved across holders: it comes back only
+    // when the inline cue it names lives in a lit button on the
+    // visible page (the same rule as before, now via the holder).
+    const restoredCue = restoring && show?.startup?.cueId ? findInlineCue(show, show.cueLists ?? [], show.startup.cueId) : undefined
+    const restoredCueRef: ActiveCueRef | null = restoredCue && restoredCue.ref.kind === 'button' && restoredCue.ref.pageId === restoredPageId && (restoredLiveValues[restoredCue.ref.controlId] ?? 0) > 0 ? restoredCue.ref : null
     set({
       undoStack: [], redoStack: [], historyGrouping: false, historyGroupRecorded: false,
       show,
       activeSequenceIds: [],
-      cues: show?.cues ?? [],
       presets: show?.presets ?? [],
       activePresetIds: show?.startup?.mode === 'restore' ? (show.startup.presetIds ?? []).filter((id) => show.presets?.some((p) => p.id === id)) : [],
-      activeLiveValues: show?.startup?.mode === 'restore' ? Object.fromEntries(Object.entries(show.startup.liveValues ?? {}).filter(([id, value]) => Number.isFinite(value) && show.livePages?.some((page) => page.controls.some((c) => c.id === id))).map(([id, value]) => [id, clamp(value)])) : {},
+      activeLiveValues: restoredLiveValues,
       liveActivationOrder: {},
       liveActivationCounter: 0,
-      activeLivePageId: show?.startup?.mode === 'restore' && show.livePages?.some((p) => p.id === show.startup?.pageId) ? show.startup.pageId ?? null : show?.livePages?.[0]?.id ?? null,
+      activeLivePageId: restoredPageId,
       pageActiveValues: {},
       liveEditing: false,
+      timelineMode: 'edit',
+      timelineLayer: emptyTimelineLayer(),
+      inspectorMarker: null,
+      liveAlignmentOff: false,
       previewEditing: false,
       selectedPreviewTrussId: null,
       selectedLayoutTrussIds: [],
@@ -1203,9 +1791,15 @@ const actions: ShowState = {
       selectedPageObjects: [],
       pageClipboard: null,
       manualOverrides: {},
+      manualFans: [],
       editingCueAdHocId: null,
       showOverrideLabels: false,
       previewPresetId: null,
+      contentsPreview: null,
+      paletteReveal: null,
+      previewEffect: null,
+      previewEffectTemplateId: null,
+      paletteEffectSaveRequest: 0,
       automations: show?.automations ?? [],
       effects: show?.effects ?? [],
       effectClipboard: null,
@@ -1221,7 +1815,7 @@ const actions: ShowState = {
       highlightMode: false,
       setupWizardStep: null,
       bpm: show?.bpm ?? 120,
-      activeCueId: show?.startup?.mode === 'restore' && show.cues.some((s) => s.id === show.startup?.cueId) ? show.startup.cueId ?? null : null,
+      activeCueRef: restoredCueRef,
       selectedFixtureIds: [],
       selectedBeams: [],
       newFixtureIds: [],
@@ -1232,7 +1826,7 @@ const actions: ShowState = {
       manualCrossfade: 1,
       manualCrossfadeAnchor: 1
     })
-    const restored = get().cues.find((cue) => cue.id === get().activeCueId)
+    const restored = resolveActiveCue(get())
     if (restored) sendImmediate(cueOutput(get(), restored))
     else if (show) sendImmediate(defaultsPatch(get()))
     // "Activate at startup" (Guide ch.11, p.204): cue buttons on the
@@ -1250,12 +1844,59 @@ const actions: ShowState = {
   showForSave: () => {
     const state = get()
     if (!state.show || state.show.startup?.mode !== 'restore') return state.show
-    return { ...state.show, startup: { mode: 'restore', presetIds: [...state.activePresetIds], liveValues: { ...state.activeLiveValues }, pageId: state.activeLivePageId, cueId: state.activeCueId } }
+    return { ...state.show, startup: { mode: 'restore', presetIds: [...state.activePresetIds], liveValues: Object.fromEntries(Object.entries(state.activeLiveValues).filter(([, value]) => value > 0)), pageId: state.activeLivePageId, cueId: activeCueId(state) } }
   },
   setLivePages: (livePages) => set((state) => saveLivePages(state, livePages)),
+  setControlCue: (controlId, cue) => {
+    const state = get()
+    const page = activeLivePage(state)
+    const control = page?.controls.find((c) => c.id === controlId)
+    if (!page || !control || control.cue?.id === cue?.id) return
+    // The cue is copied into the button; a copy whose id is already
+    // held elsewhere gets a fresh id, so two holders never share one
+    // cue id (an edit to one must never touch the other).
+    const copy = cue ? structuredClone(cue) : undefined
+    if (copy && findInlineCue(state.show, state.cueLists, copy.id)) copy.id = crypto.randomUUID()
+    const nextPages = state.show!.livePages!.map((item) =>
+      item.id === page.id
+        ? { ...item, controls: item.controls.map((c) => c.id === controlId ? { ...c, cue: copy } : c) }
+        : item
+    )
+    // Unlinking a button's cue drops the cue outright — it lived in
+    // the button, so there is nothing left to sweep.
+    const activeCleared = !copy && state.activeCueRef?.kind === 'button' && state.activeCueRef.controlId === controlId
+    set((s) => persistState(s, { livePages: nextPages }, { ...(activeCleared ? { activeCueRef: null } : {}) }))
+    if (activeCleared) get().refreshBaseOutput()
+  },
   dropOnLivePage: (payload, target, split) => set((state) => {
     const page = activeLivePage(state)
     if (!page || !state.show) return state
+    // Dropping onto a button that carries a cue adds to the CUE (Video 2:
+    // dragging a preset onto an existing button adds it to that button's
+    // queue — the Get Info list shows it and it travels with the cue).
+    // A standalone button takes it into its own lists, as before.
+    if (target.kind === 'cue') {
+      const control = page.controls.find((item) => item.id === target.cueId)
+      if (control?.cue) {
+        const clean = normalizeDropPayload(payload)
+        // Effects join the cue too (Jake, 2 Dec 2026 — Timeline/Cue
+        // v2: a cue can hold effects); only Ambience is still refused,
+        // and a payload with nothing in it.
+        if (clean.ndiAmbience || (!clean.presetIds.length && !clean.sequenceIds.length && !clean.effectIds.length)) return state
+        const found = patchInlineCue(state, control.cue.id, (cue) => ({ ...cue, presetIds: [...new Set([...(cue.presetIds ?? []), ...clean.presetIds])], sequenceIds: [...new Set([...(cue.sequenceIds ?? []), ...clean.sequenceIds])], effectIds: [...new Set([...(cue.effectIds ?? []), ...clean.effectIds])] }))
+        if (!found) return state
+        return { ...persistWithCuePatch(state, found), selectedPageObjects: [{ type: 'cue' as const, id: control.id }] }
+      }
+      // A cuelist step addresses its cue directly by cue id (the step
+      // inspector's drop, Jake 27 Nov 2026 — cuelist widget
+      // replication): a step has no button, so there is no control to
+      // resolve through. The selection is left alone — the widget stays
+      // selected and the inspector stays open.
+      const clean = normalizeDropPayload(payload)
+      if (clean.ndiAmbience || (!clean.presetIds.length && !clean.sequenceIds.length && !clean.effectIds.length)) return state
+      const found = patchInlineCue(state, target.cueId, (cue) => ({ ...cue, presetIds: [...new Set([...(cue.presetIds ?? []), ...clean.presetIds])], sequenceIds: [...new Set([...(cue.sequenceIds ?? []), ...clean.sequenceIds])], effectIds: [...new Set([...(cue.effectIds ?? []), ...clean.effectIds])] }))
+      if (found) return persistWithCuePatch(state, found)
+    }
     let n = 0
     const { page: next, refs } = applyLiveDrop(page, payload, target, () => `page-object-${Date.now()}-${++n}`, page.defaultStyles, split)
     if (!refs.length) return state
@@ -1269,6 +1910,40 @@ const actions: ShowState = {
   setLiveValue: (id, value) => {
     set((state) => {
       const level = clamp(value)
+      // Always active (Guide ch.11, p.204): a toggle button attached to
+      // others keeps one of the group lit — turning off the only lit
+      // button in its group is refused. The lock belongs to the GROUP,
+      // not the button (p.204: "it ensures that one of the attached
+      // buttons is active at any time"; p.215: "If the 'Always active'
+      // option is enabled for a group, you cannot deactivate the active
+      // button in the group"). Jake, 27 Nov 2026: if ANY member of an
+      // attached group has Always active, the group's lit member cannot
+      // be turned off, whichever member that is — re-clicking the active
+      // button does nothing, and clicking a neighbour switches to it but
+      // the neighbour inherits the lock. Evaluated here at deactivation
+      // time, so detaching a button (moving it away from the group)
+      // drops it from the lock and turning the option off releases the
+      // group again; no flag is copied onto members. Only latching push
+      // buttons take part — a fader touching the group is not a group
+      // member (attach is buttons-only in the guide), so a lit fader
+      // does not count as the group's lit button either.
+      if (level === 0) {
+        for (const page of state.show?.livePages ?? []) {
+          const control = page.controls.find((cue) => cue.id === id)
+          if (!control || !isLatchingControl(control)) continue
+          if (!((state.activeLiveValues[id] ?? 0) > 0)) continue
+          const attachedIds = page.controls.filter((other) => other.id !== id && (other.attachedTo === id || control.attachedTo === other.id)).map((other) => other.id)
+          const siblings = [...new Set([...touchingGroupSiblings(page, id), ...attachedIds])]
+          const group = [control, ...siblings.map((sibling) => page.controls.find((other) => other.id === sibling)).filter((member): member is LiveControl => !!member && isLatchingControl(member))]
+          // The group is latching push buttons only — a button with no
+          // other button in its group (lone, or touching only a fader)
+          // is not attached to other buttons, so the option does not
+          // apply to it and it toggles off as before.
+          if (group.length < 2) continue
+          if (!group.some((member) => member.alwaysActive)) continue
+          if (!group.some((member) => member.id !== id && (state.activeLiveValues[member.id] ?? 0) > 0)) return state
+        }
+      }
       const activeLiveValues = { ...state.activeLiveValues, [id]: level }
       // Activating a cue in an exclusive frame releases the frame's other cues.
       if (level > 0) for (const page of state.show?.livePages ?? []) {
@@ -1287,8 +1962,13 @@ const actions: ShowState = {
     // A Live pad changes the dimmer the fixtures are actually at, so
     // the base look must re-resolve against it (Jake, 22 Nov 2026):
     // a pressed Full On pad lifts an active palette preset and raises
-    // the default blue, and releasing it drops both again.
-    get().refreshBaseOutput()
+    // the default blue, and releasing it drops both again. A latching
+    // push-button press is a transition, so its base lift fades over
+    // the active Live page's fade where set, else the global Default
+    // fade (Jake, 24 Nov 2026). A fader drag or flash press stays
+    // immediate — it must not start a fade (livePageFadeWiring.test.tsx).
+    const control = get().show?.livePages?.flatMap((page) => page.controls).find((item) => item.id === id)
+    get().refreshBaseOutput(control && isLatchingControl(control) ? liveTransitionFadeMs(get()) : undefined)
   },
   getLiveOutputLevels: () => {
     const state = get()
@@ -1311,6 +1991,7 @@ const actions: ShowState = {
 
   setPageObjectSelection: (refs) => set({ selectedPageObjects: refs }),
   setLiveEditing: (editing) => set({ liveEditing: editing }),
+  setLiveAlignmentOff: (off) => set({ liveAlignmentOff: off }),
   setPreviewEditing: (editing) => set({ previewEditing: editing }),
   setSelectedPreviewTrussId: (value) => set({ selectedPreviewTrussId: value }),
   setSelectedLayoutTrussIds: (value) => set({ selectedLayoutTrussIds: value }),
@@ -1339,6 +2020,11 @@ const actions: ShowState = {
     if (!page) return state
     return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? resizeObject(page, ref, width, height) : item))
   }),
+  resizePageObjectTo: (ref, x, y, width, height) => set((state) => {
+    const page = activeLivePage(state)
+    if (!page) return state
+    return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? resizeObjectTo(page, ref, x, y, width, height) : item))
+  }),
   renamePageObject: (ref, name) => set((state) => {
     const page = activeLivePage(state)
     if (!page) return state
@@ -1364,6 +2050,76 @@ const actions: ShowState = {
     if (!page) return state
     return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((control) => control.id === controlId ? applyCueContents(control, command) : control) } : item))
   }),
+  editCueDefContents: (cueId, command) => set((state) => {
+    const found = patchInlineCue(state, cueId, (cue) => applyCueDefContents(cue, command))
+    return found ? persistWithCuePatch(state, found) : state
+  }),
+  promoteAdHocToPreset: (source) => {
+    let created: string | null = null
+    set((state) => {
+      const cue = 'cueId' in source ? findInlineCue(state.show, state.cueLists, source.cueId)?.cue : undefined
+      const page = activeLivePage(state)
+      const control = 'controlId' in source ? page?.controls.find((item) => item.id === source.controlId) : undefined
+      const values = cue?.fixtureValues ?? control?.adHocValues ?? {}
+      if (!Object.keys(values).length) return state
+      // A captured preset carries the whole base colour in the file
+      // itself, exactly like capturePresetFromLook — so the promoted
+      // preset means the same look everywhere it is applied.
+      const preset: PresetDef = { id: crypto.randomUUID(), name: uniquePresetName(`${cue?.name ?? control?.name ?? 'Ad hoc'} ad hoc`, state.presets.map((p) => p.name)), category: derivePresetCategory(values), fixtureValues: completePresetBaseColour(values, state.show?.fixtures ?? []) }
+      created = preset.id
+      const presets = [...state.presets, preset]
+      if (cue) {
+        const found = patchInlineCue(state, cue.id, (item) => ({ ...item, presetIds: [...new Set([...(item.presetIds ?? []), preset.id])], fixtureValues: {} }))
+        if (!found) return state
+        return persistWithCuePatch(state, found, { presets }, { presets })
+      }
+      if (!page || !control) return state
+      const nextPage = { ...page, controls: page.controls.map((item) => item.id === control.id ? { ...item, presetIds: [...new Set([...item.presetIds, preset.id])], adHocValues: {} } : item) }
+      const livePages = state.show!.livePages!.map((item) => item.id === page.id ? nextPage : item)
+      return persistState(state, { presets, livePages }, { presets })
+    })
+    return created
+  },
+  configureFramePrevNext: (frameId, mode) => set((state) => {
+    const page = activeLivePage(state)
+    if (!page) return state
+    const frame = page.annotations?.find((a) => a.id === frameId && a.type === 'frame')
+    if (!frame) return state
+    const members = frameMembers(page, frameId)
+    const wantPrevious = mode === 'previous' || mode === 'both'
+    const wantNext = mode === 'next' || mode === 'both'
+    // Drop the step buttons that are no longer wanted; keep the ones
+    // that are (so their position survives a re-select).
+    let controls = page.controls.filter((c) => !(members.includes(c.id) && c.frameStep && ((c.frameStep === 'previous' && !wantPrevious) || (c.frameStep === 'next' && !wantNext))))
+    const stepY = frame.y + frame.height - 32
+    if (wantPrevious && !controls.some((c) => members.includes(c.id) && c.frameStep === 'previous')) controls = [...controls, newCueObject(crypto.randomUUID(), frame.x + 8, stepY, page.defaultStyles, { name: '‹ Previous', type: 'push', behavior: 'flash', frameStep: 'previous', width: 64, height: 24 })]
+    if (wantNext && !controls.some((c) => members.includes(c.id) && c.frameStep === 'next')) controls = [...controls, newCueObject(crypto.randomUUID(), frame.x + frame.width - 72, stepY, page.defaultStyles, { name: 'Next ›', type: 'push', behavior: 'flash', frameStep: 'next', width: 64, height: 24 })]
+    return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...page, controls } : item))
+  }),
+  removeFromFrame: (controlId) => set((state) => {
+    const page = activeLivePage(state)
+    if (!page) return state
+    const control = page.controls.find((c) => c.id === controlId)
+    if (!control) return state
+    const frameId = frameForCue(page, controlId)
+    if (!frameId) return state
+    const frame = (page.annotations ?? []).find((a) => a.id === frameId)
+    if (!frame) return state
+    return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...page, controls: page.controls.map((c) => c.id === controlId ? { ...c, y: frame.y + frame.height + 10 } : c) } : item))
+  }),
+  deactivateCompletedSequences: () => {
+    const ids = completedSequenceIds()
+    if (!ids.length) return
+    const state = get()
+    for (const page of state.show?.livePages ?? []) for (const control of page.controls) {
+      if (!((state.activeLiveValues[control.id] ?? 0) > 0)) continue
+      const cue = control.cue
+      if ([...(cue?.sequenceIds ?? []), ...(control.sequenceIds ?? [])].some((id) => ids.includes(id))) get().setLiveValue(control.id, 0)
+    }
+    const activeCue = resolveActiveCue(state)
+    if (activeCue && (activeCue.sequenceIds ?? []).some((id) => ids.includes(id))) get().deactivateCue()
+    if (state.activeSequenceIds.some((id) => ids.includes(id))) set((current) => ({ activeSequenceIds: current.activeSequenceIds.filter((id) => !ids.includes(id)) }))
+  },
   configureCueTiming: (controlId, patch) => set((state) => {
     const page = activeLivePage(state)
     if (!page) return state
@@ -1374,11 +2130,52 @@ const actions: ShowState = {
     if (!page) return state
     return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((control) => control.id === controlId ? { ...control, appearance: { color: '#47235a', releaseOthers: false, ...control.appearance, ...patch } } : control) } : item))
   }),
+  configureControlType: (controlId, type) => {
+    get().setLiveValue(controlId, 0)
+    set((state) => {
+      const page = activeLivePage(state)
+      if (!page) return state
+      // A control's shape follows its type (Jake's LightKey screenshots,
+      // 27 Nov 2026 — faders are tall narrow tracks, or the same track
+      // turned sideways; a Push Button is 120x40). Switching type
+      // resizes to the type's default; the 8-handle resize can change
+      // it after.
+      const size = type === 'faderVertical' ? LIVE_FADER_VERTICAL_SIZE : type === 'faderHorizontal' ? LIVE_FADER_HORIZONTAL_SIZE : LIVE_CUE_SIZE
+      return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((control) => control.id === controlId ? { ...control, type, width: size.width, height: size.height } : control) } : item))
+    })
+  },
+  configureControlBehavior: (controlId, behavior) => {
+    get().setLiveValue(controlId, 0)
+    set((state) => {
+      const page = activeLivePage(state)
+      if (!page) return state
+      return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((control) => control.id === controlId ? { ...control, behavior } : control) } : item))
+    })
+  },
+  toggleCueModifier: (controlId, modifier) => set((state) => {
+    const page = activeLivePage(state)
+    if (!page) return state
+    return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((control) => {
+      if (control.id !== controlId) return control
+      const selected = control.selectedModifiers ?? []
+      return { ...control, selectedModifiers: selected.includes(modifier) ? selected.filter((key) => key !== modifier) : [...selected, modifier] }
+    }) } : item))
+  }),
   configureCueModifiers: (controlId, patch) => set((state) => {
     const page = activeLivePage(state)
     if (!page) return state
     const clampModifier = (value: number) => Math.max(0, Math.min(200, Number.isFinite(value) ? value : 100))
     return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((control) => control.id === controlId ? { ...control, modifiers: Object.fromEntries(Object.entries({ intensity: 100, speed: 100, size: 100, ...control.modifiers, ...patch }).map(([key, value]) => [key, clampModifier(value)])) as NonNullable<LiveControl['modifiers']> } : control) } : item))
+  }),
+  configureFaderControls: (controlId, controls) => set((state) => {
+    const page = activeLivePage(state)
+    if (!page) return state
+    return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((control) => control.id === controlId ? { ...control, faderControls: controls } : control) } : item))
+  }),
+  configureSpeedModifierOptions: (controlId, options) => set((state) => {
+    const page = activeLivePage(state)
+    if (!page) return state
+    return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((control) => control.id === controlId ? { ...control, speedModifierOptions: options } : control) } : item))
   }),
   configureCuePriority: (controlId, priority) => set((state) => {
     const page = activeLivePage(state)
@@ -1390,25 +2187,84 @@ const actions: ShowState = {
     if (!page) return state
     return saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? { ...item, controls: item.controls.map((control) => control.id === controlId ? { ...control, frameStep: action } : control) } : item))
   }),
-  editCueListCommand: (listId, command) => set((state) => {
-    const cueLists = state.cueLists.map((list) => list.id === listId ? applyCueListCommand(list, command) : list)
-    return persistState(state, { cueLists }, { cueLists })
-  }),
-  deleteSelectedPageObjects: () => set((state) => {
-    const page = activeLivePage(state)
-    if (!page || !state.selectedPageObjects.length) return state
-    const deletedIds = new Set(state.selectedPageObjects.filter((ref) => ref.type === 'cue').map((ref) => ref.id))
-    const activeLiveValues = Object.fromEntries(Object.entries(state.activeLiveValues).filter(([id]) => !deletedIds.has(id)))
-    const pageActiveValues = Object.fromEntries(Object.entries(state.pageActiveValues).map(([pageId, values]) =>
-      [pageId, Object.fromEntries(Object.entries(values).filter(([id]) => !deletedIds.has(id)))]
-    ))
-    return {
-      ...saveLivePages(state, state.show!.livePages!.map((item) => item.id === page.id ? deleteObjects(page, state.selectedPageObjects) : item)),
-      activeLiveValues,
-      pageActiveValues,
-      selectedPageObjects: []
-    }
-  }),
+  editCueListCommand: (listId, command) => {
+    const state = get()
+    const list = state.cueLists.find((l) => l.id === listId)
+    // 'remove' drops a step — and the cue inside it goes with it
+    // (inline model: the cue lives in the step, so there is nothing
+    // left to sweep). The active cue clears when it was that step.
+    const oldStep = command.type === 'remove'
+      ? list?.steps.find((step) => step.id === command.id)
+      : undefined
+    const nextLists = state.cueLists.map((item) => item.id === listId ? applyCueListCommand(item, command) : item)
+    const activeCleared = oldStep !== undefined && state.activeCueRef?.kind === 'step' && state.activeCueRef.listId === listId && state.activeCueRef.stepId === oldStep.id
+    set((s) => persistState(s, { cueLists: nextLists }, { cueLists: nextLists, ...(activeCleared ? { activeCueRef: null } : {}) }))
+    if (activeCleared) get().refreshBaseOutput()
+  },
+  deleteSelectedPageObjects: () => {
+    let activeCleared = false
+    set((state) => {
+      const page = activeLivePage(state)
+      if (!page || !state.selectedPageObjects.length) return state
+      const deletedIds = new Set(state.selectedPageObjects.filter((ref) => ref.type === 'cue').map((ref) => ref.id))
+      const activeLiveValues = Object.fromEntries(Object.entries(state.activeLiveValues).filter(([id]) => !deletedIds.has(id)))
+      const pageActiveValues = Object.fromEntries(Object.entries(state.pageActiveValues).map(([pageId, values]) =>
+        [pageId, Object.fromEntries(Object.entries(values).filter(([id]) => !deletedIds.has(id)))]
+      ))
+      const nextPages = state.show!.livePages!.map((item) => item.id === page.id ? deleteObjects(page, state.selectedPageObjects) : item)
+      // Deleting a cue button off the canvas (Jake, 27 Nov 2026): its cue
+      // lives inside the button, so it is deleted with it — one
+      // persistState so the undo entry covers both together. A cue
+      // copied into another holder is untouched (separate copies).
+      // Deleting a cuelist WIDGET (Jake, 27 Nov 2026 — the widget-scoped
+      // lifecycle): when no widget on any page shows the list any more,
+      // the list itself goes with it, and its step cues go with the
+      // list. Cut is the exception: the clipboard holds the widget, so
+      // the list stays alive for Paste.
+      const deletedWidgetIds = new Set(state.selectedPageObjects.filter((ref) => ref.type === 'list').map((ref) => ref.id))
+      const deletedListIds = page.cueListWidgets?.filter((w) => deletedWidgetIds.has(w.id)).map((w) => w.cueListId) ?? []
+      const stillReferenced = new Set<string>([
+        ...nextPages.flatMap((p) => p.cueListWidgets?.map((w) => w.cueListId) ?? []),
+        ...(state.pageClipboard?.widgets ?? []).map((w) => w.cueListId)
+      ])
+      const removedLists = state.cueLists.filter((l) => deletedListIds.includes(l.id) && !stillReferenced.has(l.id))
+      const nextLists = state.cueLists.filter((l) => !removedLists.some((r) => r.id === l.id))
+      // Timeline markers referencing a deleted button's cue or a
+      // removed list's steps lose those references (Jake, 2 Dec
+      // 2026 — Timeline v3); a marker left with no references is
+      // removed.
+      let timelines = state.show?.timelines ?? []
+      let removedMarkers: TimelineMarkerDef[] = []
+      for (const controlId of deletedIds) {
+        const stripped = stripTimelineRef(timelines, { kind: 'cue', pageId: page.id, controlId })
+        timelines = stripped.timelines
+        removedMarkers.push(...stripped.removedMarkers)
+      }
+      for (const list of removedLists) {
+        for (const step of list.steps) {
+          const stripped = stripTimelineRef(timelines, { kind: 'step', listId: list.id, stepId: step.id })
+          timelines = stripped.timelines
+          removedMarkers.push(...stripped.removedMarkers)
+        }
+      }
+      const activeRef = state.activeCueRef
+      activeCleared = (activeRef?.kind === 'button' && deletedIds.has(activeRef.controlId))
+        || (activeRef?.kind === 'step' && removedLists.some((l) => l.id === activeRef.listId))
+      const activeListRemoved = removedLists.some((l) => l.id === state.activeCueListId)
+      return {
+        ...persistState(state, { livePages: nextPages, cueLists: nextLists, timelines }, {
+          cueLists: nextLists,
+          timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers),
+          ...(activeCleared ? { activeCueRef: null } : {}),
+          ...(activeListRemoved ? { activeCueListId: nextLists[0]?.id ?? null, activeCueIndex: -1, cuePlaying: false, cuePaused: false } : {})
+        }),
+        activeLiveValues,
+        pageActiveValues,
+        selectedPageObjects: []
+      }
+    })
+    if (activeCleared) get().refreshBaseOutput()
+  },
   duplicateSelectedPageObjects: () => set((state) => {
     const page = activeLivePage(state)
     if (!page || !state.selectedPageObjects.length) return state
@@ -1452,12 +2308,15 @@ const actions: ShowState = {
   // the brush clears overridden fixture properties only). The base
   // is re-sent by the App effect, which runs on every
   // manualOverrides change, so no refresh is needed here.
-  clearManualOverrides: () => set({ manualOverrides: {} }),
-  releaseManualOverrides: (fixtureIds, property) => set((state) => ({ manualOverrides: releaseOverrides(state.manualOverrides, fixtureIds, property) })),
+  clearManualOverrides: () => set({ manualOverrides: {}, manualFans: [] }),
+  releaseManualOverrides: (fixtureIds, property) => set((state) => {
+    const manualOverrides = releaseOverrides(state.manualOverrides, fixtureIds, property)
+    return { manualOverrides, manualFans: pruneManualFans(manualOverrides, state.manualFans, state.show?.fixtures ?? []) }
+  }),
   copyFixtureProperties: (property) => {
     const state = get(), fixture = state.show?.fixtures.find((f) => f.id === state.selectedFixtureIds[0])
     if (!fixture) return
-    const activeCue = state.cues.find((s) => s.id === state.activeCueId)
+    const activeCue = resolveActiveCue(state)
     const values = { ...(activeCue ? resolveCueValues(activeCue, state.presets, state.show?.fixtures ?? []) : {})[fixture.id] }
     for (const id of state.activePresetIds) Object.assign(values, state.presets.find((p) => p.id === id)?.fixtureValues[fixture.id])
     Object.assign(values, state.manualOverrides[fixture.id])
@@ -1471,33 +2330,68 @@ const actions: ShowState = {
     // cue's ad-hoc layer is being edited, when it pastes into the cue.
     const toOverrides = manual ?? !state.editingCueAdHocId
     if (toOverrides) { set({ manualOverrides: mergeManualOverrides(state.manualOverrides, patch) }); return }
-    const targetId = state.editingCueAdHocId ?? state.activeCueId
-    if (!targetId) get().ensureActiveCue()
-    const cue = get().cues.find((s) => s.id === (get().editingCueAdHocId ?? get().activeCueId))
-    if (!cue) return
-    const fixtureValues = { ...cue.fixtureValues }
+    // No active cue, no write — there is no free-floating cue to mint
+    // any more (see writeColourToActiveCue); the paste is dropped.
+    const targetId = state.editingCueAdHocId ?? activeCueId(get())
+    if (!targetId) return
+    const found = findInlineCue(get().show, get().cueLists, targetId)
+    if (!found) return
+    const fixtureValues = { ...found.cue.fixtureValues }
     for (const [id, values] of Object.entries(patch)) fixtureValues[id] = { ...fixtureValues[id], ...values }
-    get().updateCue(cue.id, { fixtureValues })
+    get().updateCue(found.cue.id, { fixtureValues })
   },
   saveFan: (fan) => {
-    if (!get().activeCueId) get().ensureActiveCue()
-    const state = get(), cue = state.cues.find((s) => s.id === state.activeCueId)
-    if (!cue || !state.show) return
+    const state = get()
+    if (!state.show) return
+    const values = evaluateFan(state.show.fixtures, fan)
+    // A Design fan defines the property for the fixture (Guide ch.8,
+    // p.80) — like every other Design write it lands in the manual
+    // overrides, never in a cue, so no cue is minted for a fan (Jake,
+    // 26 Nov 2026: fanned values were invisible to the Overrides
+    // brush). The fan definition lives in the session-only manualFans
+    // list, so it stays re-editable from the Design panel. Only when
+    // a cue's ad-hoc layer is being edited does the fan belong to
+    // that cue. A fan id lives in exactly one place: committing a fan
+    // whose id lives in the other place MOVES it, with its values, so
+    // clearing the overrides later cannot resurrect the cue's copy
+    // (or the other way round).
+    if (!state.editingCueAdHocId) {
+      const cue = collectInlineCues(state.show, state.cueLists).find((s) => (s.fans ?? []).some((f) => f.id === fan.id))
+      if (cue) get().updateCue(cue.id, { fans: (cue.fans ?? []).filter((f) => f.id !== fan.id), fixtureValues: scrubFanValues(cue.fixtureValues, values) })
+      const next = get()
+      set({ manualOverrides: mergeManualOverrides(next.manualOverrides, values), manualFans: [...next.manualFans.filter((f) => f.id !== fan.id), structuredClone(fan)] })
+      return
+    }
+    const cue = resolveActiveCue(state)
+    if (!cue) return
+    const manualFans = state.manualFans.filter((f) => f.id !== fan.id)
+    const manualOverrides = manualFans.length === state.manualFans.length
+      ? state.manualOverrides
+      : Object.fromEntries(Object.entries(scrubFanValues(state.manualOverrides, values)).filter(([, patch]) => Object.keys(patch).length))
+    if (manualFans.length !== state.manualFans.length) set({ manualFans, manualOverrides })
     const fixtureValues = structuredClone(cue.fixtureValues)
-    for (const [id, values] of Object.entries(evaluateFan(state.show.fixtures, fan))) fixtureValues[id] = { ...fixtureValues[id], ...values }
+    for (const [id, patch] of Object.entries(values)) fixtureValues[id] = { ...fixtureValues[id], ...patch }
     get().updateCue(cue.id, { fixtureValues, fans: [...(cue.fans ?? []).filter((f) => f.id !== fan.id), structuredClone(fan)] })
   },
   deleteFan: (id, keepValues) => {
-    const state = get(), cue = state.cues.find((s) => s.id === state.activeCueId), fan = cue?.fans?.find((f) => f.id === id)
-    if (!cue || !fan) return
-    const fixtureValues = structuredClone(cue.fixtureValues)
-    // A colour fan stores no 'color' key in the fixture values — its
-    // values land as red/green/blue (or cyan/magenta/yellow) — so
-    // clearing it removes those channels instead.
-    if (!keepValues) for (const fixtureId of fan.fixtureIds) if (fixtureValues[fixtureId]) {
-      if (fan.attribute === 'color') for (const attr of ['red', 'green', 'blue', 'cyan', 'magenta', 'yellow']) delete fixtureValues[fixtureId][attr]
-      else delete fixtureValues[fixtureId][fan.attribute]
+    const state = get()
+    if (!state.show) return
+    // A session fan: drop it from the manual fans; unless its values
+    // are kept, release exactly the keys it wrote from the overrides
+    // (Guide p.123) — empty fixture entries are dropped, or the
+    // Overrides brush would show with nothing to clear — and prune
+    // any other fan left valueless by that.
+    const manualFan = state.manualFans.find((f) => f.id === id)
+    if (manualFan) {
+      if (keepValues) { set({ manualFans: state.manualFans.filter((f) => f.id !== id) }); return }
+      const scrubbed = scrubFanValues(state.manualOverrides, evaluateFan(state.show.fixtures, manualFan))
+      const manualOverrides = Object.fromEntries(Object.entries(scrubbed).filter(([, patch]) => Object.keys(patch).length))
+      set({ manualOverrides, manualFans: pruneManualFans(manualOverrides, state.manualFans.filter((f) => f.id !== id), state.show.fixtures) })
+      return
     }
+    const cue = resolveActiveCue(state), fan = cue?.fans?.find((f) => f.id === id)
+    if (!cue || !fan) return
+    const fixtureValues = keepValues ? cue.fixtureValues : scrubFanValues(cue.fixtureValues, evaluateFan(state.show.fixtures, fan))
     get().updateCue(cue.id, { fans: cue.fans?.filter((f) => f.id !== id), fixtureValues })
   },
   setSelectedColor: (color, manual = false) => {
@@ -1516,7 +2410,7 @@ const actions: ShowState = {
     const state = get()
     const fixtures = (state.show?.fixtures ?? []).filter((f) => state.selectedFixtureIds.includes(f.id))
     if (!fixtures.length) return
-    const activeCue = state.cues.find((c) => c.id === state.activeCueId)
+    const activeCue = resolveActiveCue(state)
     const cueValues = activeCue ? resolveCueValues(activeCue, state.presets, state.show?.fixtures ?? []) : {}
     get().beginHistoryGroup()
     for (const fixture of fixtures) {
@@ -1600,7 +2494,7 @@ const actions: ShowState = {
     set((state) => {
       const master = clamp(value)
       if (!state.blackout) {
-        const active = state.cues.find((s) => s.id === state.activeCueId)
+        const active = resolveActiveCue(state)
         if (active) sendImmediate(cueOutput({ ...state, master }, active))
         else if (get().isPlaying) {
           // Automation loop reads master from the store on its next frame.
@@ -1617,7 +2511,7 @@ const actions: ShowState = {
         sendImmediate(allZeroPatch())
       } else {
         setEffectBlackout(false)
-        const activeCue = state.cues.find((s) => s.id === state.activeCueId)
+        const activeCue = resolveActiveCue(state)
         if (activeCue) sendImmediate(cueOutput(state, activeCue))
         else if (state.show) sendImmediate(defaultsPatch(state))
       }
@@ -1657,18 +2551,25 @@ const actions: ShowState = {
   finishSetupWizard: () => {
     const state = get()
     if (state.setupWizardStep === null) return
-    if (state.show && state.cues.length === 0) {
-      // Go! assigns a default home position with the lights on (video
-      // 09:30): a "Home" cue — dimmer full, pan/tilt at home — activated
-      // so the rig is lit in the Design view.
-      const fixtureValues: CueDef['fixtureValues'] = {}
-      for (const fixture of state.show.fixtures) fixtureValues[fixture.id] = homeFixtureValues(fixture)
-      const homeCue: CueDef = { id: crypto.randomUUID(), name: 'Home', presetIds: [], sequenceIds: [], fixtureValues, fadeMs: state.show.preferences?.defaultFadeMs ?? 1000 }
-      set((s) => {
-        const cues = [...s.cues, homeCue]
-        return persistState(s, { cues }, { cues })
-      })
-      get().activateCue(homeCue.id)
+    if (state.show && state.presets.length === 0) {
+      // Go! used to mint a "Home" cue and activate it, so the rig came
+      // on full (LightKey video 09:30). Jake, 26 Nov 2026: new projects
+      // start with ZERO cues — instead the first preset, "Full", carries
+      // the Home cue's values (dimmer full, pan/tilt at home, colour
+      // unset so the default colour applies) and starts ACTIVE in the
+      // palette, so the rig still comes on full at the start and he turns
+      // it off by clicking "Full" in the palette. No cue is created or
+      // activated here any more.
+      const fixtureValues: PresetDef['fixtureValues'] = {}
+      for (const fixture of state.show.fixtures) {
+        const values = homeFixtureValues(fixture)
+        if (Object.keys(values).length) fixtureValues[fixture.id] = values
+      }
+      if (Object.keys(fixtureValues).length) {
+        const preset: PresetDef = { id: crypto.randomUUID(), name: 'Full', category: derivePresetCategory(fixtureValues), fixtureValues }
+        set((s) => persistState(s, { presets: [...s.presets, preset] }, { presets: [...s.presets, preset] }))
+        get().setActivePresets([preset.id])
+      }
     }
     set({ setupWizardStep: null })
   },
@@ -1712,13 +2613,14 @@ const actions: ShowState = {
       if (Object.keys(beamPatch).length) patch[selected.fixtureId] = { ...patch[selected.fixtureId], ...beamPatch }
     }
     if (manual) { set({ manualOverrides: mergeManualOverrides(state.manualOverrides, patch) }); return }
-    const targetId = state.editingCueAdHocId ?? state.activeCueId
-    if (!targetId) get().ensureActiveCue()
-    const cue = get().cues.find((s) => s.id === (get().editingCueAdHocId ?? get().activeCueId))
-    if (!cue) return
-    const fixtureValues = { ...cue.fixtureValues }
+    // No active cue, no write — see writeColourToActiveCue.
+    const targetId = state.editingCueAdHocId ?? activeCueId(get())
+    if (!targetId) return
+    const found = findInlineCue(get().show, get().cueLists, targetId)
+    if (!found) return
+    const fixtureValues = { ...found.cue.fixtureValues }
     for (const [id, attributes] of Object.entries(patch)) fixtureValues[id] = { ...fixtureValues[id], ...attributes }
-    get().updateCue(cue.id, { fixtureValues })
+    get().updateCue(found.cue.id, { fixtureValues })
   },
 
   updateBeamValues: (fixtureId, beamId, values, manual = false) => {
@@ -1728,11 +2630,12 @@ const actions: ShowState = {
     const patch = beamValuePatch(fixture, beam, values)
     if (!Object.keys(patch).length) return
     if (manual) { set({ manualOverrides: mergeManualOverrides(state.manualOverrides, { [fixtureId]: patch }) }); return }
-    const targetId = state.editingCueAdHocId ?? state.activeCueId
-    if (!targetId) get().ensureActiveCue()
-    const cue = get().cues.find((s) => s.id === (get().editingCueAdHocId ?? get().activeCueId))
-    if (!cue) return
-    get().updateCue(cue.id, { fixtureValues: { ...cue.fixtureValues, [fixtureId]: { ...cue.fixtureValues[fixtureId], ...patch } } })
+    // No active cue, no write — see writeColourToActiveCue.
+    const targetId = state.editingCueAdHocId ?? activeCueId(get())
+    if (!targetId) return
+    const found = findInlineCue(get().show, get().cueLists, targetId)
+    if (!found) return
+    get().updateCue(found.cue.id, { fixtureValues: { ...found.cue.fixtureValues, [fixtureId]: { ...found.cue.fixtureValues[fixtureId], ...patch } } })
   },
 
   groupSelectedFixtures: (name) => set((state) => {
@@ -1769,53 +2672,109 @@ const actions: ShowState = {
     const fixtures = (state.show?.fixtures ?? []).map((f) => group?.fixtureIds.includes(f.id) && !groups.some((g) => g.fixtureIds.includes(f.id)) ? { ...f, group: 'Ungrouped' } : f)
     return persistState(state, { fixtures, fixtureGroups: syncFixtureGroups(groups, fixtures) })
   }),
+  // Ungroup (Guide p.64): the same dissolve as removeFixtureGroup, but
+  // for every group containing a selected fixture, in one set. A
+  // surviving child of a dissolved group is reparented to the nearest
+  // surviving ancestor (or none) — removeFixtureGroup's single-group
+  // reparent would strand it if its new parent is dissolved too.
+  ungroupSelectedFixtures: () => set((state) => {
+    if (!state.show || state.selectedFixtureIds.length === 0) return state
+    const selected = new Set(state.selectedFixtureIds)
+    const affected = (state.show.fixtureGroups ?? []).filter((g) => g.name !== 'Ungrouped' && g.fixtureIds.some((id) => selected.has(id)))
+    if (affected.length === 0) return state
+    const affectedIds = new Set(affected.map((g) => g.id))
+    const groups = (state.show.fixtureGroups ?? []).filter((g) => !affectedIds.has(g.id)).map((g) => {
+      if (!g.parentId || !affectedIds.has(g.parentId)) return g
+      let parentId: string | null = affected.find((a) => a.id === g.parentId)?.parentId ?? null
+      while (parentId && affectedIds.has(parentId)) parentId = affected.find((a) => a.id === parentId)?.parentId ?? null
+      return { ...g, parentId }
+    })
+    const fixtures = (state.show?.fixtures ?? []).map((f) => affected.some((g) => g.fixtureIds.includes(f.id)) && !groups.some((g) => g.name !== 'Ungrouped' && g.fixtureIds.includes(f.id)) ? { ...f, group: 'Ungrouped' } : f)
+    return persistState(state, { fixtures, fixtureGroups: syncFixtureGroups(groups, fixtures) })
+  }),
 
-  refreshBaseOutput: () => {
+  refreshBaseOutput: (fadeMs?: number) => {
     const state = get()
     if (!state.show || state.blackout) return
-    const active = state.cues.find((cue) => cue.id === state.activeCueId)
-    // sendImmediate cancels an in-flight base fade (a cue transition):
-    // a manual override is a live intervention, so it takes precedence
-    // over the fade — the same trade the cue-write paths already make.
-    sendImmediate(active ? cueOutput(state, active) : defaultsPatch(state))
+    const active = resolveActiveCue(state)
+    // Fade-aware (Jake, 24 Nov 2026): this used to sendImmediate, which
+    // cancelled any in-flight base fade — so a cue recall snapped the
+    // instant it started, because the manual-overrides effect calls
+    // this on every cue activation. reassertBase leaves a fade alone
+    // when it is already heading to this target, retargets it when the
+    // look moved, and only sends immediately when nothing is fading
+    // and the caller passed no fade time (a dimmer drag must still
+    // show light at once, and fader drags/flash presses must not
+    // start a fade). Callers that ARE a transition pass their fade
+    // time — preset toggles and Live toggle presses pass the active
+    // Live page's fade where set, else the global Default fade.
+    reassertBase(active ? cueOutput(state, active) : defaultsPatch(state), fadeMs)
   },
 
   activateCue: (id) =>
     set((state) => {
-      const cue = state.cues.find((s) => s.id === id)
-      if (!cue) return state
-      if (!state.blackout) sendChannels(cueOutput(state, cue), cue.fadeMs)
+      const found = findInlineCue(state.show, state.cueLists, id)
+      if (!found) return state
+      const cue = found.cue
+      // Fade time (Jake, 24 Nov 2026): the cue's own fadeMs where set,
+      // the global Default fade otherwise — a cue with no explicit
+      // time fades over the global setting, it never snaps.
+      if (!state.blackout) sendChannels(cueOutput(state, cue), resolveFadeMs({ explicitFadeMs: cue.fadeMs, defaultFadeMs: state.show?.preferences?.defaultFadeMs }))
       return {
-        activeCueId: id,
+        activeCueRef: found.ref,
         cuePlaying: false
+      }
+    }),
+
+  deactivateCue: () =>
+    set((state) => {
+      if (!state.activeCueRef) return state
+      const cue = resolveActiveCue(state)
+      // Fade time mirrors activation (Jake, 24 Nov 2026): the cue's own
+      // fadeMs where set, the global Default fade otherwise — the rig
+      // fades out over the same time it faded in. The base look is
+      // computed with the cue already cleared, so its values cannot
+      // leak back in; active presets, overrides and Live values still
+      // apply, as in refreshBaseOutput.
+      if (!state.blackout) reassertBase(defaultsPatch({ ...state, activeCueRef: null }), resolveFadeMs({ explicitFadeMs: cue?.fadeMs, defaultFadeMs: state.show?.preferences?.defaultFadeMs }))
+      return {
+        activeCueRef: null,
+        // A cue list playing this cue stops with it. The list position
+        // (activeCueListId/activeCueIndex) is kept. Go does not resume
+        // from it, though: the Play button restarts from the first
+        // enabled cue (Jake, 28 Nov 2026 — LightKey starts from cue 1
+        // again when the list is stopped or finished).
+        cuePlaying: false,
+        cuePaused: false
       }
     }),
 
   flashCue: (id) =>
     set((state) => {
-      const cue = state.cues.find((s) => s.id === id)
-      if (!cue || state.blackout) return state
+      const found = findInlineCue(state.show, state.cueLists, id)
+      if (!found || state.blackout) return state
+      const cue = found.cue
       // Nest only the first press; repeated presses shouldn't overwrite the look
       // we're flashing from.
       if (!flashState) {
-        flashState = { patch: getCurrentPatch(), activeCueId: state.activeCueId }
+        flashState = { patch: getCurrentPatch(), activeCueRef: state.activeCueRef }
       }
       sendImmediate(cueOutput(state, cue))
-      return { activeCueId: id, cuePlaying: false }
+      return { activeCueRef: found.ref, cuePlaying: false }
     }),
 
   endFlash: () =>
     set((state) => {
       if (!flashState) return state
-      const { patch, activeCueId } = flashState
+      const { patch, activeCueRef } = flashState
       flashState = null
-      suppressPresetsForCue(Boolean(state.cues.find((cue) => cue.id === activeCueId)?.blackout))
+      suppressPresetsForCue(Boolean(resolveCueRef(state.show, state.cueLists, activeCueRef)?.blackout))
       if (!state.blackout) sendImmediate(patch)
-      return { activeCueId }
+      return { activeCueRef }
     }),
 
   capturePreset: (name, category) => set((state) => {
-    const cue = state.cues.find((item) => item.id === state.activeCueId)
+    const cue = resolveActiveCue(state)
     if (!cue || !state.show || !name.trim() || state.selectedFixtureIds.length === 0) return state
     const fixtureValues: PresetDef['fixtureValues'] = {}
     for (const fixture of state.show.fixtures) {
@@ -1839,7 +2798,7 @@ const actions: ShowState = {
     set((state) => {
       if (!state.show || state.selectedFixtureIds.length === 0) return state
       const fixtures = state.show.fixtures
-      const cue = state.activeCueId ? state.cues.find((item) => item.id === state.activeCueId) : undefined
+      const cue = resolveActiveCue(state)
       const cueValues = cue ? resolveCueValues(cue, state.presets, fixtures) : {}
       const fixtureValues: PresetDef['fixtureValues'] = {}
       for (const fixture of fixtures) {
@@ -1882,7 +2841,7 @@ const actions: ShowState = {
   convertCuesToPresets: () => {
     const state = get()
     const existing = new Set(state.presets.map((p) => p.id))
-    const converted = cuesToPresets(state.cues, state.show?.fixtures ?? []).filter((p) => !existing.has(p.id))
+    const converted = cuesToPresets(collectInlineCues(state.show, state.cueLists), state.show?.fixtures ?? []).filter((p) => !existing.has(p.id))
     if (!converted.length) return 0
     set((current) => {
       const presets = [...current.presets, ...converted]
@@ -1899,15 +2858,17 @@ const actions: ShowState = {
     // The base look resolves its colours against the dimmer the
     // fixtures are actually at: a dimmer preset toggled on must raise
     // the default blue, and toggled off must drop it again (Jake,
-    // 22 Nov 2026).
-    get().refreshBaseOutput()
+    // 22 Nov 2026). A preset carries no fade time of its own, so the
+    // change fades over the active Live page's fade where set, else
+    // the global Default fade (Jake, 24 Nov 2026).
+    get().refreshBaseOutput(liveTransitionFadeMs(get()))
   },
   setActivePresets: (ids) => {
     set((state) => {
       const valid = new Set(state.presets.map((preset) => preset.id))
       return { activePresetIds: ids.filter((id) => valid.has(id)) }
     })
-    get().refreshBaseOutput()
+    get().refreshBaseOutput(liveTransitionFadeMs(get()))
   },
   setActiveEffects: (ids) => {
     set((state) => {
@@ -1921,11 +2882,11 @@ const actions: ShowState = {
   stopSequences: () => set({ activeSequenceIds: [] }),
   clearPresets: () => {
     set({ activePresetIds: [] })
-    get().refreshBaseOutput()
+    get().refreshBaseOutput(liveTransitionFadeMs(get()))
   },
   createSequence: (name) => set((state) => {
     if (!name.trim()) return state
-    const activeCue = state.cues.find((s) => s.id === state.activeCueId)
+    const activeCue = resolveActiveCue(state)
     const values = structuredClone(activeCue ? resolveCueValues(activeCue, state.presets, state.show?.fixtures ?? []) : {})
     for (const [id, patch] of Object.entries(state.manualOverrides)) values[id] = { ...values[id], ...patch }
     const sequence: SequenceDef = { id: crypto.randomUUID(), name: name.trim(), order: 'forward', loop: false, timing: 'manual', stepsPerBeat: 1, steps: [{ id: crypto.randomUUID(), name: 'Step 1', fixtureValues: values, presetIds: [], fadeMs: 1000, holdMs: 0 }] }
@@ -1935,7 +2896,7 @@ const actions: ShowState = {
   addSequenceStep: (id) => {
     const state = get(), sequence = state.show?.sequences?.find((s) => s.id === id)
     if (!sequence) return
-    const activeCue = state.cues.find((s) => s.id === state.activeCueId)
+    const activeCue = resolveActiveCue(state)
     const fixtureValues = structuredClone(activeCue ? resolveCueValues(activeCue, state.presets, state.show?.fixtures ?? []) : {})
     for (const [fixtureId, patch] of Object.entries(state.manualOverrides)) fixtureValues[fixtureId] = { ...fixtureValues[fixtureId], ...patch }
     get().updateSequence(id, { steps: [...sequence.steps, { id: crypto.randomUUID(), name: `Step ${sequence.steps.length + 1}`, fixtureValues, presetIds: [], fadeMs: 0, holdMs: 1000 }] })
@@ -1952,7 +2913,23 @@ const actions: ShowState = {
     const steps = [...sequence.steps], [step] = steps.splice(index, 1); steps.splice(Math.max(0, Math.min(steps.length, toIndex)), 0, step); get().updateSequence(id, { steps })
   },
   reorderSequenceSteps: (id, order, seed = Date.now()) => { const sequence = get().show?.sequences?.find((s) => s.id === id); if (sequence) get().updateSequence(id, { steps: sequenceOrder(sequence.steps.length, order, seed).map((index) => sequence.steps[index]) }) },
-  deleteSequence: (id) => set((state) => persistState(state, { sequences: state.show?.sequences?.filter((s) => s.id !== id), presetGroups: state.show?.presetGroups?.map((g) => ({ ...g, sequenceIds: g.sequenceIds?.filter((item) => item !== id) })) })),
+  deleteSequence: (id) => set((state) => {
+    // A Live button or a cue that keeps pointing at a deleted sequence
+    // lights up and drives nothing (Jake, 26 Nov 2026 — the same stale
+    // reference that broke his "Full On" Live button after its preset
+    // was deleted and re-captured). Strip the id everywhere it is
+    // referenced; migrateShow heals shows that were already broken.
+    const strip = (ids?: string[]) => (ids ?? []).filter((item) => item !== id)
+    // mapAllInlineCues strips the id from the cues inside buttons/steps;
+    // the buttons' own sequenceIds still need stripping (below).
+    // Timeline markers referencing the sequence lose that reference
+    // (Jake, 2 Dec 2026 — Timeline v3); a marker left with no
+    // references is removed.
+    const { livePages: pages, cueLists } = mapAllInlineCues(state, (cue) => ({ ...cue, sequenceIds: strip(cue.sequenceIds) }))
+    const { timelines, removedMarkers } = stripTimelineRef(state.show?.timelines ?? [], { kind: 'sequence', sequenceId: id })
+    const livePages = pages.map((page) => ({ ...page, controls: page.controls.map((control) => ({ ...control, sequenceIds: strip(control.sequenceIds) })) }))
+    return persistState(state, { sequences: state.show?.sequences?.filter((s) => s.id !== id), presetGroups: state.show?.presetGroups?.map((g) => ({ ...g, sequenceIds: g.sequenceIds?.filter((item) => item !== id) })), livePages, cueLists, timelines }, { cueLists, timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers) })
+  }),
   duplicateSequence: (id) => set((state) => {
     const source = state.show?.sequences?.find((s) => s.id === id)
     if (!source) return state
@@ -2067,13 +3044,13 @@ const actions: ShowState = {
     set({ editingPresetId: null, activePresetIds: snapshot.activePresetIds, selectedFixtureIds: snapshot.selectedFixtureIds })
   },
   startEditingCueAdHoc: (id) => {
-    const state = get(), cue = state.cues.find((c) => c.id === id)
+    const state = get(), cue = findInlineCue(state.show, state.cueLists, id)?.cue
     if (!cue) return
     // One editor at a time (Jake, 22 Nov 2026): as for presets above.
     if (state.editingEffectId) state.exitEffectEditor()
     if (state.editingCueAdHocId && state.editingCueAdHocId !== id) state.saveEditingCueAdHoc()
     if (state.editingPresetId) state.saveEditingPreset()
-    editingCueAdHocSnapshot = { cue: structuredClone(cue), activeCueId: state.activeCueId, selectedFixtureIds: [...state.selectedFixtureIds] }
+    editingCueAdHocSnapshot = { cue: structuredClone(cue), activeCueId: activeCueId(state), selectedFixtureIds: [...state.selectedFixtureIds] }
     const fixtureIds = Object.keys(cue.fixtureValues).filter((fixtureId) => state.show?.fixtures.some((f) => f.id === fixtureId))
     if (fixtureIds.length) state.selectFixtures(fixtureIds)
     // The cue must be active while its ad-hoc layer is edited: Design
@@ -2097,19 +3074,48 @@ const actions: ShowState = {
   },
   addOverridesToCues: (ids, selectedOnly = false) => {
     const state = get()
-    const targets = ids ?? addOverridesTargetIds(state)
+    // Targets are resolved here, not via liveOverrideTargets.ts: that
+    // lib reads the removed step.cueId, and its state shape (a
+    // top-level cues slice plus activeCueId) no longer exists. Same
+    // semantics, re-housed: the Live selection when there is one, else
+    // the active cue (the native-menu / keyboard path). A selected
+    // button merges into its cue, or into its own ad-hoc values when
+    // standalone; a selected cuelist widget merges into the active
+    // step's cue, or the first step's cue when the list is not the
+    // active one.
+    const targets = ids ?? (() => {
+      const found: string[] = []
+      for (const ref of state.selectedPageObjects) {
+        if (ref.type === 'cue') {
+          const control = (state.show?.livePages ?? []).flatMap((p) => p.controls).find((c) => c.id === ref.id)
+          found.push(control?.cue?.id ?? ref.id)
+        } else if (ref.type === 'list') {
+          const widget = (state.show?.livePages ?? []).flatMap((p) => p.cueListWidgets ?? []).find((w) => w.id === ref.id)
+          const list = widget ? state.cueLists.find((l) => l.id === widget.cueListId) : undefined
+          if (!list) continue
+          const step = state.activeCueListId === list.id ? list.steps[state.activeCueIndex] : undefined
+          const cueId = (step ?? list.steps[0])?.cue.id
+          if (cueId) found.push(cueId)
+        }
+      }
+      if (found.length > 0) return [...new Set(found)]
+      const active = activeCueId(state)
+      return active ? [active] : []
+    })()
     if (!targets.length || !Object.keys(state.manualOverrides).length) return
     const targetSet = new Set(targets)
-    const cues = state.cues.map((cue) => targetSet.has(cue.id) ? { ...cue, fixtureValues: mergeOverridesIntoAdHoc(cue.fixtureValues, state.manualOverrides, selectedOnly, state.selectedFixtureIds) } : cue)
-    const livePages = (state.show?.livePages ?? []).map((page) => ({
+    const { livePages, cueLists } = mapAllInlineCues(state, (cue) => targetSet.has(cue.id) ? { ...cue, fixtureValues: mergeOverridesIntoAdHoc(cue.fixtureValues, state.manualOverrides, selectedOnly, state.selectedFixtureIds) } : cue)
+    const pages = livePages.map((page) => ({
       ...page,
       controls: page.controls.map((control) => targetSet.has(control.id) ? { ...control, adHocValues: mergeOverridesIntoAdHoc(control.adHocValues ?? {}, state.manualOverrides, selectedOnly, state.selectedFixtureIds) } : control)
     }))
-    set(persistState(state, { cues, livePages }, { cues }))
+    set(persistState(state, { livePages: pages, cueLists }, { cueLists }))
   },
   setShowOverrideLabels: (visible) => set({ showOverrideLabels: visible }),
   toggleOverrideLabels: () => set((state) => ({ showOverrideLabels: !state.showOverrideLabels })),
   setPreviewPresetId: (id) => set({ previewPresetId: id }),
+  setContentsPreview: (preview) => set({ contentsPreview: preview }),
+  setPaletteReveal: (kind, id) => set((state) => ({ paletteReveal: { kind, id, nonce: (state.paletteReveal?.nonce ?? 0) + 1 } })),
   updateEditingPresetValues: (values, beams) => set((state) => {
     const preset = state.presets.find((p) => p.id === state.editingPresetId)
     if (!preset) return state
@@ -2156,7 +3162,7 @@ const actions: ShowState = {
     if (!preset || !state.show) return
     const fixtureValues = structuredClone(preset.fixtureValues)
     for (const fixture of state.show.fixtures.filter((f) => state.selectedFixtureIds.includes(f.id))) {
-      const activeCue = state.cues.find((s) => s.id === state.activeCueId)
+      const activeCue = resolveActiveCue(state)
       const values = { ...(activeCue ? resolveCueValues(activeCue, state.presets, state.show?.fixtures ?? []) : {})[fixture.id] }
       for (const activeId of state.activePresetIds) Object.assign(values, state.presets.find((p) => p.id === activeId)?.fixtureValues[fixture.id])
       Object.assign(values, state.manualOverrides[fixture.id])
@@ -2183,91 +3189,262 @@ const actions: ShowState = {
     set((state) => {
       const presets = state.presets.filter((preset) => preset.id !== id)
       resendActiveCueForPreset(state, id, presets)
-      return persistState(state, { presets }, { presets, activePresetIds: state.activePresetIds.filter((item) => item !== id), editingPresetId: state.editingPresetId === id ? null : state.editingPresetId, previewPresetId: state.previewPresetId === id ? null : state.previewPresetId })
+      // This is the bug Jake hit on 26 Nov 2026: a Live button whose
+      // preset was deleted and re-captured kept the old id, lit up when
+      // pressed, and drove nothing. Strip the id from every reference —
+      // Live buttons, cues and sequence steps — so nothing can point at
+      // a preset that no longer exists; migrateShow heals shows that
+      // were already broken.
+      const strip = (ids?: string[]) => (ids ?? []).filter((item) => item !== id)
+      // mapAllInlineCues strips the id from the cues inside buttons/steps;
+      // the buttons' own presetIds still need stripping (below).
+      // Timeline markers referencing the preset lose that reference
+      // (Jake, 2 Dec 2026 — Timeline v3); a marker left with no
+      // references is removed.
+      const { livePages: pages, cueLists } = mapAllInlineCues(state, (cue) => ({ ...cue, presetIds: strip(cue.presetIds) }))
+      const { timelines, removedMarkers } = stripTimelineRef(state.show?.timelines ?? [], { kind: 'preset', presetId: id })
+      const livePages = pages.map((page) => ({ ...page, controls: page.controls.map((control) => ({ ...control, presetIds: strip(control.presetIds) })) }))
+      const sequences = (state.show?.sequences ?? []).map((sequence) => ({
+        ...sequence,
+        steps: sequence.steps.map((step) => ({ ...step, presetIds: strip(step.presetIds) }))
+      }))
+      return persistState(state, { presets, livePages, cueLists, timelines, sequences }, { presets, cueLists, timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers), activePresetIds: state.activePresetIds.filter((item) => item !== id), editingPresetId: state.editingPresetId === id ? null : state.editingPresetId, previewPresetId: state.previewPresetId === id ? null : state.previewPresetId })
     })
     get().refreshBaseOutput()
   },
 
-  addCue: () => {
-    let newCue: CueDef | undefined
-    set((state) => {
-      const fixtures = state.show?.fixtures ?? []
-      newCue = {
-        id: crypto.randomUUID(),
-        name: `Cue ${nextCueNumber(state.cues)}`,
-        presetIds: [],
-        sequenceIds: [],
-        // Creating a cue adds the currently overridden properties to it
-        // (Guide ch.11, p.191) — overlaid on LightKey's defaults.
-        fixtureValues: newCueFixtureValues(fixtures, state.manualOverrides),
-        fadeMs: state.show?.preferences?.defaultFadeMs ?? 1000
-      }
-      const cues = [...state.cues, newCue]
-      return persistState(state, { cues }, { cues })
-    })
-    return newCue!
+  addCue: (ids, name) => {
+    // A factory, not a store write (Jake, 27 Nov 2026 — inline cues:
+    // there is no cue list to add it to any more). The caller places
+    // the returned cue with setControlCue or addCueToList*.
+    return buildNewCue(get(), ids, name)
   },
 
-  // A write with no active cue must land somewhere: create the cue the
-  // way addCue does, but activate it in the same update — the model
-  // updateSelectedFixtures uses (it builds the cue inline and sets
-  // activeCueId together). Calling addCue() here would repeat the old
-  // bug: the cue would exist but stay inactive and the write would be
-  // dropped by the lookup that follows. A truthy id is not enough: undo
-  // / redo can restore a cue list that no longer contains the active cue,
-  // leaving a dangling id that every writer would then silently drop
-  // (Jake, 20 Nov 2026) — so the cue must exist, not just the id.
-  ensureActiveCue: () => {
-    if (get().activeCueId && get().cues.some((s) => s.id === get().activeCueId)) return
+  addCueToList: (listId, ids, name) => {
+    let cueId = ''
     set((state) => {
-      if (state.activeCueId && state.cues.some((s) => s.id === state.activeCueId)) return state
-      const fixtures = state.show?.fixtures ?? []
-      const newCue: CueDef = {
-        id: crypto.randomUUID(),
-        name: `Cue ${nextCueNumber(state.cues)}`,
-        presetIds: [],
-        sequenceIds: [],
-        fixtureValues: newCueFixtureValues(fixtures, state.manualOverrides),
-        fadeMs: state.show?.preferences?.defaultFadeMs ?? 1000
-      }
-      const cues = [...state.cues, newCue]
-      return persistState(state, { cues }, { cues, activeCueId: newCue.id, cuePlaying: false })
+      const list = state.cueLists.find((item) => item.id === listId)
+      if (!list) return state
+      const cue = buildNewCue(state, ids, name)
+      cueId = cue.id
+      const step: CueStepDef = { id: crypto.randomUUID(), cue, fadeMs: cue.fadeMs, holdMs: 0 }
+      const cueLists = state.cueLists.map((item) => item.id === listId ? { ...item, steps: [...item.steps, step] } : item)
+      return persistState(state, { cueLists }, { cueLists })
     })
+    return cueId
   },
 
-  duplicateCue: (id) =>
+  addCueToListAt: (listId, index, ids, name) => {
+    let cueId = ''
     set((state) => {
-      const index = state.cues.findIndex((s) => s.id === id)
-      const source = state.cues[index]
-      if (!source) return state
-      const copy: CueDef = {
-        ...source,
-        id: crypto.randomUUID(),
-        name: `${source.name} Copy`,
-        presetIds: [...(source.presetIds ?? [])],
-        sequenceIds: [...(source.sequenceIds ?? [])],
-        fixtureValues: structuredClone(source.fixtureValues),
-        fadeMs: source.fadeMs
-      }
-      const cues = [...state.cues]
-      cues.splice(index + 1, 0, copy)
-      return persistState(state, { cues }, { cues })
-    }),
+      const list = state.cueLists.find((item) => item.id === listId)
+      if (!list) return state
+      const cueName = name ?? nextListCueName(list)
+      const cue = buildNewCue(state, ids, cueName)
+      cueId = cue.id
+      // LightKey's new-cue fade is 00:00.5 (Jake's screenshots show
+      // both new steps at 00:00.5) — the cue and the step both carry
+      // it, so the inspector's Timing and the widget's Fade column
+      // agree. The global default fade (1000ms) is untouched: it is
+      // the button default, not the cuelist default.
+      cue.fadeMs = 500
+      const step: CueStepDef = { id: crypto.randomUUID(), cue, fadeMs: 500, holdMs: 0 }
+      const at = index === undefined ? list.steps.length : Math.max(0, Math.min(index, list.steps.length))
+      const steps = [...list.steps]
+      steps.splice(at, 0, step)
+      const cueLists = state.cueLists.map((item) => item.id === listId ? { ...item, steps } : item)
+      return persistState(state, { cueLists }, { cueLists })
+    })
+    return cueId
+  },
 
+  setTimelineMode: (mode) => set({ timelineMode: mode }),
+
+  setInspectorMarker: (ref) => set({ inspectorMarker: ref }),
+
+  addTimelineSong: (name, audioPath, bpm = 120) => {
+    let songId = ''
+    set((state) => {
+      if (!state.show) return state
+      const song: TimelineSongDef = { id: crypto.randomUUID(), name: name.trim() || 'Untitled song', audioPath, bpm: Math.max(30, Math.min(300, Math.round(bpm) || 120)), markers: [] }
+      songId = song.id
+      return persistState(state, { timelines: [...(state.show.timelines ?? []), song] })
+    })
+    return songId
+  },
+
+  removeTimelineSong: (songId) => set((state) => {
+    if (!state.show) return state
+    return persistState(state, { timelines: (state.show.timelines ?? []).filter((song) => song.id !== songId) }, { timelineLayer: state.timelineLayer.songId === songId ? emptyTimelineLayer() : state.timelineLayer, inspectorMarker: state.inspectorMarker?.songId === songId ? null : state.inspectorMarker })
+  }),
+
+  updateTimelineSong: (songId, patch) => set((state) => {
+    if (!state.show || !(state.show.timelines ?? []).some((song) => song.id === songId)) return state
+    // BPM is clamped the same way as on add (30–300): the strip's
+    // input clamps too, but the store is the one place that must
+    // enforce the range for every caller.
+    const clean = patch.bpm === undefined ? patch : { ...patch, bpm: Math.max(30, Math.min(300, Math.round(patch.bpm) || 120)) }
+    return persistState(state, { timelines: (state.show.timelines ?? []).map((song) => song.id === songId ? { ...song, ...clean, id: songId } : song) })
+  }),
+
+  addTimelineMarker: (songId, marker) => set((state) => {
+    const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
+    if (!song) return state
+    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: [...item.markers, marker].sort((a, b) => a.timeSec - b.timeSec) } : item) })
+  }),
+
+  addTimelineMarkerFromDrop: (songId, timeSec, refs, fadeMs = 1000) => {
+    let markerId: string | null = null
+    set((state) => {
+      const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
+      if (!song || !refs.length) return state
+      // One cue per marker (Jake, 2 Dec 2026): a drop carrying a cue
+      // / step reference makes a marker holding only that cue — any
+      // other refs in the same drop are dropped (a real drop never
+      // carries both, but the rule holds regardless). The last cue
+      // reference wins when several arrive at once.
+      const cueRefs = refs.filter((r) => r.kind === 'cue' || r.kind === 'step')
+      const cleanRefs = cueRefs.length ? [cueRefs[cueRefs.length - 1]] : [...refs]
+      const marker: TimelineMarkerDef = { id: crypto.randomUUID(), timeSec: Math.max(0, timeSec), fadeMs, refs: cleanRefs }
+      markerId = marker.id
+      return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: [...item.markers, marker].sort((a, b) => a.timeSec - b.timeSec) } : item) })
+    })
+    return markerId
+  },
+
+  addTimelineMarkerFromRef: (songId, timeSec, ref, fadeMs = 1000) => get().addTimelineMarkerFromDrop(songId, timeSec, [ref], fadeMs),
+
+  addToTimelineMarker: (songId, markerId, refs) => set((state) => {
+    const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
+    const marker = song?.markers.find((item) => item.id === markerId)
+    if (!song || !marker || !refs.length) return state
+    // One cue per marker (Jake, 2 Dec 2026): a cue / step reference
+    // REPLACES everything the marker held — the marker becomes the
+    // new cue; the old cue is untouched, and any preset / effect /
+    // sequence refs the marker held go with it. The last cue
+    // reference wins when several arrive at once.
+    const cueRefs = refs.filter((r) => r.kind === 'cue' || r.kind === 'step')
+    if (cueRefs.length) {
+      const next = cueRefs[cueRefs.length - 1]
+      if (marker.refs.length === 1 && timelineRefKey(marker.refs[0]) === timelineRefKey(next)) return state
+      return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.map((m) => m.id === markerId ? { ...m, refs: [next] } : m) } : item) })
+    }
+    // A preset / effect / sequence drop onto a marker that references
+    // a cue goes INTO the cue (Jake, 2 Dec 2026) — the marker's own
+    // references are unchanged, and the cuelist step / Live button
+    // shows the added content too. This is the same cue patch the
+    // Live button's drop uses, so one undo entry covers it.
+    const resolved = resolveMarkerCue(marker, state.show, state.cueLists)
+    if (resolved) {
+      const found = patchInlineCue(state, resolved.cue.id, (cue) => {
+        let next = cue
+        for (const ref of refs) {
+          if (ref.kind === 'preset') next = applyCueDefContents(next, { type: 'add-preset', id: ref.presetId })
+          else if (ref.kind === 'sequence') next = applyCueDefContents(next, { type: 'add-sequence', id: ref.sequenceId })
+          else if (ref.kind === 'effect') next = applyCueDefContents(next, { type: 'add-effect', id: ref.effectId })
+        }
+        return next
+      })
+      if (!found) return state
+      // Dropping an item the cue already holds changes nothing — no
+      // state write, no undo entry (applyCueDefContents always mints
+      // a new object, so identity never tells us).
+      const sameList = (a?: string[], b?: string[]) => (a ?? []).length === (b ?? []).length && (a ?? []).every((id, i) => id === (b ?? [])[i])
+      if (sameList(found.cue.presetIds, resolved.cue.presetIds) && sameList(found.cue.sequenceIds, resolved.cue.sequenceIds) && sameList(found.cue.effectIds, resolved.cue.effectIds)) return state
+      return persistWithCuePatch(state, found)
+    }
+    const existing = new Set(marker.refs.map((r) => timelineRefKey(r)))
+    const added = refs.filter((r) => !existing.has(timelineRefKey(r)))
+    if (!added.length) return state
+    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.map((m) => m.id === markerId ? { ...m, refs: [...m.refs, ...added] } : m) } : item) })
+  }),
+
+  updateTimelineMarker: (songId, markerId, patch) => set((state) => {
+    const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
+    const marker = song?.markers.find((m) => m.id === markerId)
+    if (!song || !marker) return state
+    // A length must end after the marker starts — an end at or
+    // before the start clears the length (back to a point marker),
+    // so a resize dragged back to the start never stores a
+    // zero-length span. The 1ms epsilon covers snapToBeat's
+    // floating-point residue (a snapped end can land at
+    // 60.00000000000001 for a 60s start, which must still clear).
+    const clean = { ...patch }
+    if (clean.endSec !== undefined && clean.endSec <= (clean.timeSec ?? marker.timeSec) + 0.001) clean.endSec = undefined
+    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.map((m) => m.id === markerId ? { ...m, ...clean, id: markerId } : m).sort((a, b) => a.timeSec - b.timeSec) } : item) })
+  }),
+
+  removeTimelineMarkerRef: (songId, markerId, ref) => set((state) => {
+    const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
+    const marker = song?.markers.find((item) => item.id === markerId)
+    if (!song || !marker) return state
+    const refs = marker.refs.filter((r) => timelineRefKey(r) !== timelineRefKey(ref))
+    if (refs.length === marker.refs.length) return state
+    const timelines = (state.show!.timelines ?? []).map((item) => item.id === songId
+      ? { ...item, markers: refs.length ? item.markers.map((m) => m.id === markerId ? { ...m, refs } : m) : item.markers.filter((m) => m.id !== markerId) }
+      : item)
+    return persistState(state, { timelines }, { timelineLayer: refs.length ? state.timelineLayer : dropMarkersFromLayer(state.timelineLayer, [marker]), inspectorMarker: !refs.length && state.inspectorMarker?.markerId === markerId ? null : state.inspectorMarker })
+  }),
+
+  removeTimelineMarker: (songId, markerId) => set((state) => {
+    const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
+    const marker = song?.markers.find((item) => item.id === markerId)
+    if (!song || !marker) return state
+    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.filter((m) => m.id !== markerId) } : item) }, { timelineLayer: dropMarkersFromLayer(state.timelineLayer, [marker]), inspectorMarker: state.inspectorMarker?.markerId === markerId ? null : state.inspectorMarker })
+  }),
+
+  applyTimelineMarker: (songId, markerId, fadeMs) => set((state) => {
+    const layer = state.timelineLayer.songId === songId
+      ? state.timelineLayer
+      : { ...emptyTimelineLayer(), songId }
+    return {
+      timelineLayer: {
+        ...layer,
+        firedMarkerIds: [...layer.firedMarkerIds.filter((id) => id !== markerId), markerId],
+        fadeMs,
+        lastFiredMarkerId: markerId
+      }
+    }
+  }),
+
+  expireTimelineMarker: (songId, markerId) => set((state) => {
+    if (state.timelineLayer.songId !== songId || !state.timelineLayer.firedMarkerIds.includes(markerId)) return state
+    const marker = (state.show?.timelines ?? []).find((item) => item.id === songId)?.markers.find((m) => m.id === markerId)
+    if (!marker) return state
+    return { timelineLayer: dropMarkersFromLayer(state.timelineLayer, [marker]) }
+  }),
+
+  clearTimelineLayer: () => set({ timelineLayer: emptyTimelineLayer() }),
+
+  rebuildTimelineLayer: (songId, markerIds, fadeMs) => set({
+    timelineLayer: { songId, firedMarkerIds: [...markerIds], fadeMs, lastFiredMarkerId: markerIds[markerIds.length - 1] ?? null }
+  }),
+
+  // ensureActiveCue is gone (Jake, 27 Nov 2026 — inline cues: a write
+  // with no active cue has no holder to mint into, so it is dropped,
+  // not silently stored in a cue nobody can see). duplicateCue is gone
+  // too: duplication is per-holder now (duplicateCueSteps for list
+  // steps, duplicateSelectedPageObjects for buttons).
   updateCue: (id, patch) =>
     set((state) => {
-      const cues = state.cues.map((s) => (s.id === id ? { ...s, ...patch } : s))
-      const updated = cues.find((s) => s.id === id)
-      if (updated && state.activeCueId === id && !state.blackout) {
-        sendImmediate(cueOutput(state, updated))
+      // Patch the inline cue wherever it lives — its button or its
+      // cuelist step — so the edit lands in that one holder's copy
+      // only. A cue copied into another holder is untouched.
+      const found = patchInlineCue(state, id, (cue) => ({ ...cue, ...patch }))
+      if (!found) return state
+      if (found.cue && activeCueId(state) === id && !state.blackout) {
+        // A live edit retargets a fade in flight instead of snapping
+        // it, and stays immediate when nothing is fading.
+        reassertBase(cueOutput(state, found.cue))
       }
-      return persistState(state, { cues }, { cues })
+      return persistWithCuePatch(state, found)
     }),
 
   updateSelectedFixtures: (values, manual = false) =>
     set((state) => {
-      const targetId = state.editingCueAdHocId ?? state.activeCueId
-      const existingCue = state.cues.find((cue) => cue.id === targetId)
+      const targetId = state.editingCueAdHocId ?? activeCueId(state)
+      const existing = targetId ? findInlineCue(state.show, state.cueLists, targetId) : undefined
+      const existingCue = existing?.cue
       const selectedFixtureIds = state.selectedFixtureIds.filter((id) =>
         state.show?.fixtures.some((fixture) => fixture.id === id)
       )
@@ -2291,58 +3468,34 @@ const actions: ShowState = {
         return { manualOverrides: mergeManualOverrides(state.manualOverrides, patchByFixture) }
       }
 
-      const activeCue: CueDef = existingCue ?? {
-        id: crypto.randomUUID(), name: `Cue ${nextCueNumber(state.cues)}`, fadeMs: 1000,
-        presetIds: [], sequenceIds: [],
-        fixtureValues: newCueFixtureValues(state.show.fixtures, state.manualOverrides)
-      }
+      // No active cue, no write (Jake, 27 Nov 2026 — inline cues:
+      // there is no free-floating cue to mint any more; a Design
+      // write with no active cue has nowhere to land, so it is
+      // dropped. Normal Design writes are manual overrides and never
+      // reach here).
+      if (!existingCue || !existing) return state
       const selected = new Set(selectedFixtureIds)
-      const sourceCues = existingCue ? state.cues : [...state.cues, activeCue]
-      const cues = sourceCues.map((cue) => {
-        if (cue.id !== activeCue.id) return cue
-        const fixtureValues = { ...cue.fixtureValues }
-        for (const fixtureId of selected) {
-          // A whole-fixture colour write fans out to every beam
-          // (Jake, 19 Nov 2026): the White / Amber / UV sliders, and
-          // any other bare colour write, land on every cell of a
-          // multipart fixture, not just beam 1. Per-beam writes never
-          // reach here — with beams selected DesignTab routes them
-          // through updateSelectedBeamValues instead.
-          const fixture = state.show?.fixtures.find((f) => f.id === fixtureId)
-          fixtureValues[fixtureId] = { ...(fixtureValues[fixtureId] ?? {}), ...(fixture ? fanColourToBeams(fixture, patch) : patch) }
-        }
-        return { ...cue, fixtureValues }
-      })
-      const updatedCue = cues.find((cue) => cue.id === activeCue.id)
-      if (updatedCue && !state.blackout) sendImmediate(cueOutput(state, updatedCue))
-      return persistState(state, { cues }, { cues, activeCueId: activeCue.id, cuePlaying: false })
+      const fixtureValues = { ...existingCue.fixtureValues }
+      for (const fixtureId of selected) {
+        // A whole-fixture colour write fans out to every beam
+        // (Jake, 19 Nov 2026): the White / Amber / UV sliders, and
+        // any other bare colour write, land on every cell of a
+        // multipart fixture, not just beam 1. Per-beam writes never
+        // reach here — with beams selected DesignTab routes them
+        // through updateSelectedBeamValues instead.
+        const fixture = state.show?.fixtures.find((f) => f.id === fixtureId)
+        fixtureValues[fixtureId] = { ...(fixtureValues[fixtureId] ?? {}), ...(fixture ? fanColourToBeams(fixture, patch) : patch) }
+      }
+      const updatedCue = { ...existingCue, fixtureValues }
+      if (!state.blackout) reassertBase(cueOutput(state, updatedCue))
+      const found = patchInlineCue(state, existingCue.id, () => updatedCue)
+      if (!found) return state
+      return persistWithCuePatch(state, found, undefined, { activeCueRef: existing.ref, cuePlaying: false })
     }),
 
-  deleteCue: (id) => {
-    const wasActive = get().activeCueId === id
-    set((state) => {
-      const cues = state.cues.filter((s) => s.id !== id)
-      const cueLists = state.cueLists.map((list) => ({
-        ...list,
-        steps: list.steps.filter((step) => step.cueId !== id)
-      }))
-      return persistState(
-        state,
-        { cues, cueLists },
-        {
-          cues,
-          cueLists,
-          activeCueId: state.activeCueId === id ? null : state.activeCueId
-        }
-      )
-    })
-    // The rig returns to the defaults look, not to zeros (Jake,
-    // 20 Nov 2026 — a deleted cue must not black the rig out when the
-    // dimmer is up). Sent after the set so the deleted cue is gone
-    // from the levels the defaults resolve against.
-    if (wasActive) get().refreshBaseOutput()
-  },
-
+  // deleteCue is gone (Jake, 27 Nov 2026 — inline cues: deleting a cue
+  // means deleting its holder — removeCueStep for a list step,
+  // deleteSelectedPageObjects for a button).
   addFixture: (preset, name, group) =>
     set((state) => {
       const fixtures = state.show?.fixtures ?? []
@@ -2357,11 +3510,11 @@ const actions: ShowState = {
         group: group?.trim() || 'Ungrouped'
       }
       const nextFixtures = [...fixtures, fixture]
-      const cues = state.cues.map((cue) => ({
+      const { livePages, cueLists } = mapAllInlineCues(state, (cue) => ({
         ...cue,
         fixtureValues: { ...cue.fixtureValues, [fixture.id]: defaultFixtureValues(fixture) }
       }))
-      return persistState(state, { fixtures: nextFixtures, cues }, { cues })
+      return persistState(state, { fixtures: nextFixtures, livePages, cueLists }, { cueLists })
     }),
 
   addProfileFixtures: (profile, options) => set((state) => {
@@ -2377,8 +3530,8 @@ const actions: ShowState = {
       const positions = landing[fixture.id] ?? []
       return { ...fixture, inStorage: false, ...(positions[0] ? { previewPosition: positions[0] } : {}), ...(positions.length ? { previewPositions: positions } : {}) }
     })
-    const cues = state.cues.map((cue) => ({ ...cue, fixtureValues: { ...cue.fixtureValues, ...Object.fromEntries(placed.map((fixture) => [fixture.id, defaultFixtureValues(fixture)])) } }))
-    return persistState(state, { fixtures: [...existing, ...placed], cues }, { cues, newFixtureIds: placed.map((fixture) => fixture.id) })
+    const { livePages, cueLists } = mapAllInlineCues(state, (cue) => ({ ...cue, fixtureValues: { ...cue.fixtureValues, ...Object.fromEntries(placed.map((fixture) => [fixture.id, defaultFixtureValues(fixture)])) } }))
+    return persistState(state, { fixtures: [...existing, ...placed], livePages, cueLists }, { cueLists, newFixtureIds: placed.map((fixture) => fixture.id) })
   }),
   clearNewFixtureIds: () => set({ newFixtureIds: [] }),
   saveFixtureProfile: (profile) => set((state) => {
@@ -2403,9 +3556,9 @@ const actions: ShowState = {
     delete copy.previewPosition
     delete copy.previewPositions
     if (copy.channelStart + copy.channels - 1 > 512) throw new Error('No free channels for the duplicate')
-    const cues = state.cues.map((s) => ({ ...s, fixtureValues: { ...s.fixtureValues, ...(s.fixtureValues[id] ? { [copy.id]: { ...s.fixtureValues[id] } } : {}) } }))
+    const { livePages, cueLists } = mapAllInlineCues(state, (s) => ({ ...s, fixtureValues: { ...s.fixtureValues, ...(s.fixtureValues[id] ? { [copy.id]: { ...s.fixtureValues[id] } } : {}) } }))
     const presets = state.presets.map((p) => ({ ...p, fixtureValues: { ...p.fixtureValues, ...(p.fixtureValues[id] ? { [copy.id]: { ...p.fixtureValues[id] } } : {}) } }))
-    return persistState(state, { fixtures: [...state.show!.fixtures, copy], cues, presets }, { cues, presets })
+    return persistState(state, { fixtures: [...state.show!.fixtures, copy], livePages, cueLists, presets }, { cueLists, presets })
   }),
   reassignFixtureProfile: (id, profile, modeId) => {
     const mode = profile.modes.find((m) => m.id === modeId) ?? profile.modes[0]
@@ -2429,9 +3582,9 @@ const actions: ShowState = {
           channels: Number.isFinite(count) ? Math.max(1, Math.round(count)) : f.channels
         }
       })
-      const active = state.cues.find((s) => s.id === state.activeCueId)
+      const active = resolveActiveCue(state)
       if (active && !state.blackout) {
-        sendImmediate(cueOutput({ ...state, show: state.show ? { ...state.show, fixtures } : null }, active))
+        reassertBase(cueOutput({ ...state, show: state.show ? { ...state.show, fixtures } : null }, active))
       }
       return persistState(state, { fixtures })
     }),
@@ -2496,14 +3649,22 @@ const actions: ShowState = {
   flipStageObjects: (ids, axis) => get().setStageObjects((get().show?.stageObjects ?? []).map((o) => ids.includes(o.id) ? { ...o, [axis === 'x' ? 'flipX' : 'flipY']: !(axis === 'x' ? o.flipX : o.flipY) } : o)),
   orderStageObjects: (ids, side) => {
     const objects = get().show?.stageObjects ?? [], selected = objects.filter((o) => ids.includes(o.id)), others = objects.filter((o) => !ids.includes(o.id))
-    get().setStageObjects(side === 'front' ? [...others, ...selected] : [...selected, ...others])
+    if (side === 'front') { get().setStageObjects([...others, ...selected]); return }
+    if (side === 'back') { get().setStageObjects([...selected, ...others]); return }
+    // One step (Layout > Order > Bring Forward / Send Backward): each
+    // selected object swaps with the next unselected one in that
+    // direction, so a multi-selection keeps its relative order.
+    const moved = [...objects]
+    if (side === 'forward') { for (let i = moved.length - 2; i >= 0; i--) if (ids.includes(moved[i].id) && !ids.includes(moved[i + 1].id)) { const tmp = moved[i]; moved[i] = moved[i + 1]; moved[i + 1] = tmp } }
+    else { for (let i = 1; i < moved.length; i++) if (ids.includes(moved[i].id) && !ids.includes(moved[i - 1].id)) { const tmp = moved[i]; moved[i] = moved[i - 1]; moved[i - 1] = tmp } }
+    get().setStageObjects(moved)
   },
 
   removeFixture: (id) =>
     set((state) => {
       const removed = (state.show?.fixtures ?? []).find((f) => f.id === id)
       const fixtures = (state.show?.fixtures ?? []).filter((f) => f.id !== id)
-      const cues = state.cues.map((cue) => {
+      const { livePages: cuePages, cueLists } = mapAllInlineCues(state, (cue) => {
         const fixtureValues = { ...cue.fixtureValues }
         delete fixtureValues[id]
         return { ...cue, fixtureValues }
@@ -2513,7 +3674,7 @@ const actions: ShowState = {
         ...effect,
         fixtureIds: effect.fixtureIds.filter((fixtureId) => fixtureId !== id)
       }))
-      const active = cues.find((s) => s.id === state.activeCueId)
+      const active = resolveActiveCue({ ...state, show: state.show ? { ...state.show, livePages: cuePages } : null, cueLists })
       if (!state.blackout) {
         const patch = active
           ? cueOutput(
@@ -2528,15 +3689,15 @@ const actions: ShowState = {
             patch[removed.channelStart + offset] = 0
           }
         }
-        sendImmediate(patch)
+        reassertBase(patch)
       }
       const presets = state.presets.map((preset) => { const fixtureValues = { ...preset.fixtureValues }; delete fixtureValues[id]; return { ...preset, fixtureValues } })
-      const livePages = state.show?.livePages?.map((page) => ({ ...page, controls: page.controls.map((control) => { const adHocValues = { ...control.adHocValues }; delete adHocValues[id]; return { ...control, adHocValues } }) }))
+      const livePages = cuePages.map((page) => ({ ...page, controls: page.controls.map((control) => { const adHocValues = { ...control.adHocValues }; delete adHocValues[id]; return { ...control, adHocValues } }) }))
       return persistState(
         state,
-        { fixtures, cues, automations, effects, presets, livePages },
+        { fixtures, livePages, cueLists, automations, effects, presets },
         {
-          cues,
+          cueLists,
           presets,
           automations,
           effects,
@@ -2568,7 +3729,12 @@ const actions: ShowState = {
 
   addEffect: (effect) =>
     set((state) => {
-      const effects = [...state.effects, effect]
+      // A newly created effect stays out of the Preset Palette until
+      // it is added explicitly (Jake, 28 Nov 2026 — LightKey's
+      // workflow): the flag is false unless the caller says otherwise.
+      // Effects loaded from an old show already carry true from
+      // migration, so this default only ever applies to new effects.
+      const effects = [...state.effects, { ...effect, inPalette: effect.inPalette ?? false }]
       return persistState(state, { effects }, { effects })
     }),
 
@@ -2579,6 +3745,8 @@ const actions: ShowState = {
       )
       return persistState(state, { effects }, { effects })
     }),
+
+  setEffectInPalette: (id, inPalette) => get().updateEffect(id, { inPalette }),
 
   removeEffect: (id) => {
     // Deleting the effect being edited closes the editor (a template
@@ -2591,7 +3759,30 @@ const actions: ShowState = {
     if (state.editingLiveEffectId === id) editingLiveEffectSnapshot = null
     set((s) => {
       const effects = s.effects.filter((effect) => effect.id !== id)
-      return persistState(s, { effects }, { effects })
+      // Same stale-reference class as deletePreset/deleteSequence/deleteCue
+      // (Jake, 26 Nov 2026): a Live button bound to the deleted effect
+      // would keep its name, light up, and drive nothing. Strip the id
+      // from every Live button; migrateShow heals shows already broken.
+      // deleteEffectAndKeepValues funnels through here, so it is covered.
+      // And from every inline cue that holds it (Jake, 2 Dec 2026 —
+      // Timeline/Cue v2: a cue can hold effects, so deleting an effect
+      // strips it from every cue that references it — buttons, cuelist
+      // steps and timeline markers alike), mirroring the button rule.
+      const strip = (ids?: string[]) => (ids ?? []).filter((item) => item !== id)
+      const stripCue = (cue: CueDef) => ({ ...cue, effectIds: strip(cue.effectIds) })
+      const livePages = (s.show?.livePages ?? []).map((page) => ({
+        ...page,
+        controls: page.controls.map((control) => ({ ...control, effectIds: strip(control.effectIds), cue: control.cue ? stripCue(control.cue) : control.cue }))
+      }))
+      const cueLists = s.cueLists.map((list) => ({
+        ...list,
+        steps: list.steps.map((step) => ({ ...step, cue: stripCue(step.cue) }))
+      }))
+      // Timeline markers referencing the effect lose that reference
+      // (Jake, 2 Dec 2026 — Timeline v3); a marker left with no
+      // references is removed.
+      const { timelines, removedMarkers } = stripTimelineRef(s.show?.timelines ?? [], { kind: 'effect', effectId: id })
+      return persistState(s, { effects, livePages, cueLists, timelines }, { effects, cueLists, timelineLayer: dropMarkersFromLayer(s.timelineLayer, removedMarkers) })
     })
   },
 
@@ -2603,7 +3794,10 @@ const actions: ShowState = {
   pasteEffect: () => {
     const source = get().effectClipboard
     if (!source) return null
-    const effect = { ...structuredClone(source), id: crypto.randomUUID(), name: `${source.name} copy` }
+    // A pasted copy is a newly created effect: it stays out of the
+    // palette until added, even when the source was in it (Jake,
+    // 28 Nov 2026).
+    const effect = { ...structuredClone(source), id: crypto.randomUUID(), name: `${source.name} copy`, inPalette: false }
     get().addEffect(effect)
     return effect.id
   },
@@ -2616,7 +3810,7 @@ const actions: ShowState = {
       // Guide p.174: "Include fixture order" — without it the template
       // keeps only the effect itself, not how it runs across fixtures.
       delete template.fixtureOrder
-      delete template.customFixtureOrder
+      delete template.customFixtureNumbers
       delete template.fixtureOrderOrigin
       delete template.fixtureGrouping
       delete template.fixtureRepeat
@@ -2631,7 +3825,10 @@ const actions: ShowState = {
   applyEffectTemplate: (id) => {
     const template = get().show?.effectTemplates?.find((item) => item.id === id)
     if (!template) return null
-    const effect = { ...structuredClone(template), id: crypto.randomUUID() }
+    // Applying a template creates a new effect: it stays out of the
+    // palette until added, even when the template was saved from an
+    // effect that was in it (Jake, 28 Nov 2026).
+    const effect = { ...structuredClone(template), id: crypto.randomUUID(), inPalette: false }
     get().addEffect(effect)
     return effect.id
   },
@@ -2728,7 +3925,7 @@ const actions: ShowState = {
     if (state.editingEffectTemplateId) state.cancelEditingEffectTemplate()
     else if (state.editingLiveEffectId) state.cancelEditingLiveEffect()
     else if (state.editingEffectId) set({ editingEffectId: null })
-    if (state.effectChooserAttribute) set({ effectChooserAttribute: null })
+    if (state.effectChooserAttribute) set({ effectChooserAttribute: null, previewEffect: null, previewEffectTemplateId: null })
   },
 
   renameEffectTemplate: (id, name) => set((state) => {
@@ -2753,7 +3950,10 @@ const actions: ShowState = {
   duplicateEffect: (id) => {
     const source = get().effects.find((item) => item.id === id)
     if (!source) return null
-    const effect = { ...structuredClone(source), id: crypto.randomUUID(), name: `${source.name} copy` }
+    // A duplicated copy is a newly created effect: it stays out of the
+    // palette until added, even when the source was in it (Jake,
+    // 28 Nov 2026).
+    const effect = { ...structuredClone(source), id: crypto.randomUUID(), name: `${source.name} copy`, inPalette: false }
     get().addEffect(effect)
     return effect.id
   },
@@ -2797,8 +3997,8 @@ const actions: ShowState = {
           get().updatePresetContents(preset.id, fixtureValues)
         }
       } else {
-        const cueId = owner?.type === 'cue' ? owner.id : state.activeCueId
-        const cue = cueId ? state.cues.find((c) => c.id === cueId) : undefined
+        const cueId = owner?.type === 'cue' ? owner.id : activeCueId(state)
+        const cue = cueId ? findInlineCue(state.show, state.cueLists, cueId)?.cue : undefined
         if (cue) {
           const fixtureValues = { ...cue.fixtureValues }
           for (const [fixtureId, values] of Object.entries(baked)) {
@@ -2840,10 +4040,15 @@ const actions: ShowState = {
     return path.id
   },
 
-  addCueList: (name) =>
+  addCueList: (name) => {
+    // Returns the new list's id, so the caller can place a widget for it
+    // (Live Edit's "Insert Cuelist" inserts the list and its widget in one
+    // go — there was no UI to create a cue list at all before, so a fresh
+    // project could never get a cuelist).
+    const id = crypto.randomUUID()
     set((state) => {
       const list: CueListDef = {
-        id: crypto.randomUUID(),
+        id,
         name: name?.trim() || `Cue List ${state.cueLists.length + 1}`,
         steps: [],
         loop: false
@@ -2854,7 +4059,9 @@ const actions: ShowState = {
         { cueLists },
         { cueLists, activeCueListId: list.id, activeCueIndex: -1, cuePlaying: false }
       )
-    }),
+    })
+    return id
+  },
 
   updateCueList: (id, patch) =>
     set((state) => {
@@ -2868,32 +4075,118 @@ const actions: ShowState = {
       return persistState(state, { cueLists }, { cueLists })
     }),
 
-  removeCueList: (id) =>
+  removeCueList: (id) => {
+    let activeCleared = false
     set((state) => {
+      // Deleting a cuelist (Jake, 27 Nov 2026): its step cues live in
+      // the steps, so they go with the list — nothing else to sweep.
+      // A cue copied into a button or another list is untouched.
+      // Timeline markers referencing the list's steps lose those
+      // references (Jake, 2 Dec 2026 — Timeline v3); a marker left
+      // with no references is removed.
+      const removedList = state.cueLists.find((l) => l.id === id)
       const cueLists = state.cueLists.filter((l) => l.id !== id)
+      let timelines = state.show?.timelines ?? []
+      let removedMarkers: TimelineMarkerDef[] = []
+      for (const step of removedList?.steps ?? []) {
+        const stripped = stripTimelineRef(timelines, { kind: 'step', listId: id, stepId: step.id })
+        timelines = stripped.timelines
+        removedMarkers.push(...stripped.removedMarkers)
+      }
+      activeCleared = state.activeCueRef?.kind === 'step' && state.activeCueRef.listId === id
       return persistState(
         state,
-        { cueLists },
+        { cueLists, timelines },
         {
           cueLists,
+          timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers),
           activeCueListId:
             state.activeCueListId === id ? (cueLists[0]?.id ?? null) : state.activeCueListId,
           activeCueIndex: state.activeCueListId === id ? -1 : state.activeCueIndex,
-          cuePlaying: state.activeCueListId === id ? false : state.cuePlaying
+          cuePlaying: state.activeCueListId === id ? false : state.cuePlaying,
+          ...(activeCleared ? { activeCueRef: null } : {})
         }
       )
+    })
+    if (activeCleared) get().refreshBaseOutput()
+  },
+
+  renumberCueList: (listId, stepIds) =>
+    set((state) => {
+      const list = state.cueLists.find((l) => l.id === listId)
+      if (!list) return state
+      const targets = stepIds ? list.steps.filter((step) => stepIds.includes(step.id)) : list.steps
+      const renamed = renumberCueNames(targets)
+      if (!renamed.length) return state
+      const names = new Map(renamed.map((item) => [item.stepId, item.name]))
+      const cueLists = state.cueLists.map((item) => item.id === listId
+        ? { ...item, steps: item.steps.map((step) => names.has(step.id) ? { ...step, cue: { ...step.cue, name: names.get(step.id)! } } : step) }
+        : item)
+      return persistState(state, { cueLists }, { cueLists })
+    }),
+
+  addCueListGroup: (listId, name, afterStepId) => {
+    let groupId = ''
+    set((state) => {
+      const list = state.cueLists.find((l) => l.id === listId)
+      if (!list) return state
+      const { groups, group } = buildCueListGroup(list, name, () => crypto.randomUUID(), afterStepId)
+      groupId = group.id
+      const cueLists = state.cueLists.map((l) => l.id === listId ? { ...l, groups } : l)
+      return persistState(state, { cueLists }, { cueLists })
+    })
+    return groupId
+  },
+
+  addCueListGroupFromSelection: (listId, stepIds, name) => {
+    let groupId = ''
+    set((state) => {
+      const list = state.cueLists.find((l) => l.id === listId)
+      if (!list) return state
+      const { groups, group } = buildCueListGroup(list, name, () => crypto.randomUUID())
+      groupId = group.id
+      const cueLists = state.cueLists.map((l) => l.id === listId
+        ? { ...l, groups, steps: l.steps.map((step) => stepIds.includes(step.id) ? { ...step, groupId: group.id } : step) }
+        : l)
+      return persistState(state, { cueLists }, { cueLists })
+    })
+    return groupId
+  },
+
+  renameCueListGroup: (listId, groupId, name) =>
+    set((state) => {
+      const cueLists = state.cueLists.map((l) => l.id === listId
+        ? { ...l, groups: (l.groups ?? []).map((g) => g.id === groupId ? { ...g, name } : g) }
+        : l)
+      return persistState(state, { cueLists }, { cueLists })
+    }),
+
+  removeCueListGroup: (listId, groupId) =>
+    set((state) => {
+      const cueLists = state.cueLists.map((l) => l.id === listId
+        ? {
+            ...l,
+            groups: (l.groups ?? []).filter((g) => g.id !== groupId),
+            steps: l.steps.map((step) => step.groupId === groupId ? { ...step, groupId: undefined } : step)
+          }
+        : l)
+      return persistState(state, { cueLists }, { cueLists })
     }),
 
   addCueStep: (listId, cueId) =>
     set((state) => {
-      const cue = cueId ?? state.cues[0]?.id
-      if (!cue) return state
+      // Copies an existing cue into a new step (fresh step id AND
+      // fresh cue id — the copy is a separate cue from the original,
+      // Jake, 27 Nov 2026). With no id, copies the first inline cue;
+      // with no cue anywhere, nothing to copy.
+      const source = cueId ? findInlineCue(state.show, state.cueLists, cueId)?.cue : collectInlineCues(state.show, state.cueLists)[0]
+      if (!source) return state
       const cueLists = state.cueLists.map((list) => {
         if (list.id !== listId) return list
         const step: CueStepDef = {
           id: crypto.randomUUID(),
-          cueId: cue,
-          fadeMs: state.cues.find((s) => s.id === cue)?.fadeMs ?? 1000,
+          cue: { ...structuredClone(source), id: crypto.randomUUID() },
+          fadeMs: source.fadeMs,
           holdMs: 0
         }
         return { ...list, steps: [...list.steps, step] }
@@ -2914,15 +4207,26 @@ const actions: ShowState = {
       return persistState(state, { cueLists }, { cueLists })
     }),
 
-  removeCueStep: (listId, stepId) =>
+  removeCueStep: (listId, stepId) => {
+    let activeCleared = false
     set((state) => {
-      const cueLists = state.cueLists.map((list) =>
-        list.id === listId
-          ? { ...list, steps: list.steps.filter((step) => step.id !== stepId) }
-          : list
+      const cueLists = state.cueLists.map((item) =>
+        item.id === listId
+          ? { ...item, steps: item.steps.filter((s) => s.id !== stepId) }
+          : item
       )
-      return persistState(state, { cueLists }, { cueLists })
-    }),
+      // Removing a step removes its cue with it — the cue lives in the
+      // step, so there is nothing left to sweep (Jake, 27 Nov 2026).
+      // A cue copied into a button or another list is untouched.
+      // Timeline markers referencing the step lose that reference
+      // (Jake, 2 Dec 2026 — Timeline v3); a marker left with no
+      // references is removed.
+      const { timelines, removedMarkers } = stripTimelineRef(state.show?.timelines ?? [], { kind: 'step', listId, stepId })
+      activeCleared = state.activeCueRef?.kind === 'step' && state.activeCueRef.listId === listId && state.activeCueRef.stepId === stepId
+      return persistState(state, { cueLists, timelines }, { cueLists, timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers), ...(activeCleared ? { activeCueRef: null } : {}) })
+    })
+    if (activeCleared) get().refreshBaseOutput()
+  },
 
   moveCueStep: (listId, stepId, direction) =>
     set((state) => {
@@ -2938,21 +4242,81 @@ const actions: ShowState = {
       return persistState(state, { cueLists }, { cueLists })
     }),
 
+  duplicateCueSteps: (listId, stepIds) =>
+    set((state) => {
+      const list = state.cueLists.find((l) => l.id === listId)
+      if (!list) return state
+      // Targets in list order, whatever order the selection arrived in.
+      const targets = new Set(list.steps.filter((step) => stepIds.includes(step.id)).map((step) => step.id))
+      if (!targets.size) return state
+      const steps: CueStepDef[] = []
+      // Copies made so far (their steps, in order): the next number is
+      // read off the FULL list — originals plus these copies — so a
+      // copy never reuses a number an earlier copy just took.
+      const madeSteps: CueStepDef[] = []
+      for (const step of list.steps) {
+        steps.push(step)
+        if (!targets.has(step.id)) continue
+        const source = step.cue
+        // Guide ch.11, p.189: duplicating a cue increments the new
+        // cue's number. The next number is read off the list as it
+        // stands with the copies already made, so duplicating several
+        // steps at once yields 003, 004, … in list order.
+        const name = nextListCueName({ ...list, steps: [...list.steps, ...madeSteps] })
+        const copy: CueDef = {
+          ...source,
+          id: crypto.randomUUID(),
+          name,
+          presetIds: [...(source.presetIds ?? [])],
+          sequenceIds: [...(source.sequenceIds ?? [])],
+          fixtureValues: structuredClone(source.fixtureValues),
+          fans: source.fans ? structuredClone(source.fans) : undefined,
+          fadeMs: source.fadeMs
+        }
+        // The copy keeps the step's own settings (timing, group,
+        // enabled state, modifiers) — only the cue id is new. The
+        // step fade stays the step's own; the cue fade stays the
+        // cue's own (they are two different times).
+        const copyStep: CueStepDef = {
+          ...step,
+          id: crypto.randomUUID(),
+          cue: copy,
+          selectedModifiers: step.selectedModifiers ? [...step.selectedModifiers] : undefined,
+          speedModifierOptions: step.speedModifierOptions ? [...step.speedModifierOptions] : undefined
+        }
+        steps.push(copyStep)
+        madeSteps.push(copyStep)
+      }
+      const cueLists = state.cueLists.map((item) => item.id === listId ? { ...item, steps } : item)
+      // Insertions land after their originals, so an active step at or
+      // after an insertion point shifts — re-derive its index from the
+      // step id so Go still resumes from the cue that was playing.
+      const activeCueIndex = state.activeCueListId === listId && state.activeCueIndex >= 0
+        ? steps.findIndex((step) => step.id === list.steps[state.activeCueIndex]?.id)
+        : state.activeCueIndex
+      return persistState(state, { cueLists }, { cueLists, activeCueIndex })
+    }),
+
   setActiveCueList: (id) => set({ activeCueListId: id, activeCueIndex: -1, cuePlaying: false }),
 
-  goToCue: (listId, index) =>
+  goToCue: (listId, index, fadeMsOverride) =>
     set((state) => {
       const list = state.cueLists.find((l) => l.id === listId)
       if (!list) return state
       const step = list.steps[index]
-      const cue = step ? state.cues.find((s) => s.id === step.cueId) : undefined
+      const cue = step?.cue
       if (!step || !cue) return state
-      if (!state.blackout) sendChannels(cueOutput(state, cue), step.fadeMs)
+      // Activate (Guide ch.11, p.219) jumps instantly — fade 0.
+      // Activate With Fade fades according to the previous cue's fade
+      // time: the caller passes the cue being left's fadeMs.
+      const fadeMs = fadeMsOverride ?? step.fadeMs
+      if (!state.blackout) sendChannels(cueOutput(state, cue), resolveFadeMs({ explicitFadeMs: fadeMs, defaultFadeMs: state.show?.preferences?.defaultFadeMs }))
       return {
         activeCueListId: listId,
         activeCueIndex: index,
-        activeCueId: cue.id,
+        activeCueRef: { kind: 'step', listId, stepId: step.id },
         cuePlaying: true,
+        cuePaused: false,
         cueRevision: state.cueRevision + 1,
         // The jump lands the slider where it is: the jumped-to cue is now
         // the current cue at whatever end the slider rests on, so a drag
@@ -2965,19 +4329,19 @@ const actions: ShowState = {
     set((state) => {
       const list = state.cueLists.find((l) => l.id === state.activeCueListId)
       if (!list || list.steps.length === 0) return state
-      let next = state.activeCueIndex + 1
-      if (next >= list.steps.length) {
-        if (list.loop) next = 0
-        else return { ...state, cuePlaying: false }
-      }
+      // An unchecked cue is skipped (Guide ch.11, p.218); past the
+      // last enabled step the list stops (or wraps when it loops).
+      const next = nextEnabledIndex(list, state.activeCueIndex, 1)
+      if (next < 0) return { ...state, cuePlaying: false, cuePaused: false }
       const step = list.steps[next]
-      const cue = state.cues.find((s) => s.id === step.cueId)
-      if (!cue) return { ...state, cuePlaying: false }
-      if (!state.blackout) sendChannels(cueOutput(state, cue), step.fadeMs)
+      const cue = step.cue
+      if (!cue) return { ...state, cuePlaying: false, cuePaused: false }
+      if (!state.blackout) sendChannels(cueOutput(state, cue), resolveFadeMs({ explicitFadeMs: step.fadeMs, defaultFadeMs: state.show?.preferences?.defaultFadeMs }))
       return {
         activeCueIndex: next,
-        activeCueId: cue.id,
+        activeCueRef: { kind: 'step', listId: list.id, stepId: step.id },
         cuePlaying: true,
+        cuePaused: false,
         cueRevision: state.cueRevision + 1,
         manualCrossfadeAnchor: state.manualCrossfade
       }
@@ -2987,22 +4351,37 @@ const actions: ShowState = {
     set((state) => {
       const list = state.cueLists.find((l) => l.id === state.activeCueListId)
       if (!list || list.steps.length === 0) return state
-      let prev = state.activeCueIndex - 1
-      if (prev < 0) prev = list.loop ? list.steps.length - 1 : 0
+      const prev = nextEnabledIndex(list, state.activeCueIndex, -1)
+      if (prev < 0) return state
       const step = list.steps[prev]
-      const cue = state.cues.find((s) => s.id === step.cueId)
+      const cue = step.cue
       if (!cue) return state
-      if (!state.blackout) sendChannels(cueOutput(state, cue), step.fadeMs)
+      if (!state.blackout) sendChannels(cueOutput(state, cue), resolveFadeMs({ explicitFadeMs: step.fadeMs, defaultFadeMs: state.show?.preferences?.defaultFadeMs }))
       return {
         activeCueIndex: prev,
-        activeCueId: cue.id,
+        activeCueRef: { kind: 'step', listId: list.id, stepId: step.id },
         cuePlaying: true,
+        cuePaused: false,
         cueRevision: state.cueRevision + 1,
         manualCrossfadeAnchor: state.manualCrossfade
       }
     }),
 
-  stopCue: () => set({ cuePlaying: false }),
+  setCuePaused: (paused) => set({ cuePaused: paused }),
+
+  stopCue: () => {
+    const state = get()
+    // LightKey p.218: Stop deactivates the cues in the cuelist — it is an
+    // off switch, not just a playback pause. The old stopCue only cleared
+    // cuePlaying and left the active cue's values driving the rig, so
+    // Stop looked broken: the lights stayed on. While a list is playing,
+    // the active cue IS the list's current cue (goToCue sets both
+    // together), so deactivating it is deactivating the list's cue; the
+    // list position is kept, but Go restarts from the first enabled cue
+    // (Jake, 28 Nov 2026), it does not resume from the stopped step.
+    if (state.cuePlaying && state.activeCueRef) get().deactivateCue()
+    else set({ cuePlaying: false, cuePaused: false })
+  },
   /**
    * Manual crossfade (8.8a, LightKey Guide ch.11, pp.193, 219): dragging
    * the Xfade slider blends live output between the current cue and the
@@ -3021,17 +4400,28 @@ const actions: ShowState = {
       const list = state.cueLists.find((l) => l.id === state.activeCueListId)
       const nextIndex = list ? manualCrossfadeNextIndex(list, state.activeCueIndex) : -1
       if (!list || nextIndex < 0 || state.activeCueIndex < 0) return { manualCrossfade: position }
-      const current = state.cues.find((s) => s.id === list.steps[state.activeCueIndex]?.cueId)
-      const next = state.cues.find((s) => s.id === list.steps[nextIndex]?.cueId)
+      const current = list.steps[state.activeCueIndex]?.cue
+      const next = list.steps[nextIndex]?.cue
       if (!current || !next) return { manualCrossfade: position }
       const progress = manualCrossfadeProgress(state.manualCrossfadeAnchor, position)
-      if (!state.blackout) sendImmediate(manualCrossfade(cueOutput(state, current), cueOutput(state, next), progress))
+      if (!state.blackout) {
+        // The blended patch's own max would dip mid-crossfade (the
+        // same red→blue purple dip as a cue fade), so the dimmer is
+        // lerped between the two cues' endpoint brightnesses instead.
+        const fromPatch = cueOutput(state, current)
+        const toPatch = cueOutput(state, next)
+        const fixtures = state.show?.fixtures ?? []
+        sendImmediate(
+          manualCrossfade(fromPatch, toPatch, progress),
+          lerpLevels(patchBrightness(fromPatch, fixtures), patchBrightness(toPatch, fixtures), progress)
+        )
+      }
       if (progress >= 1) {
         return {
           manualCrossfade: position,
           manualCrossfadeAnchor: position,
           activeCueIndex: nextIndex,
-          activeCueId: next.id,
+          activeCueRef: { kind: 'step', listId: list.id, stepId: list.steps[nextIndex]!.id },
           cueRevision: state.cueRevision + 1
         }
       }
@@ -3055,9 +4445,9 @@ const actions: ShowState = {
       return persistState(state, { midiMappings }, { midiMappings })
     })
  }
-  const editingCommands = ['addSequenceStep', 'removeSequenceStep', 'duplicateSequenceStep', 'moveSequenceStep', 'reorderSequenceSteps', 'createSequence', 'updateSequence', 'deleteSequence', 'duplicateSequence', 'updateSequenceStep', 'createPresetGroup', 'updatePresetGroup', 'assignPresetGroup', 'assignSequenceGroup', 'duplicatePreset', 'deletePresetGroup', 'applyPaletteDrop', 'updateEditingPresetValues', 'applyPresetsToOverrides', 'addOverridesToPresets', 'addOverridesToCues', 'startEditingCueAdHoc', 'saveEditingCueAdHoc', 'cancelEditingCueAdHoc', 'updatePresetContents', 'updatePresetFromCurrent', 'removePresetProperty', 'saveFan', 'deleteFan', 'pasteFixtureProperties', 'setSelectedColor', 'setSelectedBaseColor', 'setColorDefault', 'loadColorDefault', 'resetColorDefault', 'addColorFavorite', 'removeColorFavorite', 'updateSelectedBeamValues', 'updateBeamValues', 'createFixtureGroup', 'renameFixtureGroup', 'parentFixtureGroup', 'moveFixtureGroup', 'removeFixtureGroup', 'saveFixtureProfile', 'deleteFixtureProfile', 'reassignFixtureProfile', 'duplicateFixture', 'addProfileFixtures', 'locateFixtures', 'pasteStageObjects', 'duplicateStageObjects', 'flipStageObjects', 'orderStageObjects', 'setStageObjects', 'addStageObject', 'updateStageObject', 'removeStageObjects', 'setShow', 'setLivePages', 'dropOnLivePage', 'moveSelectedPageObjects', 'resizePageObject', 'renamePageObject', 'attachPageObject', 'setPageObjectStyle', 'configureFrame', 'deleteSelectedPageObjects', 'duplicateSelectedPageObjects', 'pastePageObjects', 'updateProject', 'setStartupMode', 'setAudioPath', 'setIsPlaying', 'groupSelectedFixtures', 'groupSelection', 'createGroupsForMe', 'finishSetupWizard', 'updateSelectedFixtures', 'setManualOverrides', 'capturePreset', 'capturePresetFromLook', 'convertCuesToPresets', 'renamePreset', 'deletePreset', 'addCue', 'duplicateCue', 'updateCue', 'deleteCue', 'addFixture', 'updateFixture', 'setFixturePosition', 'setFixturePositions', 'setFixtureInstancePositions', 'setPreviewTrusses', 'removeFixture', 'addAutomation', 'updateAutomation', 'removeAutomation', 'addEffect', 'updateEffect', 'removeEffect', 'pasteEffect', 'saveEffectTemplate', 'applyEffectTemplate', 'updateEffectTemplate', 'saveEditingLiveEffect', 'renameEffectTemplate', 'duplicateEffectTemplate', 'deleteEffectTemplate', 'addCueList', 'updateCueList', 'renameCueList', 'removeCueList', 'addCueStep', 'updateCueStep', 'removeCueStep', 'moveCueStep', 'setMidiMappings', 'addMidiMapping', 'removeMidiMapping', 'undo', 'redo'] as const
+  const editingCommands = ['addSequenceStep', 'removeSequenceStep', 'duplicateSequenceStep', 'moveSequenceStep', 'reorderSequenceSteps', 'createSequence', 'updateSequence', 'deleteSequence', 'duplicateSequence', 'updateSequenceStep', 'createPresetGroup', 'updatePresetGroup', 'assignPresetGroup', 'assignSequenceGroup', 'duplicatePreset', 'deletePresetGroup', 'applyPaletteDrop', 'updateEditingPresetValues', 'applyPresetsToOverrides', 'addOverridesToPresets', 'addOverridesToCues', 'startEditingCueAdHoc', 'saveEditingCueAdHoc', 'cancelEditingCueAdHoc', 'updatePresetContents', 'updatePresetFromCurrent', 'removePresetProperty', 'saveFan', 'deleteFan', 'pasteFixtureProperties', 'setSelectedColor', 'setSelectedBaseColor', 'setColorDefault', 'loadColorDefault', 'resetColorDefault', 'addColorFavorite', 'removeColorFavorite', 'updateSelectedBeamValues', 'updateBeamValues', 'createFixtureGroup', 'renameFixtureGroup', 'parentFixtureGroup', 'moveFixtureGroup', 'removeFixtureGroup', 'ungroupSelectedFixtures', 'saveFixtureProfile', 'deleteFixtureProfile', 'reassignFixtureProfile', 'duplicateFixture', 'addProfileFixtures', 'locateFixtures', 'pasteStageObjects', 'duplicateStageObjects', 'flipStageObjects', 'orderStageObjects', 'setStageObjects', 'addStageObject', 'updateStageObject', 'removeStageObjects', 'setShow', 'setLivePages', 'dropOnLivePage', 'moveSelectedPageObjects', 'resizePageObject', 'renamePageObject', 'attachPageObject', 'setPageObjectStyle', 'configureFrame', 'deleteSelectedPageObjects', 'duplicateSelectedPageObjects', 'pastePageObjects', 'updateProject', 'setStartupMode', 'setAudioPath', 'setIsPlaying', 'groupSelectedFixtures', 'groupSelection', 'createGroupsForMe', 'finishSetupWizard', 'updateSelectedFixtures', 'setManualOverrides', 'capturePreset', 'capturePresetFromLook', 'convertCuesToPresets', 'renamePreset', 'deletePreset', 'addCue', 'addCueToList', 'updateCue', 'addFixture', 'updateFixture', 'setFixturePosition', 'setFixturePositions', 'setFixtureInstancePositions', 'setPreviewTrusses', 'removeFixture', 'addAutomation', 'updateAutomation', 'removeAutomation', 'addEffect', 'updateEffect', 'setEffectInPalette', 'removeEffect', 'pasteEffect', 'saveEffectTemplate', 'applyEffectTemplate', 'updateEffectTemplate', 'saveEditingLiveEffect', 'renameEffectTemplate', 'duplicateEffectTemplate', 'deleteEffectTemplate', 'addCueList', 'updateCueList', 'renameCueList', 'removeCueList', 'addCueStep', 'updateCueStep', 'removeCueStep', 'moveCueStep', 'duplicateCueSteps', 'setMidiMappings', 'addMidiMapping', 'removeMidiMapping', 'undo', 'redo', 'addTimelineSong', 'removeTimelineSong', 'updateTimelineSong', 'addTimelineMarker', 'addTimelineMarkerFromDrop', 'addTimelineMarkerFromRef', 'addToTimelineMarker', 'updateTimelineMarker', 'removeTimelineMarker', 'removeTimelineMarkerRef'] as const
   const mutable = actions as unknown as Record<string, unknown>
-  const guardedEditingCommands = [...editingCommands, 'editCueContents', 'configureCueTiming', 'configureCueAppearance', 'configureCueModifiers', 'configureCuePriority', 'configureCueFrameStep', 'editCueListCommand'] as const
+  const guardedEditingCommands = [...editingCommands, 'editCueContents', 'configureCueTiming', 'configureCueAppearance', 'configureCueModifiers', 'configureFaderControls', 'configureSpeedModifierOptions', 'configureCuePriority', 'configureCueFrameStep', 'editCueListCommand'] as const
   for (const command of guardedEditingCommands) {
     const action = mutable[command] as (...args: unknown[]) => unknown
     mutable[command] = (...args: unknown[]) => { if (!get().locked) return action(...args) }

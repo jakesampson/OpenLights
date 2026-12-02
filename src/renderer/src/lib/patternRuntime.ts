@@ -4,6 +4,7 @@ import { scaleAttribute } from './automationRuntime'
 import {
   effectDurationSeconds,
   orderedEffectPixels,
+  writeColourDimmer,
   writeEffectChannel,
   writeVirtualDimmer,
   type EffectPixel
@@ -280,13 +281,16 @@ export function patternPixelValue(
     case 'chase': {
       // Guide p.154: pixels cyclically take on the value of each sample. Each sample
       // lasts stepsPerValue steps; a step is duration / (samples * stepsPerValue).
-      // Time offset shifts a pixel's clock forward (it begins mid-pattern); delay
-      // holds a pixel at the first sample until its delayed clock starts.
+      // Time offset shifts a pixel's clock BACK — each pixel changes later than the
+      // preceding one, so a later pixel begins mid-pattern (cyclically behind).
+      // Delay holds a pixel at the first sample until its delayed clock starts.
       const stepDuration = sampleDuration
       const offsetSeconds = pixelIndex * timeOffset * stepsPerValue * stepDuration
       const delaySeconds = pixelIndex * delay * stepsPerValue * stepDuration
-      const localT = timeSeconds + offsetSeconds
-      const effectiveT = localT < delaySeconds ? 0 : localT - delaySeconds
+      const localT = timeSeconds - offsetSeconds
+      // With no delay the (possibly negative) offset clock wraps, so the pixel
+      // begins mid-pattern; with a delay it waits at the first sample instead.
+      const effectiveT = delaySeconds > 0 && localT < delaySeconds ? 0 : localT - delaySeconds
       const stepIndex = Math.floor(effectiveT / stepDuration)
       const sampleIndex = ((stepIndex % n) + n) % n
       const nextSampleIndex = (sampleIndex + 1) % n
@@ -495,15 +499,24 @@ export function computePatternPatch(
   const pixels = orderedEffectPixels(effect, fixtures, primaryAttribute, activationSeed)
   const count = pixels.length
   if (count === 0) return into
+  // Peak colour written to each fixture, for the colour-dimmer rule
+  // (writeColourDimmer): a colour effect opens the dimmer of every
+  // fixture it writes a non-black colour to.
+  const colourPeaks = new Map<string, number>()
 
   pixels.forEach((pixel) => {
     if (pixel.fixture.disabled) return
     const value = patternPixelValue(pattern, effect, samples, timeSeconds, duration, pixel.phaseIndex, count, color)
     if (color && value.color) {
+      // Colour effects also open the dimmer (writeColourDimmer): the
+      // peak colour written to each fixture, so a fixture with a
+      // physical dimmer lights exactly when the effect lights it.
+      colourPeaks.set(pixel.fixture.id, Math.max(colourPeaks.get(pixel.fixture.id) ?? 0, value.color.r, value.color.g, value.color.b))
       writeColor(into, pixel, value.color, effect, master)
     } else if (value.intensity !== undefined) {
       writeIntensity(into, pixel, value.intensity, effect, master, baseValues)
     }
   })
+  if (color) for (const fixture of fixtures) writeColourDimmer(into, fixture, colourPeaks.get(fixture.id) ?? 0, effect, master)
   return into
 }

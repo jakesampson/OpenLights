@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FanDef, FixtureDef } from '@shared/types'
 import { fixtureBeams, fixtureMode } from '@shared/fixtureProfiles'
 import { resolveCueValues } from '@shared/cueResolution'
@@ -9,15 +9,21 @@ import { findShutterChannel, shutterSpeedForValue, shutterStateForValue, shutter
 import { wheelSlotValue } from '../lib/wheelProperties'
 import { hexToRgb, rgbToHex, colorChannels } from '../lib/colorMix'
 import { displayHsv, hsvToRgb, rgbToHsv } from '../lib/colorWheel'
-import { useShowStore, defaultFixtureValues } from '../stores/showStore'
+import { useShowStore, defaultFixtureValues, resolveActiveCue } from '../stores/showStore'
 import { ColorWheelControl } from './ColorWheelControl'
 import { EffectEditor, EffectIndicator, EffectsChooser } from './EffectEditor'
 import { FillFader } from './FillFader'
 import { PositionControl } from './PositionControl'
-import { positionFractions } from '../lib/position'
+import { positionDegrees, positionFractions } from '../lib/position'
 import { dispatchFanHud, FanDeleteDot, FanMenuButton, FannedIcon } from './PropertyFan'
 
 const POSITION_ATTRIBUTES = ['pan', 'tilt', 'panFine', 'tiltFine']
+
+// The colour wheel's locked size in CSS px (Jake, 28 Nov 2026): like
+// LightKey, the wheel does not scale with the panel. LightKey's hue
+// ring measures ~177 CSS px; our svg's ring is 194/220 of the box,
+// so a 200px box renders a ~176px ring — the same size.
+const LIGHTKEY_WHEEL_SIZE = 200
 
 // Colour attributes the round Color control owns (LightKey Guide p.82–
 // 86): Red/Green/Blue (or Cyan/Magenta/Yellow) are driven by the hue
@@ -148,12 +154,13 @@ function colorHex(values: Record<string, number>) {
   return `#${hex('red')}${hex('green')}${hex('blue')}`
 }
 
-export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, chooserSearchHost }: { effectTabHost?: HTMLElement | null; effectToolsHost?: HTMLElement | null; chooserLeftHost?: HTMLElement | null; chooserSearchHost?: HTMLElement | null } = {}) {
+export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, chooserSearchHost, movementChartHost }: { effectTabHost?: HTMLElement | null; effectToolsHost?: HTMLElement | null; chooserLeftHost?: HTMLElement | null; chooserSearchHost?: HTMLElement | null; movementChartHost?: HTMLElement | null } = {}) {
   const {
     show,
-    cues,
+    cueLists,
     presets,
-    activeCueId,
+    activeCueRef,
+    activePresetIds,
     selectedFixtureIds,
     selectedBeams,
     updateSelectedBeamValues,
@@ -167,6 +174,7 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
     editingPresetId,
     editingCueAdHocId,
     manualOverrides,
+    manualFans,
     updateEditingPresetValues,
     deleteFan,
     effects,
@@ -176,7 +184,12 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
     setEffectChooserAttribute,
   } = useShowStore()
   const fixtures = show?.fixtures ?? []
-  const activeCue = cues.find((cue) => cue.id === activeCueId)
+  // Inline cues (Jake, 27 Nov 2026): there is no project-wide cue
+  // list any more — the active cue is the holder the store's
+  // activeCueRef points at (a Live button's inline cue). The panel
+  // reads its resolved look, as before.
+  const activeCue = resolveActiveCue({ show, cueLists, activeCueRef })
+  const activeCueId = activeCue?.id ?? null
   // The cue's resolved look (Piece 8): its presets in order, then its
   // ad-hoc values. The panel reads the resolved look, so a property
   // defined by a preset shows in the controls; defined (overridden)
@@ -186,6 +199,19 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
   // ad-hoc layer is being edited, when they write into that stored
   // layer instead.
   const cueValues = activeCue ? resolveCueValues(activeCue, presets, fixtures) : {}
+  // The active palette presets, in activation order (later wins) —
+  // the same layer the output applies on top of the cue (cue →
+  // presets → overrides; see effectiveIntensityLevels). The panel
+  // must read it too (Jake, 26 Nov 2026): a fixture lit by an active
+  // preset read 0/dark here while the Preview showed it lit.
+  const activePresetValues: Record<string, Record<string, number>> = {}
+  for (const id of activePresetIds) {
+    const preset = presets.find((p) => p.id === id)
+    if (!preset) continue
+    for (const [fixtureId, patch] of Object.entries(preset.fixtureValues ?? {})) {
+      activePresetValues[fixtureId] = { ...activePresetValues[fixtureId], ...patch }
+    }
+  }
   // In-place preset editing (LightKey, Guide ch.9): the bottom panel edits
   // the preset's own values, not the active cue's. Where the preset does
   // not define an attribute for a fixture, the cue value shows as the
@@ -199,8 +225,9 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
   const fixtureAttr = (fixtureId: string, attribute: string, fallback: number) => {
     const fixture = fixtures.find((f) => f.id === fixtureId)
     // While a preset is being edited the panel reads the preset's own
-    // values; otherwise a defined (overridden) property reads first.
-    return editingPreset?.fixtureValues[fixtureId]?.[attribute] ?? (editingPreset ? undefined : manualOverrides[fixtureId]?.[attribute]) ?? cueValues[fixtureId]?.[attribute] ?? (fixture ? defaultFixtureValues(fixture)[attribute] : undefined) ?? fallback
+    // values; otherwise a defined (overridden) property reads first,
+    // then the active palette presets, then the cue's resolved look.
+    return editingPreset?.fixtureValues[fixtureId]?.[attribute] ?? (editingPreset ? undefined : manualOverrides[fixtureId]?.[attribute]) ?? (editingPreset ? undefined : activePresetValues[fixtureId]?.[attribute]) ?? cueValues[fixtureId]?.[attribute] ?? (fixture ? defaultFixtureValues(fixture)[attribute] : undefined) ?? fallback
   }
   const selectedFixtures = fixtures.filter((fixture) => selectedFixtureIds.includes(fixture.id))
   const beamProperties = selectedBeams.map((b) => { const f = fixtures.find((f) => f.id === b.fixtureId); return f && fixtureMode(f)?.beams?.find((beam) => beam.id === b.beamId)?.properties }).filter((b): b is Record<string, string> => Boolean(b))
@@ -211,12 +238,35 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
   // the fixture's LED channels by it.
   const isVirtualDimmer = (fixture: FixtureDef) =>
     !fixtureAttributes(fixture).includes('intensity') && colorChannels(fixtureAttributes(fixture)).length > 0
-  // Pan/tilt as one XY pad (LightKey-style position control) instead of two
-  // raw 0–255 sliders — only when every selected fixture has pan+tilt and no
-  // individual beam is selected (beam values are keyed by beam property, not
-  // by pan/tilt). Otherwise the raw sliders stay as the fallback.
+  // Pan/tilt as LightKey's circular position control (Guide ch.8,
+  // pp.90–91: angle around the circle is pan, distance from the centre
+  // is tilt) instead of two raw 0–255 sliders — only when every selected
+  // fixture has pan+tilt and no individual beam is selected (beam values
+  // are keyed by beam property, not by pan/tilt). Otherwise the raw
+  // sliders stay as the fallback.
   const hasPanTilt = selectedBeams.length === 0 && selectedFixtures.length > 0 &&
     selectedFixtures.every((fixture) => fixtureAttributes(fixture).includes('pan') && fixtureAttributes(fixture).includes('tilt'))
+  // The position the control shows (and the readout under it): the same
+  // precedence as every other Design control (fixtureAttr above) — the
+  // preset being edited, then a defined (overridden) property, then the
+  // active palette presets, then the cue's resolved look — with no
+  // fixture-default fallback, so an undefined position still reads
+  // exactly home. The old pad read the cue values only, so a drag —
+  // which writes an override, never the cue — left the dot and the
+  // readout frozen at the cue's position (caught by the real-app
+  // probe, 26 Nov 2026).
+  const positionAttr = (attribute: 'pan' | 'tilt'): number | undefined => {
+    const fixtureId = selectedFixtures[0]?.id
+    if (!fixtureId) return undefined
+    return editingPreset?.fixtureValues[fixtureId]?.[attribute]
+      ?? (editingPreset ? undefined : manualOverrides[fixtureId]?.[attribute])
+      ?? (editingPreset ? undefined : activePresetValues[fixtureId]?.[attribute])
+      ?? cueValues[fixtureId]?.[attribute]
+  }
+  const positionNow = selectedFixtures[0] ? positionFractions(
+    Object.fromEntries(['pan', 'tilt'].map((attribute) => [attribute, positionAttr(attribute as 'pan' | 'tilt')]).filter(([, value]) => value !== undefined)) as Record<string, number>,
+    fixtureAttributes(selectedFixtures[0])) : undefined
+  const positionNowDegrees = positionNow ? positionDegrees(positionNow.pan, positionNow.tilt) : undefined
   const channelAttributes = selectedFixtures.length
     ? commonAttributes.filter((attribute) => attribute !== 'intensity' && !(hasPanTilt && POSITION_ATTRIBUTES.includes(attribute)))
     : []
@@ -225,11 +275,23 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
   // property's area in Design shows an effect icon instead of its normal
   // controls. Colour effects own the wheel's channels; Position effects
   // own pan and tilt; beam attributes match their base (e.g. 'red 2' is
-  // owned by a 'red' effect).
+  // owned by a 'red' effect). Controlling means for THESE fixtures
+  // (Jake, 26 Nov 2026): an enabled effect whose fixture list does not
+  // cover the selection owns nothing here, so the property keeps its
+  // normal controls instead of showing the effect's card. An effect
+  // with no fixtures (empty list — Jake, 27 Nov 2026) owns nothing.
+  // The effect must cover every selected fixture (or selected beam's
+  // fixture) — for a mixed selection the un-owned fixtures keep their
+  // editable controls.
   const effectForAttribute = (attribute: string) => {
     const base = attribute.replace(/ ?\d+$/, '')
+    const selectedIds = selectedBeams.length > 0
+      ? [...new Set(selectedBeams.map((b) => b.fixtureId))]
+      : selectedFixtureIds
     return effects.find((effect) =>
       effect.enabled &&
+      selectedIds.length > 0 &&
+      selectedIds.every((id) => effect.fixtureIds.includes(id)) &&
       (effect.attribute === attribute ||
         effect.attribute === base ||
         (effect.attribute === 'color' && isColourAttribute(attribute)) ||
@@ -351,6 +413,42 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
   // bordered the keys adjust nothing.
   const [selectedControl, setSelectedControl] = useState<SelectedDesignControl | null>(null)
   const inspectorRef = useRef<HTMLDivElement>(null)
+  // The wheel's diameter (Jake, 28 Nov 2026): the wheel is a square
+  // with a LOCKED width, like LightKey — it does not scale with the
+  // panel. LightKey's wheel measures ~177 CSS px across its hue ring
+  // (Jake's screenshot, 28 Nov: 355 file px at DPR 2); our svg's
+  // ring is 194/220 of the box, so a 200px box renders a ~176px
+  // ring — the same size. A ResizeObserver measures the card body's
+  // height and the wheel takes the smaller of that height and the
+  // locked size: 200px whenever the panel can hold it, shrinking
+  // only if the panel is dragged too short to fit it (a hard 200px
+  // in a shorter body would burst out of the card again — the bug
+  // this replaced). The body height is set by the card and the row,
+  // never by the wheel, so there is no feedback loop; the state only
+  // changes when the size actually changes. The observer is a
+  // callback ref because the body mounts and unmounts with the
+  // effect/fan branches, which replace it. Until the first
+  // measurement the wheel keeps its old aspect-square behaviour (the
+  // explicit size below is only applied once known), and where
+  // ResizeObserver does not exist (jsdom tests) the size simply stays
+  // unmeasured and the old behaviour stands.
+  const [wheelSize, setWheelSize] = useState<number | null>(null)
+  const wheelBodyObserverRef = useRef<ResizeObserver | null>(null)
+  const wheelBodyRef = useCallback((node: HTMLDivElement | null) => {
+    wheelBodyObserverRef.current?.disconnect()
+    wheelBodyObserverRef.current = null
+    if (node && typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver((entries) => {
+        const height = Math.round(entries[0]?.contentRect.height ?? node.clientHeight)
+        if (height > 0) {
+          const size = Math.min(height, LIGHTKEY_WHEEL_SIZE)
+          setWheelSize((prev) => (prev === size ? prev : size))
+        }
+      })
+      observer.observe(node)
+      wheelBodyObserverRef.current = observer
+    }
+  }, [])
   const clearSelection = () => {
     setSelectedControl(null)
     // Move focus out of the control too, so its arrow keys stop
@@ -611,11 +709,12 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
   // Per-property fanning (LightKey Guide §8, p.118–123): each property's
   // own control carries the entry point — the property name's menu,
   // "Add (property name) Fanning…" — and when a property is fanned its
-  // area shows an icon instead of the normal controls. Fans live on the
-  // active cue; fanning is hidden while editing a preset (fans are
-  // cue-level). With beams selected the fan opens across those beams
-  // (Guide p.119) — see StagePreview openFanHud.
-  const fans = activeCue?.fans ?? []
+  // area shows an icon instead of the normal controls. A fan lives in
+  // the session's manual fans — unless a cue's ad-hoc layer is being
+  // edited, when it lives on that cue. Fanning is hidden while editing
+  // a preset (fans are cue-level). With beams selected the fan opens
+  // across those beams (Guide p.119) — see StagePreview openFanHud.
+  const fans = [...manualFans, ...(activeCue?.fans ?? []).filter((f) => !manualFans.some((m) => m.id === f.id))]
   const fanFor = (attribute: string) => fans.find((f) => f.attribute === attribute && f.fixtureIds.some((id) => selectedFixtureIds.includes(id)))
   const deleteFanKeep = (fan: FanDef | undefined) => { if (fan) deleteFan(fan.id, true) }
   const showFanButtons = !editingPreset
@@ -643,7 +742,7 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
   if (editingEffectId) {
     return (
       <div className="design-fixture-inspector flex h-full min-h-0 flex-col gap-2 overflow-hidden">
-        <EffectEditor effectTabHost={effectTabHost} effectToolsHost={effectToolsHost} />
+        <EffectEditor effectTabHost={effectTabHost} effectToolsHost={effectToolsHost} movementChartHost={movementChartHost} />
       </div>
     )
   }
@@ -662,7 +761,7 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
       // empty space in the panel clears the control selection. Control
       // clicks never reach here — each control's wrapper stops
       // propagation on pointerdown — so this only fires for spare
-      // space. The Position pad is not a selectable control: clicking
+      // space. The Position control is not a selectable control: clicking
       // it clears the selection like spare space.
       onPointerDown={clearSelection}
     >
@@ -789,11 +888,20 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
               <FannedIcon label="Colour" onEdit={() => dispatchFanHud({ attribute: 'color' })} />
             </div>
           ) : (
-            <div className="flex min-h-0 flex-1 items-stretch gap-1">
-              {/* Square, height-stretched: the wheel grows with the card
-                  body (aspect-square off the stretched height) instead
-                  of the old fixed 150px. */}
-              <div className="flex aspect-square min-h-0 min-w-0 flex-none self-stretch">
+            <div ref={wheelBodyRef} className="flex min-h-0 flex-1 items-stretch gap-1">
+              {/* Square, height-stretched: the wheel is LOCKED at
+                  LightKey's size (200px) and does not scale with the
+                  panel (Jake, 28 Nov 2026) — once the ResizeObserver
+                  above has measured the body, the wrapper takes the
+                  smaller of the body height and that size, so the
+                  card always contains the wheel instead of the wheel
+                  bursting out of the card at tall panel sizes. The
+                  explicit size wins over aspect-square; while it is
+                  unmeasured the aspect-square fallback stands. */}
+              <div
+                className="flex aspect-square min-h-0 min-w-0 flex-none self-stretch"
+                style={wheelSize !== null ? { width: wheelSize, height: wheelSize } : undefined}
+              >
                 <ColorWheelControl
                   hsv={hsv}
                   centreHex={colorHex(colorValues)}
@@ -1142,9 +1250,13 @@ export function DesignTab({ effectTabHost, effectToolsHost, chooserLeftHost, cho
               </div>
             ) : (
               <>
-                <PositionControl fixtures={selectedFixtures} update={updateValues} current={selectedFixtures[0] ? positionFractions(cueValues[selectedFixtures[0].id] ?? {}, fixtureAttributes(selectedFixtures[0])) : undefined} />
-                <span className="font-mono text-[10px] text-dim">
-                  Pan {valueFor('pan')} · Tilt {valueFor('tilt')}
+                <PositionControl fixtures={selectedFixtures} update={updateValues} current={positionNow} />
+                {/* Fixed 112px width, centred: the readout at its widest
+                    ("Pan +270° · Tilt -135°") is wider than the circle,
+                    and a widening column would shift the svg right
+                    mid-drag (see PositionControl's frozen drag rect). */}
+                <span className="w-28 whitespace-nowrap text-center font-mono text-[10px] text-dim">
+                  Pan {positionNowDegrees ? `${positionNowDegrees.pan >= 0 ? '+' : ''}${Math.round(positionNowDegrees.pan)}°` : '—'} · Tilt {positionNowDegrees ? `${positionNowDegrees.tilt >= 0 ? '+' : ''}${Math.round(positionNowDegrees.tilt)}°` : '—'}
                 </span>
               </>
             )}

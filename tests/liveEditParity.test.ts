@@ -16,7 +16,11 @@ describe('Live / Live Edit parity', () => {
     expect(workspace).toContain('const cueBody = (control: LiveControl, level: number, textColor: string)')
     expect(workspace).toContain('setLiveValue(control.id, level ? 0 : 255)')
     expect(workspace).toContain('setLiveValue(control.id, 255)')
-    expect(workspace).toContain('type="range"')
+    // A fader renders as the LiveFader track (role="slider"), not a
+    // native range input — the old input rendered a vertical fader as
+    // a horizontal slider (Item 4, 27 Nov 2026).
+    expect(workspace).toContain('<LiveFader')
+    expect(readFileSync('src/renderer/src/components/LiveFader.tsx', 'utf8')).toContain('role="slider"')
     // The old edit-mode branch replaced the whole control with a drag-only
     // button, so cues could not fire, flash, fade or show lit in Edit.
     expect(workspace).not.toContain('↕ {control.name}')
@@ -46,26 +50,47 @@ describe('Live / Live Edit parity', () => {
     const press = workspace.slice(workspace.indexOf('const onControlPointerDown'), workspace.indexOf('const onControlPointerMove'))
     expect(press).not.toContain('preventDefault')
     expect(press).not.toContain('setPointerCapture')
-    // A fader's slider keeps its own behaviour — a press on it never arms a drag.
-    expect(workspace).toContain(".closest('input, select, textarea')")
+    // A fader's track keeps its own behaviour — a press on it never arms a drag.
+    // The track is a div, not an input, so it is excluded by its
+    // data-fader-track marker (Item 4, 27 Nov 2026).
+    expect(workspace).toContain(".closest('input, select, textarea, [data-fader-track]')")
     // A flash button pressed to start a drag is released when the move starts.
-    expect(workspace).toContain("if (control?.type === 'flash' && (activeLiveValues[control.id] ?? 0) > 0) setLiveValue(control.id, 0)")
+    expect(workspace).toContain("if (control && isFlashControl(control) && (activeLiveValues[control.id] ?? 0) > 0) setLiveValue(control.id, 0)")
   })
 
   it('shows the cuelist transport in both modes', () => {
     // Go / Back / Stop used to be rendered only when `!editing`.
     expect(workspace).not.toContain('{!editing && list &&')
-    expect(workspace).toContain('onClick={() => current >= 0 ? cueNext() : goToCue(list.id, 0)}>Go</button>')
-    expect(workspace).toContain('onClick={cuePrev}')
-    expect(workspace).toContain('onClick={stopCue}')
+    // The transport is the widget's three pill buttons now (Jake,
+    // 27 Nov 2026 — cuelist widget replication): Go/Stop, Pause,
+    // Next (Shift-click: previous). The glyphs are ▶/■, ❚❚, »/«.
+    // Go restarts from the first enabled cue when the list is
+    // stopped or finished (Jake, 28 Nov 2026) — it does not advance
+    // from the current step.
+    expect(workspace).toContain("onClick={() => { if (playing) stopCue(); else if (firstIndex >= 0) goToCue(list.id, firstIndex) }}")
+    expect(workspace).toContain("aria-label={playing ? 'Stop cuelist' : 'Go'}")
+    // Arrow calls, not bare handler references: React passes the click
+    // event to a bare onClick={stopCue}, and in the Live window that
+    // action is an IPC proxy that forwards every argument — Electron's
+    // structured clone rejects the event, so Stop/Back silently did
+    // nothing there (26 Nov 2026, found by the real-app probe).
+    expect(workspace).toContain("onClick={(event) => { if (event.shiftKey) cuePrev(); else cueNext() }}")
+    expect(workspace).toContain("onClick={() => setCuePaused(!cuePaused)}")
   })
 
   it('selects the pressed cue button or cue list in both modes, so the inspector follows it', () => {
     expect(workspace).toContain('const selectRef = (ref: Selection)')
     expect(workspace).toContain('onPointerDown={(e) => onControlPointerDown(e, ref, x, y)}')
-    expect(workspace).toContain('onPointerDown={(e) => { selectRef(ref); beginDrag(e, ref, x, y) }}')
-    // Selection is visible in both modes, not only while editing.
-    expect(workspace).not.toContain("isSelected(ref) && editing ? 'border-accent'")
+    // The widget's drag bar is gone (Jake, 28 Nov 2026) — the whole
+    // widget is the handle now, via the same armed pattern as buttons,
+    // and selectRef still runs before the editing guard, so pressing
+    // the widget selects it in BOTH modes and the inspector follows.
+    expect(workspace).toContain('onPointerDown={(e) => onWidgetPointerDown(e, ref, x, y)}')
+    // Selection is visible in both modes for cue buttons — but the
+    // CUELIST widget is the exception Jake asked for (28 Nov 2026):
+    // in Live mode it blends into the panel with no border at all,
+    // and the outline only appears while selected in Edit mode.
+    expect(workspace).toContain("isSelected(ref) && editing ? 'rounded border border-accent' : ''")
   })
 
   it('activation goes through the same store path in both modes', () => {
@@ -93,7 +118,12 @@ describe('Live / Live Edit parity', () => {
     // Manager; object properties live in the slide-in popup.
     for (const text of [
       '{editing && !locked && <>',
-      '{editing && !locked && popupOpen && selection &&',
+      // The properties popup is NOT edit-gated: the guide's first Edit
+      // Ad Hoc Properties route is "Control-click a button in the Live
+      // view", with no edit-mode qualifier (Jake, 27 Nov 2026). The
+      // gate also admits a marker inspector, which has no page-object
+      // selection (Jake, 2 Dec 2026).
+      '{!locked && popupOpen && (selection || inspectorMarker) &&',
       'if (!editing || locked) return'
     ]) expect(workspace).toContain(text)
   })

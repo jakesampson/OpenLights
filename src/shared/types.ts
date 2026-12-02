@@ -21,6 +21,15 @@ export interface FixtureDef {
    *  Guide p.62; wizard Build Your Preview step, video 04:45). The master
    *  fader never scales this fixture's output. */
   ignoreMasterDimmer?: boolean
+  /** Reverse the cell (beam) order in the OUTPUT for a fixture hung
+   *  upside down (Jake, 1 Dec 2026 — OpenLights' own addition; LightKey
+   *  has no per-fixture cell-order reversal): the cells' values swap
+   *  end to end — cell 1 receives what cell N would have received — so
+   *  a left-to-right chase runs left to right on the physical rig too.
+   *  Output-only: the Preview is unchanged, because it reads the sent
+   *  frame back through the same channel map (fixtureChannelMap).
+   *  Absent = normal order. Only meaningful for multi-beam fixtures. */
+  reverseCellOrder?: boolean
   /** Minimum/maximum dimmer (LightKey Fixture Options, Guide p.62): the
    *  dimmer values sent when the fixture's Dimmer is Off / Full. Applied
    *  at the DMX output only — the Preview beam is unaffected in LightKey,
@@ -28,7 +37,9 @@ export interface FixtureDef {
    *  there too (see NOTES.md). Absent = 0 / 255. */
   minDimmer?: number
   maxDimmer?: number
-  positionOptions?: { invertPan?: boolean; invertTilt?: boolean; swapPanTilt?: boolean }
+  /** LED strip icon shape (LightKey Guide p.56 — line or ring, chosen
+   *  in the Inspector; only applies to LED strip fixtures). */
+  ledIconShape?: 'line' | 'ring'
   propertyOrder?: string[]
   hiddenProperties?: string[]
   defaultValues?: Record<string, number>
@@ -63,7 +74,12 @@ export interface FixtureDef {
   inStorage?: boolean
   iconSize?: number
   namePosition?: 'above' | 'below' | 'hidden'
-  previewBeam?: { direction: number | 'auto' }
+  /** Preview beam artwork (LightKey Fixture Options, Guide p.62, and
+   *  Beam Color…, p.61): direction is the home direction; color is the
+   *  virtual beam colour for a fixture with a fixed colour and no DMX
+   *  colour control; beamAngle is the beam width in degrees (empty =
+   *  the default cone). None of these change transmitted DMX. */
+  previewBeam?: { direction: number | 'auto'; color?: string; beamAngle?: number }
   rotation?: number
 }
 
@@ -79,6 +95,16 @@ export interface CueDef {
   presetIds?: string[]
   /** Sequences that run while this cue is active. */
   sequenceIds?: string[]
+  /** Effects that start while this cue is active (Jake, 2 Dec 2026 —
+   *  Timeline/Cue v2: effects as cue contents — a cue can hold an
+   *  effect as well as still values, e.g. a strobing dimmer effect
+   *  plus a static red colour. References to project-level effects by
+   *  id; firing the cue starts them, deactivating it stops them, and
+   *  deleting an effect strips it from every cue. Inside the cue the
+   *  effect owns the channels it animates — the cue's static values
+   *  for those channels are ignored (see lib/effectOwnership).
+   *  Absent = no effects. */
+  effectIds?: string[]
   /** Ad-hoc properties — the cue's own values (LightKey's "Ad hoc
    *  properties" item, Guide ch.11 p.201): fixture properties with no
    *  preset, or properties the operator set on the cue itself. Applied
@@ -155,6 +181,14 @@ export type MidiTargetType = 'cue' | 'preset' | 'sequence' | 'live-cue' | 'black
 export interface MidiMapping {
   id: string
   targetType: MidiTargetType
+  /** Cue id / cue list id, null for blackout & master. A 'cue' target
+   *  is the id of the INLINE cue in the button or cuelist step that
+   *  holds it (Jake, 27 Nov 2026 — there is no shared cue any more, so
+   *  a mapping addresses one holder's copy; a cue copied into several
+   *  holders is a separate cue in each, and the mapping fires the one
+   *  copy it names. The migration remaps an old cue target onto the
+   *  first copy; re-pointing it at a different copy is a MIDI-panel
+   *  action). */
   targetId: string | null // cue id / cue list id, null for blackout & master
   midiType: 'noteon' | 'noteoff' | 'cc'
   trigger?: 'press' | 'release' | 'value'
@@ -173,10 +207,122 @@ export interface AutomationDef {
 
 export interface CueStepDef {
   id: string
-  cueId: string
+  /** The cue this step holds (Jake, 27 Nov 2026 — cues live only inside
+   *  the button or cuelist step that holds them; there is no shared cue
+   *  object any more). The step's cue is a full, separate copy: editing
+   *  it changes nothing anywhere else, and deleting the step deletes
+   *  the cue with it.
+   *
+   *  The cue is nested, not merged into the step, because the step's
+   *  fade and the cue's fade genuinely differ: `fadeMs` below is the
+   *  fade the LIST uses when it transitions into this step (goToCue /
+   *  cueNext / cuePrev, and the cuelist Fade column), while `cue.fadeMs`
+   *  is the fade the cue itself uses when it is activated on its own
+   *  (activateCue / deactivateCue). The Demo Show proves it — "Warm
+   *  Welcome" carries cue fade 1200ms and step fade 1500ms. Merging
+   *  would have silently dropped one of the two. */
+  cue: CueDef
+  /** The fade the cuelist uses when transitioning INTO this step
+   *  (Guide ch.11, p.219). Distinct from cue.fadeMs — see `cue`. */
   fadeMs: number
   holdMs: number // time to wait before auto-advancing
   groupId?: string
+  /** Unchecked in the cuelist (the ✓ left of the step name): the cue is
+   *  skipped during playback (Guide ch.11, p.218 — "If the checkbox to
+   *  the left of a cue's name is not selected, the cue is skipped").
+   *  Absent = enabled. A direct jump (double-click / Activate) still
+   *  lands on a disabled cue; only sequential advance skips it. */
+  disabled?: boolean
+  /** Modifiers selected for this cue as played in this list (the cue
+   *  inspector's Modifiers checklist, Jake's screenshots 5.22.04 /
+   *  5.22.06) — stored on the step, like a button's modifiers live on
+   *  the button, not on the shared cue. */
+  selectedModifiers?: string[]
+  /** Which aspects the Speed modifier affects for this cue (Guide
+   *  ch.11, pp.206–207). Absent = every applicable aspect. */
+  speedModifierOptions?: string[]
+  /** "Exclude from Live Triggers" for this cue in this list. */
+  excludeFromLiveTriggers?: boolean
+}
+
+/** A cue group inside a cuelist (Guide ch.11, p.192): cues organised
+ *  in groups "for a better overview", collapsible, nestable, with no
+ *  effect on playback order. Groups are named rows in the widget; the
+ *  steps they contain carry the group id. */
+export interface CueListGroupDef {
+  id: string
+  name: string
+  parentId?: string
+  /** Where an empty group's header sits: the step it was inserted
+   *  below (null = the top of the list, undefined = the end). A group
+   *  with member steps anchors before its first member instead. */
+  afterStepId?: string | null
+}
+
+/** A song on the Timeline (Jake, 2 Dec 2026): an audio file reference
+ *  plus the markers that fire cues from its playhead. The audio bytes
+ *  are never stored in the show file — only the path, so a song whose
+ *  file moved still keeps its markers and shows "audio file missing".
+ *  `durationSec` is cached from the decoded file when it was last
+ *  loaded; the waveform falls back to the markers' span when it is
+ *  unknown. */
+export interface TimelineSongDef {
+  id: string
+  name: string
+  /** Filesystem path to the audio file (mp3/wav/m4a/mp4 — whatever
+   *  Chromium's decoder accepts). Absent = no file picked yet. */
+  audioPath?: string
+  /** Beats per minute, for the beat grid and snap-to-beat. */
+  bpm: number
+  /** True when the BPM came from the Detect button / auto-detection
+   *  (Jake, 2 Dec 2026): the strip shows a "Detected" tag, and any
+   *  hand edit (typing, ×½, ×2) clears it again. */
+  bpmDetected?: boolean
+  /** Cached decoded length in seconds (see above). */
+  durationSec?: number
+  markers: TimelineMarkerDef[]
+}
+
+/** One thing a Timeline marker triggers (Jake, 2 Dec 2026 — Timeline
+ *  v3: the marker is JUST a reference, "just triggering those
+ *  referenced items on or off"). A marker holds no cue of its own —
+ *  only references to the original items, so there is exactly one copy
+ *  of each cue / preset / effect / sequence, and editing the source is
+ *  automatically what the marker fires. Deleting a referenced item
+ *  removes that reference from the marker; a marker left with no
+ *  references is removed (it is only a pointer — nothing to trigger).
+ *  A 'cue' ref is a Live button's inline cue; a 'step' ref is a
+ *  cuelist step's inline cue. */
+export type TimelineRef =
+  | { kind: 'preset'; presetId: string }
+  | { kind: 'effect'; effectId: string }
+  | { kind: 'sequence'; sequenceId: string }
+  | { kind: 'cue'; pageId: string; controlId: string }
+  | { kind: 'step'; listId: string; stepId: string }
+
+/** One reference on the Timeline, at an exact time in the song (Jake,
+ *  2 Dec 2026): a marker is a list of references to the items it
+ *  triggers — palette presets / effects / sequences, a Live button's
+ *  cue, or a cuelist step's cue. `fadeMs` is the marker's OWN fade
+ *  (the transition into it when the playhead reaches it); it stays
+ *  marker-level and never writes back to any cue (v1 rule, kept).
+ *  Firing resolves each reference live from the source, then applies
+ *  the contents as a priority layer on top of the running look (v3
+ *  layering) — the marker never replaces the look. Dropping more
+ *  items onto a marker adds references to its list. */
+export interface TimelineMarkerDef {
+  id: string
+  /** Seconds from the start of the song. */
+  timeSec: number
+  /** The marker's own fade, in ms (see above). */
+  fadeMs: number
+  /** Optional end time, in seconds (Jake, 2 Dec 2026 — marker
+   *  length): a marker with a length turns its referenced items off
+   *  when the playhead reaches its end, and draws as a block spanning
+   *  start to end. Absent = a point marker, whose items hold until a
+   *  later marker supersedes them or the timeline stops. */
+  endSec?: number
+  refs: TimelineRef[]
 }
 
 export interface CueListDef {
@@ -184,6 +330,22 @@ export interface CueListDef {
   name: string
   steps: CueStepDef[]
   loop?: boolean
+  /** Cue groups in this list (see CueListGroupDef). */
+  groups?: CueListGroupDef[]
+  /** The cuelist's priority (Guide ch.11, p.190 — "Like buttons and
+   *  frames, cuelists have a priority", set in the cuelist inspector).
+   *  1–9, default 5 (Normal). */
+  priority?: number
+  /** Show the per-row + / − buttons that add and remove cues (Guide
+   *  ch.11, p.190 — "+ – buttons: Deselect to hide the buttons for
+   *  adding and removing cues in each row"). Default true. */
+  showStepButtons?: boolean
+  /** Show the Xfade slider for manual crossfades (Guide ch.11, p.190 —
+   *  "Xfade slider: Deselect to hide the slider for manual
+   *  crossfades"). Default true. */
+  showXfade?: boolean
+  /** Two text sizes for the cuelist (Guide ch.11, p.190). */
+  textSize?: 'normal' | 'large'
 }
 
 export type EffectWaveform = 'sine' | 'triangle' | 'square' | 'saw' | 'random' | 'cosine' | 'pulse' | 'smooth'
@@ -243,7 +405,7 @@ export type EffectFixtureOrder =
 export interface EffectDef {
   id: string
   name: string
-  fixtureIds: string[] // empty = all fixtures
+  fixtureIds: string[] // empty = no fixtures (the effect runs on nothing); old shows are migrated on load, expanding an empty list to every fixture (Jake, 27 Nov 2026)
   attribute: string // e.g. 'intensity', 'pan', 'tilt', 'red'
   waveform: EffectWaveform
   speed: number // cycles per beat when synced, cycles per second otherwise
@@ -341,7 +503,15 @@ export interface EffectDef {
   relative?: boolean
   /** Fixture order (Guide pp.151-152). Absent = 'forward' (patch order). */
   fixtureOrder?: EffectFixtureOrder
-  customFixtureOrder?: string[]
+  /** Custom order numbers (Guide pp.152-153): per-fixture number, edited in
+   *  the Preview. Fixtures sharing a number act as a single pixel; a skipped
+   *  number leaves a gap in the effect. Absent = no custom numbers yet. */
+  customFixtureNumbers?: Record<string, number>
+  /** Random (Fixed) order seed (Guide p.151): re-rolled each time Random (Fixed)
+   *  is picked in the Fixture Order menu, and stored so the order stays fixed
+   *  afterwards, including across reloads. Absent = the legacy id-only hash,
+   *  so effects saved before the seed existed keep their order on upgrade. */
+  randomOrderSeed?: number
   /** Fixture order origin (Guide p.152). */
   fixtureOrderOrigin?: 'start-end' | 'from-center' | 'to-center'
   /** Fixture order grouping: treat N adjacent pixels as one (Guide p.152). */
@@ -364,6 +534,14 @@ export interface EffectDef {
    *  colors use the 'screen' blend mode. */
   blendMode?: 'replace' | 'add' | 'max' | 'screen'
   enabled: boolean
+  /** In the Preset Palette (Jake, 28 Nov 2026): creating an effect in
+   *  LightKey attaches it to the fixtures — it does NOT put it in the
+   *  palette until you right-click and add it there. Newly created
+   *  effects are false (they run on their fixtures but have no palette
+   *  row); effects loaded from an old show are migrated to true, so
+   *  existing shows keep showing their palette effects. The effect
+   *  editor/chooser lists project effects regardless of this flag. */
+  inPalette?: boolean
 }
 
 export interface PreviewTruss {
@@ -405,14 +583,68 @@ export interface FrameConfig {
   speed?: number
 }
 
+/** LightKey's default button priority (guide ch.11, p.204; Jake's
+ *  screenshot, 27 Nov 2026 — the Priority submenu shows 5 — Normal
+ *  checked on a button whose priority was never set). A button with no
+ *  stored priority behaves as 5, so a button explicitly set to 1 —
+ *  Lowest loses to it and one set to 9 — Highest beats it. Lives in
+ *  shared so the migration fill, the output sort and the menu agree. */
+export const DEFAULT_CUE_PRIORITY = 5
+
+/** Which fixture property a fader confines itself to (LightKey guide
+ *  ch.11, p.204: Controls (faders) — "If you select All Properties
+ *  (the default), dragging the fader affects all properties defined
+ *  in the cue. If you select individual properties, like Dimmer,
+ *  Color, or Iris, only those properties are affected by the fader's
+ *  value"). 'all' (absent = all) is the default. */
+export type FaderControlProperty = 'dimmer' | 'color' | 'pan' | 'tilt' | 'focus' | 'zoom' | 'iris' | 'frost' | 'fog'
+
+/** Which aspects the Speed modifier affects (LightKey guide ch.11,
+ *  pp.206–207, the Speed modifier's Options menu). */
+export type SpeedModifierAspect =
+  | 'sequenceSpeed' | 'effectSpeed' | 'rainbowSpeed' | 'vectorSpeed' | 'infinitePanTiltSpeed'
+  | 'goboRotationSpeed' | 'goboShakeSpeed' | 'goboChangeSpeed' | 'strobeSpeed' | 'shutterPulseSpeed' | 'prismRotationSpeed'
+
 export interface LiveControl {
   id: string
   name: string
-  type: 'toggle' | 'flash' | 'fader'
-  cueId?: string
+  /** The control's form (LightKey guide ch.11, p.179 + p.204): a Push
+   *  Button activates or deactivates a cue; a Fader (horizontal or
+   *  vertical) controls how much of the cue affects the output, 0–100%.
+   *  What our build used to call a "Toggle Button" type does not exist
+   *  — it is a Push Button with Toggle behaviour (Jake, 27 Nov 2026).
+   *  Type and Behaviour are separate axes: see `behavior` below. */
+  type: 'push' | 'faderHorizontal' | 'faderVertical'
+  /** How a Push Button activates its cue (guide p.204): Toggle latches
+   *  (click once on, click again off — the default); Flash is active
+   *  only while held. Faders have no behaviour. Absent = Toggle. */
+  behavior?: 'toggle' | 'flash'
+  /** Which fixture properties the fader value affects (guide p.204,
+   *  Controls (faders)). Only read for Fader controls. 'all' (absent
+   *  = all) means dragging affects every property defined in the cue;
+   *  a single property confines the fader to it — only that property
+   *  is scaled by the fader value, the rest apply at full value while
+   *  the fader is above 0. */
+  faderControls?: 'all' | FaderControlProperty
+  /** The cue this button holds (Jake, 27 Nov 2026 — cues live only
+   *  inside the button or cuelist step that holds them; there is no
+   *  shared cue object any more). Absent = a standalone button, which
+   *  carries only its own presetIds / sequenceIds / adHocValues. The
+   *  cue is a full, separate copy: editing it changes nothing anywhere
+   *  else, and deleting the button deletes the cue with it. */
+  cue?: CueDef
   presetIds: string[]
   /** Sequences started while this cue is active (7.10). */
   sequenceIds?: string[]
+  /** Effects run while this button is active (Jake, 26 Nov 2026 — proven
+   *  in LightKey by his own test, not the guide: dragging a colour effect
+   *  onto the Live window creates a button for it, and pressing the button
+   *  runs the effect. Guide ch.11 never mentions effects on Live buttons;
+   *  his test wins where they conflict. The button is the switch: the
+   *  effect runs while the button's level is above zero (see
+   *  activeLiveEffectIds / activeOwnedEffects), for toggle and flash
+   *  alike. */
+  effectIds?: string[]
   adHocValues?: Record<string, Record<string, number>>
   x?: number
   y?: number
@@ -424,12 +656,41 @@ export interface LiveControl {
   timing?: { fadeInMs: number; fadeOutMs: number; delayMs: number; curve: FadeCurve }
   appearance?: { color: string; releaseOthers: boolean }
   modifiers?: { intensity: number; speed: number; size: number }
+  /** LightKey modifiers selected for this button (guide ch.11, pp.205–
+   *  207): the ones the operator chose to control in the Live view,
+   *  from the Modifiers submenu. The values themselves are set in the
+   *  Live view and applied to the final output — that value control and
+   *  output application are not built yet (Jake, 27 Nov 2026 — open
+   *  question); this field is the selection the menu proves. */
+  selectedModifiers?: string[]
   priority?: number
   frameStep?: 'next' | 'previous'
   /** Activate this cue when the project opens (Guide ch.11, p.204).
    *  Ignored when the startup mode restores the last state, as the guide
    *  requires. Only cues on the visible page are activated. */
   activateAtStartup?: boolean
+  /** Activate this cue before quitting (guide ch.11, p.204). Stored
+   *  preference only — the quit-flow wiring is a separate piece, not
+   *  built yet (parked 27 Nov 2026: the Mac quit hang was only just
+   *  fixed, so the quit path is not touched here). */
+  activateBeforeQuitting?: boolean
+  /** Exclude this button from Live Triggers (guide ch.11 — the
+   *  inspector's Live Triggers section, Jake's screenshot 27 Nov
+   *  2026). Stored; the trigger wiring itself is not built yet. */
+  excludeFromLiveTriggers?: boolean
+  /** Which aspects the Speed modifier affects (guide pp.206–207, the
+   *  Speed modifier's Options menu). Absent = every applicable aspect. */
+  speedModifierOptions?: SpeedModifierAspect[]
+  /** Always active (Guide ch.11, p.204): applies when this button is
+   *  attached to others — one of the attached buttons stays active at
+   *  any time, so turning this one off while it is the only lit button
+   *  in its group is refused. */
+  alwaysActive?: boolean
+  /** NDI Ambience button (Jake, 23 Nov 2026): a toggle that turns the
+   *  ambience output layer on/off. It carries no cue, presets or
+   *  sequences — the Live layer contributes nothing for it, and App's
+   *  ambience effect translates its level into the NDI session. */
+  ndiAmbience?: boolean
 }
 
 export type FadeCurve = 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 's-curve'
@@ -455,9 +716,21 @@ export interface ShowDef {
   fixtureProfiles?: FixtureProfile[]
   favoriteProfileIds?: string[]
   stageObjects?: StageObject[]
-  layout?: { preview: boolean; palette: boolean; inspector: boolean }
+  layout?: { preview: boolean; palette: boolean; inspector: boolean; shortcuts: boolean; timeline?: boolean }
+  /** Timeline songs (Jake, 2 Dec 2026): the audio-driven cue lists.
+   *  Absent (old shows) = no songs. */
+  timelines?: TimelineSongDef[]
   /** When true, switching Live pages releases cues instead of restoring that page's active levels. */
   deactivateOnPageSwitch?: boolean
+  /** The cue to restore on load, by the id of the INLINE cue that holds
+   *  it (Jake, 27 Nov 2026 — the project-wide cue store is gone, but
+   *  the startup restore still addresses one cue by id). At load the
+   *  id is resolved across holders — the button or cuelist step whose
+   *  inline cue carries it — and the restore only fires when a lit
+   *  button on the visible page holds that cue, as before. The
+   *  migration (schema v6) remaps an old cue id onto the copy that
+   *  lives on the startup page's lit button, so an old file restores
+   *  exactly as it did. */
   startup?: { mode: 'none' | 'restore'; presetIds?: string[]; liveValues?: Record<string, number>; pageId?: string | null; cueId?: string | null }
   schemaVersion?: number // Missing in legacy version-0 project inputs.
   id: string
@@ -468,7 +741,6 @@ export interface ShowDef {
   fixtures: FixtureDef[]
   previewTrusses?: PreviewTruss[]
   livePages?: LivePage[]
-  cues: CueDef[]
   presets?: PresetDef[]
   automations: AutomationDef[]
   cueLists?: CueListDef[]
@@ -494,7 +766,7 @@ export interface PresetGroup { id: string; name: string; parentId?: string | nul
 
 export interface StageObject {
   id: string
-  kind: 'rectangle' | 'ellipse' | 'line' | 'image' | 'text' | 'truss'
+  kind: 'rectangle' | 'rounded-rectangle' | 'triangle' | 'ellipse' | 'line' | 'image' | 'text' | 'truss' | 'screen'
   name: string
   x: number
   y: number
@@ -509,6 +781,10 @@ export interface StageObject {
   fontSize?: number
   flipX?: boolean
   flipY?: boolean
+  /** Locked in place on the Preview (Jake, 27 Nov 2026): a locked image
+   *  cannot be dragged or corner-resized, but stays selectable so it can
+   *  be unlocked again. */
+  locked?: boolean
   trussShape?: PreviewTruss['shape']
   /** Curved truss only — see PreviewTruss.startAngle / endAngle. */
   startAngle?: number

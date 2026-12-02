@@ -1,15 +1,17 @@
 import type { LiveControl, LiveDefaultStyles, LiveObjectKind, LiveObjectStyle, LivePage } from '@shared/types'
 import {
-  clampLiveSize, LIVE_CUE_SIZE, LIVE_FRAME_SIZE, LIVE_LABEL_SIZE, LIVE_LIST_SIZE, styleFor
+  clampLiveSize, clampCuelistSize, snapCanvasValue,
+  LIVE_CUE_SIZE, LIVE_FRAME_SIZE, LIVE_LABEL_SIZE, LIVE_LIST_SIZE, styleFor
 } from '@shared/liveObjectDefaults'
 
 export type PageObjectType = 'cue' | 'list' | 'annotation'
 export interface PageObjectRef { type: PageObjectType; id: string }
 export interface Rect { x: number; y: number; width: number; height: number }
 
-const MAX_X = 740
-const MAX_Y = 440
-const clamp = (value: number, max: number) => Math.max(0, Math.min(max, Math.round(value)))
+/** Positions never go below 0; there is no ceiling — the canvas grows
+ *  to fit instead of clamping (Jake, 25 Nov 2026: infinitely
+ *  scrollable, expanding on demand). */
+const clamp = (value: number) => Math.max(0, Math.round(value))
 
 interface Positioned extends PageObjectRef { x: number; y: number; width: number; height: number }
 
@@ -19,7 +21,7 @@ export function newCueObject(
   defaults?: LiveDefaultStyles,
   extra?: Partial<LiveControl>
 ): LiveControl {
-  return { id, name: 'New cue', type: 'toggle', presetIds: [], x, y, style: styleFor('cue', undefined, defaults), ...extra }
+  return { id, name: 'New cue', type: 'push', presetIds: [], x, y, style: styleFor('cue', undefined, defaults), ...extra }
 }
 
 export function newWidgetObject(
@@ -68,14 +70,38 @@ export function objectSize(page: LivePage, ref: PageObjectRef): { width: number;
   return object ? { width: object.width, height: object.height } : { ...LIVE_CUE_SIZE }
 }
 
-/** Resize one object, clamping and snapping both dimensions. Immutable. */
+/** Resize one object, clamping and snapping both dimensions. Immutable.
+ *  Cuelists use the uncapped clamp (clampCuelistSize) — LightKey's
+ *  cuelist fills the Live view, so it must be able to grow past the
+ *  900px ceiling that keeps cue buttons and labels sane (Jake,
+ *  28 Nov 2026) — with LightKey's 600x180 minimum as the floor
+ *  (same date, from his own LightKey testing). */
 export function resizeObject(page: LivePage, ref: PageObjectRef, width: number, height: number): LivePage {
-  const w = clampLiveSize(width), h = clampLiveSize(height)
+  const w = ref.type === 'list' ? clampCuelistSize(width, 'width') : clampLiveSize(width)
+  const h = ref.type === 'list' ? clampCuelistSize(height, 'height') : clampLiveSize(height)
   return {
     ...page,
     controls: page.controls.map((c) => ref.type === 'cue' && c.id === ref.id ? { ...c, width: w, height: h } : c),
     cueListWidgets: page.cueListWidgets?.map((widget) => ref.type === 'list' && widget.id === ref.id ? { ...widget, width: w, height: h } : widget),
     annotations: page.annotations?.map((a) => ref.type === 'annotation' && a.id === ref.id ? { ...a, width: w, height: h } : a)
+  }
+}
+
+/**
+ * Resize anchored at any corner/edge (Jake, 27 Nov 2026 — LightKey's
+ * 8-handle resize): the top/left handles move the object as they
+ * shrink it, so the opposite edge stays put. Positions snap to the
+ * 10px grid and never go below 0, like a drag.
+ */
+export function resizeObjectTo(page: LivePage, ref: PageObjectRef, x: number, y: number, width: number, height: number): LivePage {
+  const w = ref.type === 'list' ? clampCuelistSize(width, 'width') : clampLiveSize(width)
+  const h = ref.type === 'list' ? clampCuelistSize(height, 'height') : clampLiveSize(height)
+  const left = Math.max(0, snapCanvasValue(x)), top = Math.max(0, snapCanvasValue(y))
+  return {
+    ...page,
+    controls: page.controls.map((c) => ref.type === 'cue' && c.id === ref.id ? { ...c, x: left, y: top, width: w, height: h } : c),
+    cueListWidgets: page.cueListWidgets?.map((widget) => ref.type === 'list' && widget.id === ref.id ? { ...widget, x: left, y: top, width: w, height: h } : widget),
+    annotations: page.annotations?.map((a) => ref.type === 'annotation' && a.id === ref.id ? { ...a, x: left, y: top, width: w, height: h } : a)
   }
 }
 
@@ -172,7 +198,7 @@ export function objectsInRect(page: LivePage, rect: Rect): PageObjectRef[] {
 /** Move selected objects (and anything attached to them) by a delta, clamped to the page. Immutable. */
 export function moveObjects(page: LivePage, refs: PageObjectRef[], dx: number, dy: number): LivePage {
   const ids = indexRefs(withAttached(page, refs))
-  const moved = (x: number, y: number) => ({ x: clamp(x + dx, MAX_X), y: clamp(y + dy, MAX_Y) })
+  const moved = (x: number, y: number) => ({ x: clamp(x + dx), y: clamp(y + dy) })
   return {
     ...page,
     controls: page.controls.map((c) => ids.cue.has(c.id) ? { ...c, ...moved(c.x ?? 0, c.y ?? 0) } : c),
@@ -223,7 +249,11 @@ const withNewIds = (
   const idMap = new Map<string, string>()
   const controls = clipboard.controls.map((c) => {
     const id = makeId(); idMap.set(c.id, id); refs.push({ type: 'cue', id })
-    return { ...c, id }
+    // A copied button carries a COPY of its cue, never the original's
+    // id (Jake, 27 Nov 2026 — inline cues: two holders must never
+    // share one cue id, or an edit to one would be ambiguous). The
+    // copy keeps the cue's contents exactly; only the id is fresh.
+    return c.cue ? { ...c, id, cue: { ...structuredClone(c.cue), id: makeId() } } : { ...c, id }
   })
   const widgets = clipboard.widgets.map((w) => {
     const id = makeId(); idMap.set(w.id, id); refs.push({ type: 'list', id })
@@ -236,9 +266,9 @@ const withNewIds = (
   const remap = (attachedTo: string | undefined): string | undefined =>
     attachedTo === undefined ? undefined : idMap.get(attachedTo) ?? attachedTo
   return {
-    controls: controls.map((c) => ({ ...c, attachedTo: remap(c.attachedTo), x: clamp((c.x ?? 0) + dx, MAX_X), y: clamp((c.y ?? 0) + dy, MAX_Y) })),
-    widgets: widgets.map((w) => ({ ...w, attachedTo: remap(w.attachedTo), x: clamp(w.x + dx, MAX_X), y: clamp(w.y + dy, MAX_Y) })),
-    annotations: annotations.map((a) => ({ ...a, attachedTo: remap(a.attachedTo), x: clamp(a.x + dx, MAX_X), y: clamp(a.y + dy, MAX_Y) })),
+    controls: controls.map((c) => ({ ...c, attachedTo: remap(c.attachedTo), x: clamp((c.x ?? 0) + dx), y: clamp((c.y ?? 0) + dy) })),
+    widgets: widgets.map((w) => ({ ...w, attachedTo: remap(w.attachedTo), x: clamp(w.x + dx), y: clamp(w.y + dy) })),
+    annotations: annotations.map((a) => ({ ...a, attachedTo: remap(a.attachedTo), x: clamp(a.x + dx), y: clamp(a.y + dy) })),
     refs
   }
 }
@@ -246,14 +276,29 @@ const withNewIds = (
 /** Paste clipboard objects onto a page with fresh ids and a small offset. */
 export function pasteObjects(page: LivePage, clipboard: PageClipboard, makeId: () => string, dx = 20, dy = 20): Pasted {
   const pasted = withNewIds(clipboard, makeId, dx, dy)
+  // One cuelist widget per page (LightKey: a page can't contain more than
+  // one cuelist — Jake, 27 Nov 2026, cuelist as a canvas widget): pasting
+  // or duplicating onto a page that already has one drops the extra
+  // widgets; when the page has none, the first pasted widget wins.
+  // withNewIds pushes refs in clipboard order — controls, then widgets,
+  // then annotations — so the dropped widgets' refs are the widget refs
+  // past the kept ones (keyed by position, not id: makeId need not be
+  // unique in tests).
+  const existing = page.cueListWidgets ?? []
+  const widgets = existing.length ? [] : pasted.widgets.slice(0, 1)
+  const refs = [
+    ...pasted.refs.slice(0, pasted.controls.length),
+    ...pasted.refs.slice(pasted.controls.length, pasted.controls.length + widgets.length),
+    ...pasted.refs.slice(pasted.controls.length + pasted.widgets.length)
+  ]
   return {
     page: {
       ...page,
       controls: [...page.controls, ...pasted.controls],
-      cueListWidgets: [...(page.cueListWidgets ?? []), ...pasted.widgets],
+      cueListWidgets: [...existing, ...widgets],
       annotations: [...(page.annotations ?? []), ...pasted.annotations]
     },
-    refs: pasted.refs
+    refs
   }
 }
 

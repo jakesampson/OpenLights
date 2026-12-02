@@ -4,7 +4,9 @@ import { scaleAttribute } from './automationRuntime'
 import {
   effectDurationSeconds,
   orderedEffectPixels,
+  pixelTimeStagger,
   waveformValue,
+  writeColourDimmer,
   writeEffectChannel,
   writeVirtualDimmer,
   type EffectPatchOptions,
@@ -183,8 +185,15 @@ export function computeDrawableCurvePatch(
   const midX = xs.length ? (Math.min(...xs) + Math.max(...xs)) / 2 : 0
   const midY = ys.length ? (Math.min(...ys) + Math.max(...ys)) / 2 : 0
 
-  const localT = (pixel: EffectPixel) => {
-    const t = timeSeconds + pixel.phaseIndex * timeOffset * duration
+  const localT = (pixel: EffectPixel, count: number) => {
+    // Guide p.154 / pp.163-164: each pixel changes LATER than the preceding
+    // one — the offset is subtracted, so a later pixel trails (runs behind).
+    // Guide p.152: with Consider Spacing on, the stagger follows the
+    // fixtures' Preview distances instead of the uniform phase index. Not
+    // under a custom order (Guide pp.152-153): the numbers ARE the spacing,
+    // so the stagger comes from the number-derived phase index.
+    const stagger = pixelTimeStagger(pixel, count, (effect.considerSpacing ?? false) && effect.fixtureOrder !== 'custom')
+    const t = timeSeconds - stagger * timeOffset * duration
     return ((t / duration) % 1 + 1) % 1
   }
 
@@ -209,6 +218,16 @@ export function computeDrawableCurvePatch(
   }
 
   if (isColor) {
+    // Colour effects also open the dimmer (writeColourDimmer): the
+    // peak colour written to each fixture, so a fixture with a
+    // physical dimmer lights exactly when the effect lights it.
+    const colourPeaks = new Map<string, number>()
+    const notePeak = (fixtureId: string, value: number) => {
+      colourPeaks.set(fixtureId, Math.max(colourPeaks.get(fixtureId) ?? 0, value))
+    }
+    const flushColourDimmer = () => {
+      for (const fixture of fixtures) writeColourDimmer(into, fixture, colourPeaks.get(fixture.id) ?? 0, effect, master)
+    }
     // Color: one curve per color-model component; HSB converts to RGB.
     const model = effect.colorModel ?? 'rgb'
     if (model === 'hsb') {
@@ -218,15 +237,17 @@ export function computeDrawableCurvePatch(
       const pixels = orderedEffectPixels(effect, fixtures, 'red', options.activationSeed ?? 0)
       pixels.forEach((pixel) => {
         if (pixel.fixture.disabled) return
-        const t = localT(pixel)
+        const t = localT(pixel, pixels.length)
         const h = hue ? evaluateCurve(hue.points, hue.curvedSegments, t) * 360 : 0
         const s = saturation ? evaluateCurve(saturation.points, saturation.curvedSegments, t) : 1
         const v = brightness ? evaluateCurve(brightness.points, brightness.curvedSegments, t) : 1
         const { r, g, b } = hsvToRgb({ h, s, v })
+        notePeak(pixel.fixture.id, Math.max(r, g, b))
         writePixelChannel(into, pixel, r, effect, master, options)
         writePixelChannel(into, siblingPixel(pixel, 'green'), g, effect, master, options)
         writePixelChannel(into, siblingPixel(pixel, 'blue'), b, effect, master, options)
       })
+      flushColourDimmer()
       return into
     }
     // RGB / CMY: each component writes its own channel.
@@ -236,7 +257,8 @@ export function computeDrawableCurvePatch(
       const pixels = orderedEffectPixels(effect, fixtures, component, options.activationSeed ?? 0)
       pixels.forEach((pixel) => {
         if (pixel.fixture.disabled) return
-        const value = evaluateCurve(curve.points, curve.curvedSegments, localT(pixel)) * 255
+        const value = evaluateCurve(curve.points, curve.curvedSegments, localT(pixel, pixels.length)) * 255
+        notePeak(pixel.fixture.id, value)
         writePixelChannel(into, pixel, value, effect, master, options)
       })
     }
@@ -247,10 +269,12 @@ export function computeDrawableCurvePatch(
       const pixels = orderedEffectPixels(effect, fixtures, colorComponentAttribute(component), options.activationSeed ?? 0)
       pixels.forEach((pixel) => {
         if (pixel.fixture.disabled) return
-        const value = evaluateCurve(curve.points, curve.curvedSegments, localT(pixel)) * 255
+        const value = evaluateCurve(curve.points, curve.curvedSegments, localT(pixel, pixels.length)) * 255
+        notePeak(pixel.fixture.id, value)
         writePixelChannel(into, pixel, value, effect, master, options)
       })
     }
+    flushColourDimmer()
     return into
   }
 
@@ -261,7 +285,7 @@ export function computeDrawableCurvePatch(
       const pixels = orderedEffectPixels(effect, fixtures, component, options.activationSeed ?? 0)
       pixels.forEach((pixel) => {
         if (pixel.fixture.disabled) return
-        const raw = evaluateCurve(curve.points, curve.curvedSegments, localT(pixel))
+        const raw = evaluateCurve(curve.points, curve.curvedSegments, localT(pixel, pixels.length))
         const value = applyMirror(pixel, component, raw) * 255
         writePixelChannel(into, pixel, value, effect, master, options)
       })
@@ -275,7 +299,7 @@ export function computeDrawableCurvePatch(
   const pixels = orderedEffectPixels(effect, fixtures, effect.attribute, options.activationSeed ?? 0)
   pixels.forEach((pixel) => {
     if (pixel.fixture.disabled) return
-    const value = evaluateCurve(curve.points, curve.curvedSegments, localT(pixel)) * 255
+    const value = evaluateCurve(curve.points, curve.curvedSegments, localT(pixel, pixels.length)) * 255
     writePixelChannel(into, pixel, value, effect, master, options)
   })
   return into

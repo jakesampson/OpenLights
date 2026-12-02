@@ -10,7 +10,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { DesignTab } from '../src/renderer/src/components/DesignTab'
 import { EffectsChooser } from '../src/renderer/src/components/EffectEditor'
 import { GroupsPresetsPanel } from '../src/renderer/src/components/GroupsPresetsPanel'
-import { useShowStore } from '../src/renderer/src/stores/showStore'
+import { collectInlineCues, useShowStore } from '../src/renderer/src/stores/showStore'
 import type { EffectDef } from '../src/shared/types'
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -33,21 +33,21 @@ function renderInRoot(node: React.ReactElement) {
 function setShow() {
   const base = useShowStore.getState().show
   if (!base) throw new Error('store has no default show')
+  const cue = { id: 'c1', name: 'Cue 1', fixtureValues: { fx1: { intensity: 255, red: 255, green: 0, blue: 0 } }, fadeMs: 0 }
   const show = {
     ...base,
     id: 'test-show',
     effectTemplates: [],
     fixtures: [{ id: 'fx1', name: 'Test Wash', type: 'led-wash', channelStart: 1, channels: 7 }],
-    cues: [{ id: 'c1', name: 'Cue 1', fixtureValues: { fx1: { intensity: 255, red: 255, green: 0, blue: 0 } }, fadeMs: 0 }]
+    livePages: [{ id: 'page', name: 'Page', controls: [{ id: 'btn-c1', name: 'Cue 1', type: 'push', cue: structuredClone(cue), presetIds: [] }] }]
   }
   act(() => {
     useShowStore.setState({
       show,
-      cues: show.cues,
       presets: [],
       effects: [],
       selectedFixtureIds: ['fx1'],
-      activeCueId: 'c1',
+      activeCueRef: { kind: 'button', pageId: 'page', controlId: 'btn-c1' },
       editingPresetId: null,
       editingCueAdHocId: null,
       manualOverrides: {},
@@ -72,21 +72,21 @@ function setShowWithChannels(attrs: string[]) {
   ]
   const cueValues: Record<string, number> = { intensity: 255 }
   for (const attribute of attrs) cueValues[attribute] = 128
+  const cue = { id: 'c1', name: 'Cue 1', fixtureValues: { fx1: cueValues }, fadeMs: 0 }
   const show = {
     ...base,
     id: 'test-show',
     effectTemplates: [],
     fixtures: [{ id: 'fx1', name: 'Test Custom', type: 'moving-head', channelStart: 1, channels: channels.length, profile: { id: 'test-custom', name: 'Test Custom', manufacturer: 'Test', legacyType: 'moving-head', modes: [{ id: 'default', name: 'Default', channels }] } }],
-    cues: [{ id: 'c1', name: 'Cue 1', fixtureValues: { fx1: cueValues }, fadeMs: 0 }]
+    livePages: [{ id: 'page', name: 'Page', controls: [{ id: 'btn-c1', name: 'Cue 1', type: 'push', cue: structuredClone(cue), presetIds: [] }] }]
   }
   act(() => {
     useShowStore.setState({
       show,
-      cues: show.cues,
       presets: [],
       effects: [],
       selectedFixtureIds: ['fx1'],
-      activeCueId: 'c1',
+      activeCueRef: { kind: 'button', pageId: 'page', controlId: 'btn-c1' },
       editingPresetId: null,
       editingCueAdHocId: null,
       manualOverrides: {},
@@ -111,9 +111,21 @@ function buttonWithText(text: string): HTMLButtonElement {
   return found
 }
 
-function templateTile(name: string): HTMLButtonElement {
-  const found = container?.querySelector(`[aria-label="${name} template"]`) as HTMLButtonElement | null
+function templateTile(name: string): HTMLElement {
+  // Prefix match: a previewing tile's label gains " (previewing)".
+  const found = container?.querySelector(`[aria-label^="${name} template"]`) as HTMLElement | null
   if (!found) throw new Error(`no template tile "${name}"`)
+  return found
+}
+
+// The green Add pill on a tile only renders while the tile is hovered
+// (Jake, 21 Nov 2026); hovering first, then clicking it, applies the
+// template — clicking the tile itself only previews it (Jake, 25 Nov 2026).
+function addButtonForTile(name: string): HTMLButtonElement {
+  const tile = templateTile(name)
+  act(() => { tile.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })) })
+  const found = tile.querySelector(`[aria-label="Add ${name}"]`) as HTMLButtonElement | null
+  if (!found) throw new Error(`no Add button for "${name}"`)
   return found
 }
 
@@ -188,7 +200,7 @@ function savedTemplateTile(name: string): HTMLButtonElement {
 }
 
 describe('effects chooser', () => {
-  it('shows LightKey’s template sections and adds a template on tile click', () => {
+  it('shows LightKey’s template sections; a tile click previews, the Add pill applies', () => {
     setShow()
     act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
     renderInRoot(<DesignTab />)
@@ -198,20 +210,63 @@ describe('effects chooser', () => {
     }
     expect(container?.textContent).toContain('Custom Effect')
     // Hovering a tile reveals the green Add pill (Jake, 21 Nov 2026);
-    // clicking the tile adds that template and opens its editor.
+    // clicking the tile itself only PREVIEWS the template (Jake,
+    // 25 Nov 2026) — nothing is added, the chooser stays open.
     const tile = templateTile('Marching Ants')
     act(() => { tile.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })) })
     expect(tile.textContent).toContain('Add')
     act(() => { tile.click() })
+    const previewing = useShowStore.getState()
+    expect(previewing.effects).toHaveLength(0)
+    expect(previewing.previewEffect?.name).toBe('Marching Ants')
+    expect(previewing.previewEffectTemplateId).toBe('builtin-dimmer-marching-ants')
+    expect(container?.querySelector('[data-testid="effects-chooser"]')).not.toBeNull()
+    expect(templateTile('Marching Ants').getAttribute('aria-label')).toContain('(previewing)')
+    // The Previewing chip shows once the mouse leaves the tile (while
+    // hovering, the Add pill takes its place).
+    act(() => { tile.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true })) })
+    expect(container?.textContent).toContain('Previewing')
+    // Clicking the same tile again stops the preview.
+    act(() => { templateTile('Marching Ants').click() })
+    expect(useShowStore.getState().previewEffect).toBeNull()
+    // The Add pill applies the template and opens its editor.
+    const addBtn = addButtonForTile('Marching Ants')
+    act(() => { addBtn.click() })
     const state = useShowStore.getState()
     expect(state.effects).toHaveLength(1)
     expect(state.effects[0].kind).toBe('pattern')
     expect(state.effects[0].pattern).toBe('chase')
     expect(state.effects[0].attribute).toBe('intensity')
     expect(state.effects[0].name).toBe('Marching Ants')
+    expect(state.previewEffect).toBeNull()
     expect(state.editingEffectId).toBe(state.effects[0].id)
     expect(container?.querySelector('[data-testid="effect-editor"]')).not.toBeNull()
     expect(container?.querySelector('[data-testid="effects-chooser"]')).toBeNull()
+  })
+
+  it('switches the preview to another tile, and stops it when the chooser closes or the selection changes', () => {
+    setShow()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<DesignTab />)
+    act(() => { templateTile('Marching Ants').click() })
+    expect(useShowStore.getState().previewEffect?.name).toBe('Marching Ants')
+    // Another tile switches the preview to that template.
+    act(() => { templateTile('Cop Light').click() })
+    const switched = useShowStore.getState()
+    expect(switched.previewEffect?.name).toBe('Cop Light')
+    expect(switched.previewEffectTemplateId).toBe('builtin-color-cop-light')
+    expect(switched.effects).toHaveLength(0)
+    // Selecting different fixtures stops the preview.
+    act(() => { useShowStore.setState({ selectedFixtureIds: [] }) })
+    expect(useShowStore.getState().previewEffect).toBeNull()
+    // And closing the chooser stops it too (via the action — the path
+    // Escape and the editor both use).
+    act(() => { useShowStore.setState({ selectedFixtureIds: ['fx1'] }) })
+    act(() => { templateTile('Marching Ants').click() })
+    expect(useShowStore.getState().previewEffect).not.toBeNull()
+    act(() => { useShowStore.getState().setEffectChooserAttribute(null) })
+    expect(useShowStore.getState().previewEffect).toBeNull()
+    expect(useShowStore.getState().previewEffectTemplateId).toBeNull()
   })
 
   it('offers Replace or Overlay when the property already has an effect', () => {
@@ -219,7 +274,8 @@ describe('effects chooser', () => {
     act(() => { useShowStore.getState().addEffect(chaseEffect()) })
     act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
     renderInRoot(<DesignTab />)
-    act(() => { templateTile('Marching Ants').click() })
+    const addMarchingAnts = addButtonForTile('Marching Ants')
+    act(() => { addMarchingAnts.click() })
     expect(container?.textContent).toContain('already controls Dimmer')
     act(() => { buttonWithText('Overlay').click() })
     expect(useShowStore.getState().effects).toHaveLength(2)
@@ -293,7 +349,8 @@ describe('effects chooser', () => {
     setShow()
     act(() => { useShowStore.setState({ effectChooserAttribute: 'color' }) })
     renderInRoot(<DesignTab />)
-    act(() => { templateTile('Cop Light').click() })
+    const addCopLight = addButtonForTile('Cop Light')
+    act(() => { addCopLight.click() })
     const state = useShowStore.getState()
     expect(state.effects).toHaveLength(1)
     expect(state.effects[0].kind).toBe('pattern')
@@ -308,8 +365,8 @@ describe('effects chooser', () => {
     setShow()
     act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
     renderInRoot(<DesignTab />)
-    expect(templateTile('Bow Tie').disabled).toBe(true)
-    expect(templateTile('Marching Ants').disabled).toBe(false)
+    expect(templateTile('Bow Tie').getAttribute('aria-disabled')).toBe('true')
+    expect(templateTile('Marching Ants').getAttribute('aria-disabled')).toBe('false')
   })
 
   it('opens the template editor and adds a fresh custom effect', () => {
@@ -334,7 +391,8 @@ describe('effects chooser', () => {
     setShow()
     act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
     renderInRoot(<DesignTab />)
-    act(() => { templateTile('Beat Meteor').click() })
+    const addBeatMeteor = addButtonForTile('Beat Meteor')
+    act(() => { addBeatMeteor.click() })
     const state = useShowStore.getState()
     expect(state.effects[0].kind).toBe('pattern')
     expect(state.effects[0].pattern).toBe('meteor')
@@ -370,8 +428,9 @@ describe('effects chooser', () => {
     setShowWithIris()
     act(() => { useShowStore.setState({ effectChooserAttribute: 'iris' }) })
     renderInRoot(<DesignTab />)
-    expect(templateTile('Iris Wave').disabled).toBe(false)
-    act(() => { templateTile('Iris Wave').click() })
+    expect(templateTile('Iris Wave').getAttribute('aria-disabled')).toBe('false')
+    const addIrisWave = addButtonForTile('Iris Wave')
+    act(() => { addIrisWave.click() })
     const state = useShowStore.getState()
     expect(state.effects).toHaveLength(1)
     expect(state.effects[0].kind).toBe('curve')
@@ -579,13 +638,29 @@ describe('effect editor', () => {
     expect(menuButton.getAttribute('title')).toBeNull()
     expect(editor?.querySelector('[aria-label="Design or Live"]')).toBeNull()
     expect(container?.querySelector('[aria-label="Effect name"]')).toBeNull()
-    // The dropdown keeps the guide's actions (switch, Duplicate, Save
-    // as Template…, Delete and Keep Values, Delete — Guide pp.173-174).
+    // The dropdown is LightKey's menu (Jake, 25 Nov 2026, "Effects
+    // Showcase" screenshot): only the effect being edited, checked,
+    // then Add Effect…, Save as Template…, Duplicate, Delete, Delete
+    // and Keep Values — named after the effect. It is NOT an effect
+    // switcher, so other effects in the project are not listed.
+    act(() => {
+      useShowStore.getState().addEffect({ ...chaseEffect(), id: 'e-kitt', name: 'K.I.T.T.', attribute: 'color' })
+    })
     act(() => { menuButton.click() })
-    for (const label of ['Duplicate', 'Save as Template…', 'Delete and Keep Values', 'Delete']) {
-      expect(container?.textContent).toContain(label)
+    const menu = container?.querySelector('[role="menu"]')
+    expect(menu).not.toBeNull()
+    for (const label of ['Dimmer Effect ✓', 'Add Effect…', 'Save as Template…', 'Duplicate Dimmer Effect', 'Delete Dimmer Effect', 'Delete Dimmer Effect and Keep Values']) {
+      expect(menu?.textContent).toContain(label)
     }
+    expect(menu?.textContent).not.toContain('K.I.T.T.')
+    expect(menu?.textContent).not.toContain('Chase Dimmer')
     expect(container?.textContent).not.toContain('Rename')
+    // Add Effect… opens the template chooser for the same property and
+    // closes the editor; the new effect's editor opens once it is added.
+    act(() => { buttonWithText('Add Effect…').click() })
+    expect(useShowStore.getState().editingEffectId).toBeNull()
+    expect(useShowStore.getState().effectChooserAttribute).toBe('intensity')
+    expect(container?.querySelector('[data-testid="effects-chooser"]')).not.toBeNull()
   })
 
   it('shows LightKey\u2019s parameter set for each pattern (Guide pp.154-160)', () => {
@@ -724,7 +799,8 @@ describe('effect editor', () => {
     setShow()
     act(() => { useShowStore.setState({ effectChooserAttribute: 'color' }) })
     renderInRoot(<DesignTab />)
-    act(() => { templateTile('Rainbow').click() })
+    const addRainbow = addButtonForTile('Rainbow')
+    act(() => { addRainbow.click() })
     const state = useShowStore.getState()
     expect(state.effects[0].kind).toBe('curve')
     expect(state.effects[0].attribute).toBe('color')
@@ -799,7 +875,7 @@ describe('effect store actions', () => {
     act(() => { useShowStore.getState().deleteEffectAndKeepValues('e-flat') })
     const state = useShowStore.getState()
     expect(state.effects).toHaveLength(0)
-    expect(state.cues[0].fixtureValues.fx1.intensity).toBe(128)
+    expect(collectInlineCues(state.show, state.cueLists)[0].fixtureValues.fx1.intensity).toBe(128)
   })
 
   it('save-as-template keeps fixture order only when asked', () => {
@@ -1045,7 +1121,7 @@ describe('effect editor pill bar, sample strip, params and fixture order (Jake, 
   it('Fixture Order menu lists LightKey entries in order and wires them', () => {
     setShow()
     act(() => {
-      useShowStore.getState().addEffect({ ...chaseEffect(), fixtureIds: [] })
+      useShowStore.getState().addEffect(chaseEffect())
       useShowStore.setState({ editingEffectId: 'e-chase' })
     })
     renderInRoot(<DesignTab />)
@@ -1101,6 +1177,109 @@ describe('effect editor pill bar, sample strip, params and fixture order (Jake, 
     // Change Fixtures applies the Preview selection.
     pick(openMenu(), 'Change Fixtures…')
     expect(useShowStore.getState().effects[0].fixtureIds).toEqual(['fx1'])
+  })
+
+  it('picking Random (Fixed) re-rolls the stored seed each time (Guide p.151)', () => {
+    setShow()
+    act(() => {
+      useShowStore.getState().addEffect(chaseEffect())
+      useShowStore.setState({ editingEffectId: 'e-chase' })
+    })
+    renderInRoot(<DesignTab />)
+    const pick = (label: string) => {
+      const trigger = container?.querySelector('[aria-label="Fixture order menu"]') as HTMLButtonElement | null
+      if (!trigger) throw new Error('no Fixture Order trigger')
+      act(() => { trigger.click() })
+      const menu = document.body.querySelector('[aria-label="Fixture order"]')
+      if (!menu) throw new Error('no Fixture Order menu')
+      const button = Array.from(menu.querySelectorAll('button')).find((b) => b.textContent?.includes(label)) as HTMLButtonElement | undefined
+      if (!button) throw new Error(`no menu item "${label}"`)
+      act(() => { button.click() })
+    }
+    pick('Random (Fixed)')
+    const first = useShowStore.getState().effects[0]
+    expect(first.fixtureOrder).toBe('random-fixed')
+    expect(first.randomOrderSeed).toBeDefined()
+    pick('Random (Fixed)')
+    const second = useShowStore.getState().effects[0]
+    expect(second.fixtureOrder).toBe('random-fixed')
+    expect(second.randomOrderSeed).toBeDefined()
+    expect(second.randomOrderSeed).not.toBe(first.randomOrderSeed)
+  })
+
+  it('picking Custom Order… opens number editing; OK applies, Cancel discards (Guide pp.152-153)', () => {
+    setShow()
+    act(() => {
+      useShowStore.getState().addEffect(chaseEffect())
+      useShowStore.setState({ editingEffectId: 'e-chase' })
+    })
+    renderInRoot(<DesignTab />)
+    const pick = (label: string) => {
+      const trigger = container?.querySelector('[aria-label="Fixture order menu"]') as HTMLButtonElement | null
+      if (!trigger) throw new Error('no Fixture Order trigger')
+      act(() => { trigger.click() })
+      const menu = document.body.querySelector('[aria-label="Fixture order"]')
+      if (!menu) throw new Error('no Fixture Order menu')
+      const button = Array.from(menu.querySelectorAll('button')).find((b) => b.textContent?.includes(label)) as HTMLButtonElement | undefined
+      if (!button) throw new Error(`no menu item "${label}"`)
+      act(() => { button.click() })
+    }
+    // Picking opens the numbering session but does NOT change the effect yet.
+    pick('Custom Order…')
+    expect(useShowStore.getState().customOrderEditing).toEqual({ effectId: 'e-chase', numbers: { fx1: 1 } })
+    expect(useShowStore.getState().effects[0].fixtureOrder).toBeUndefined()
+    // Editing a number and OK writes the numbers and the custom order.
+    act(() => {
+      useShowStore.getState().setCustomOrderNumber('fx1', 3)
+      useShowStore.getState().confirmCustomOrder()
+    })
+    const applied = useShowStore.getState().effects[0]
+    expect(applied.fixtureOrder).toBe('custom')
+    expect(applied.customFixtureNumbers).toEqual({ fx1: 3 })
+    expect(useShowStore.getState().customOrderEditing).toBeNull()
+    // Picking again reloads the stored numbers; cancelling leaves them alone.
+    pick('Custom Order…')
+    expect(useShowStore.getState().customOrderEditing).toEqual({ effectId: 'e-chase', numbers: { fx1: 3 } })
+    act(() => {
+      useShowStore.getState().setCustomOrderNumber('fx1', 7)
+      useShowStore.getState().cancelCustomOrderEditing()
+    })
+    expect(useShowStore.getState().effects[0].customFixtureNumbers).toEqual({ fx1: 3 })
+    expect(useShowStore.getState().customOrderEditing).toBeNull()
+    // Select Beams is greyed while the order is custom (whole fixtures only).
+    const trigger = container?.querySelector('[aria-label="Fixture order menu"]') as HTMLButtonElement | null
+    act(() => { trigger?.click() })
+    const menu = document.body.querySelector('[aria-label="Fixture order"]')
+    const beams = Array.from(menu?.querySelectorAll('button') ?? []).find((b) => b.textContent?.includes('Select Beams')) as HTMLButtonElement
+    expect(beams.disabled).toBe(true)
+  })
+
+  it('custom-order numbering starts from the current order and closing the editor cancels it', () => {
+    setShow()
+    const fixtures = [
+      { id: 'f1', name: 'P1', type: 'par', channelStart: 1, channels: 4, previewPosition: { x: 0, y: 0 } },
+      { id: 'f2', name: 'P2', type: 'par', channelStart: 5, channels: 4, previewPosition: { x: 100, y: 0 } },
+      { id: 'f3', name: 'P3', type: 'par', channelStart: 9, channels: 4, previewPosition: { x: 200, y: 0 } }
+    ]
+    act(() => {
+      const base = useShowStore.getState()
+      useShowStore.setState({ show: base.show ? { ...base.show, fixtures } : base.show })
+      base.addEffect({ ...chaseEffect(), id: 'e-num', name: 'Numbered', fixtureIds: ['f1', 'f2', 'f3'], fixtureOrder: 'left-right' })
+      useShowStore.setState({ editingEffectId: 'e-num' })
+    })
+    // No stored numbers: 1..n in the current (left-right) order.
+    act(() => { useShowStore.getState().startCustomOrderEditing('e-num') })
+    expect(useShowStore.getState().customOrderEditing).toEqual({ effectId: 'e-num', numbers: { f1: 1, f2: 2, f3: 3 } })
+    act(() => { useShowStore.getState().cancelCustomOrderEditing() })
+    // Stored numbers stand; a fixture without one continues past the largest.
+    act(() => {
+      useShowStore.getState().updateEffect('e-num', { customFixtureNumbers: { f3: 1, f1: 2 } })
+      useShowStore.getState().startCustomOrderEditing('e-num')
+    })
+    expect(useShowStore.getState().customOrderEditing).toEqual({ effectId: 'e-num', numbers: { f3: 1, f1: 2, f2: 3 } })
+    // Closing the editor cancels the session.
+    act(() => { useShowStore.getState().setEditingEffectId(null) })
+    expect(useShowStore.getState().customOrderEditing).toBeNull()
   })
 
   it('chooser header is one row: swap pill + search, no duplicate Design/Live, no Close', () => {
@@ -1169,6 +1348,10 @@ describe('preset palette hover-Edit and right-click Edit (Jake, Nov 2026)', () =
     setShow()
     act(() => {
       useShowStore.getState().addEffect(chaseEffect())
+      // Newly created effects stay OUT of the palette (LightKey: explicit
+      // Add to Preset Palette). This row is an effect the user added, so
+      // mark it in before the palette renders it.
+      useShowStore.getState().setEffectInPalette('e-chase', true)
       useShowStore.setState({
         presets: [{ id: 'p1', name: 'Warm Wash', category: 'color', fixtureValues: { fx1: { red: 255 } } }]
       })
@@ -1285,7 +1468,7 @@ describe('one editor at a time (Jake, 22 Nov 2026)', () => {
     const state = useShowStore.getState()
     expect(state.editingCueAdHocId).toBeNull()
     expect(state.editingEffectId).toBe('e-chase')
-    expect(state.cues.find((c) => c.id === 'c1')?.fixtureValues.fx1.intensity).toBe(100)
+    expect(collectInlineCues(state.show, state.cueLists).find((c) => c.id === 'c1')?.fixtureValues.fx1.intensity).toBe(100)
   })
 
   it('closing the editor does not touch an open preset edit', () => {
@@ -1419,5 +1602,178 @@ describe('live-effect draft sessions from the palette (Jake, 22 Nov 2026)', () =
     expect(state.effects).toHaveLength(0)
     expect(state.editingLiveEffectId).toBeNull()
     expect(state.editingEffectId).toBeNull()
+  })
+})
+
+describe('right-click Add to Preset Palette while adding an effect (Jake, 2 Dec 2026)', () => {
+  const menuItem = (label: string) => {
+    const menu = container?.querySelector('[role="menu"]') as HTMLElement | null
+    expect(menu).not.toBeNull()
+    const found = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].find((item) => item.textContent === label) as HTMLElement | undefined
+    expect(found).toBeDefined()
+    return found!
+  }
+
+  it('right-clicking a built-in tile saves it to the palette as a project effect', () => {
+    setShow()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<DesignTab />)
+    // A tile click only previews — nothing is added.
+    const tile = templateTile('Beat Flash')
+    act(() => { tile.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    act(() => { menuItem('Add to Preset Palette').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].name).toBe('Beat Flash')
+    expect(state.effects[0].attribute).toBe('intensity')
+    expect(state.effects[0].fixtureIds).toEqual(['fx1'])
+    expect(state.effects[0].enabled).toBe(true)
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(state.previewEffect).toBeNull()
+  })
+
+  it('right-clicking a built-in tile while previewing it still saves the template, not the preview', () => {
+    setShow()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<DesignTab />)
+    act(() => { templateTile('Beat Flash').click() })
+    expect(useShowStore.getState().previewEffect?.name).toBe('Beat Flash')
+    const tile = templateTile('Beat Flash')
+    act(() => { tile.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    act(() => { menuItem('Add to Preset Palette').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(state.previewEffect).toBeNull()
+  })
+
+  it('right-clicking a saved template saves the applied effect to the palette', () => {
+    setShow()
+    seedSavedTemplate()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<DesignTab />)
+    const tile = savedTemplateTile('Chase Dimmer')
+    act(() => { tile.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    act(() => { menuItem('Add to Preset Palette').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].name).toBe('Chase Dimmer')
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(state.effects[0].enabled).toBe(true)
+  })
+
+  it('right-clicking the editor saves the effect being edited to the palette', () => {
+    setShow()
+    act(() => { useShowStore.getState().addEffect({ ...chaseEffect(), inPalette: false }) })
+    act(() => { useShowStore.getState().startEditingLiveEffect('e-chase') })
+    renderInRoot(<DesignTab />)
+    const editor = container?.querySelector('[data-testid="effect-editor"]') as HTMLElement | null
+    expect(editor).not.toBeNull()
+    act(() => { editor!.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    act(() => { menuItem('Add to Preset Palette').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    expect(useShowStore.getState().effects[0].inPalette).toBe(true)
+  })
+})
+
+// Palette right-click save of the effect being designed (Jake, 2 Dec 2026):
+// while the editor is open, or a chooser tile is previewing, right-clicking
+// blank palette space offers "Add <effect> to Preset Palette" — the same
+// one-action save as the chooser tile. When nothing is being designed
+// there is nothing to save, so the item does not appear.
+describe('palette right-click Add to Preset Palette while designing an effect (Jake, 2 Dec 2026)', () => {
+  const palettePanel = () => container?.querySelector('[aria-label="Preset palette panel"]') as HTMLElement | null
+  const openPaletteBackgroundMenu = () => {
+    const panel = palettePanel()
+    expect(panel).not.toBeNull()
+    act(() => { panel!.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    const menu = container?.querySelector('[role="menu"][aria-label="Preset palette actions"]') as HTMLElement | null
+    expect(menu).not.toBeNull()
+    return menu!
+  }
+  const paletteMenuItem = (label: string) => {
+    const menu = container?.querySelector('[role="menu"][aria-label="Preset palette actions"]') as HTMLElement | null
+    return [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].find((item) => item.textContent === label) as HTMLElement | undefined
+  }
+  const paletteSaveItems = () => {
+    const menu = container?.querySelector('[role="menu"][aria-label="Preset palette actions"]') as HTMLElement | null
+    return [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].filter((item) => /Add .* to Preset Palette/.test(item.textContent ?? ''))
+  }
+  const paletteEffectRowNamed = (name: string) => {
+    const rows = [...(container?.querySelectorAll('[data-palette-row^="effect:"]') ?? [])]
+    return rows.find((row) => row.textContent?.includes(name)) as HTMLElement | undefined
+  }
+
+  it('with the editor open, the palette menu offers the effect by name, and clicking it saves it without closing the editor', () => {
+    setShow()
+    act(() => { useShowStore.getState().addEffect({ ...chaseEffect(), inPalette: false }) })
+    act(() => { useShowStore.getState().startEditingLiveEffect('e-chase') })
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    expect(container?.querySelector('[data-testid="effect-editor"]')).not.toBeNull()
+    expect(paletteEffectRowNamed('Chase Dimmer')).toBeUndefined()
+    openPaletteBackgroundMenu()
+    const add = paletteMenuItem('Add Chase Dimmer to Preset Palette')
+    expect(add).toBeDefined()
+    act(() => { add!.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    expect(useShowStore.getState().effects[0].inPalette).toBe(true)
+    expect(paletteEffectRowNamed('Chase Dimmer')).toBeDefined()
+    // The editor stays open — the save does not close it.
+    expect(useShowStore.getState().editingEffectId).toBe('e-chase')
+    expect(container?.querySelector('[data-testid="effect-editor"]')).not.toBeNull()
+  })
+
+  it('with a tile previewing, the palette menu offers it by name, and clicking it creates the project effect in the palette', () => {
+    setShow()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    act(() => { templateTile('Beat Flash').click() })
+    expect(useShowStore.getState().previewEffect?.name).toBe('Beat Flash')
+    openPaletteBackgroundMenu()
+    const add = paletteMenuItem('Add Beat Flash to Preset Palette')
+    expect(add).toBeDefined()
+    act(() => { add!.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].name).toBe('Beat Flash')
+    expect(state.effects[0].fixtureIds).toEqual(['fx1'])
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(paletteEffectRowNamed('Beat Flash')).toBeDefined()
+    expect(state.previewEffect).toBeNull()
+    // The chooser stays open — the save does not close it.
+    expect(state.effectChooserAttribute).toBe('intensity')
+  })
+
+  it('with a saved template previewing, the palette menu saves the applied effect', () => {
+    setShow()
+    seedSavedTemplate()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    act(() => { savedTemplateTile('Chase Dimmer').click() })
+    expect(useShowStore.getState().previewEffect?.name).toBe('Chase Dimmer')
+    openPaletteBackgroundMenu()
+    const add = paletteMenuItem('Add Chase Dimmer to Preset Palette')
+    expect(add).toBeDefined()
+    act(() => { add!.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].name).toBe('Chase Dimmer')
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(paletteEffectRowNamed('Chase Dimmer')).toBeDefined()
+  })
+
+  it('with nothing being designed, the palette menu offers no save item', () => {
+    setShow()
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    openPaletteBackgroundMenu()
+    expect(paletteSaveItems()).toHaveLength(0)
+  })
+
+  it('with the editor open on an effect already in the palette, the item does not appear', () => {
+    setShow()
+    act(() => { useShowStore.getState().addEffect({ ...chaseEffect(), inPalette: true }) })
+    act(() => { useShowStore.getState().startEditingLiveEffect('e-chase') })
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    expect(container?.querySelector('[data-testid="effect-editor"]')).not.toBeNull()
+    openPaletteBackgroundMenu()
+    expect(paletteSaveItems()).toHaveLength(0)
   })
 })

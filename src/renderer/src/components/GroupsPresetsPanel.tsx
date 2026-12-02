@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { SequenceEditor } from './SequenceEditor'
 import { PresetContents } from './PresetContents'
-import { useShowStore } from '../stores/showStore'
-import { encodeLiveDrop, LIVE_DROP_MIME, LEGACY_PRESET_MIME, type LiveDropPayload } from '../lib/liveDrops'
+import { useShowStore, collectInlineCues } from '../stores/showStore'
+import { encodeLiveDrop, LIVE_DROP_MIME, LEGACY_PRESET_MIME, NDI_AMBIENCE_BUTTON_COLOR, type LiveDropPayload } from '../lib/liveDrops'
+import { TIMELINE_DROP_MIME } from '@shared/timeline'
+import { ndiAmbienceAvailability, useNdiSession } from '../lib/ndiSession'
+import { findNdiScreen } from '@shared/ndiAmbience'
 import { findRelatedCues, findRelatedCuesForSequence, findUnusedItems } from '../lib/presetPalette'
 import { getPresetDotColor } from '../lib/presetColor'
 import { exportPresetPalette, importPresetPalette, serializePresetPalette } from '../lib/presetPaletteIo'
 import type { PresetGroup } from '@shared/types'
+import { useClampedMenuPosition } from '../lib/menuPosition'
 
 // LightKey Preset Palette (18 Nov 2026, Jake's screenshots): ONE combined
 // tree in the right sidebar — presets of every kind (colour, movement,
@@ -55,7 +59,7 @@ interface PaletteDrag { kind: 'preset' | 'sequence' | 'group'; id: string }
 export function GroupsPresetsPanel() {
   const {
     show,
-    cues,
+    cueLists,
     presets,
     activePresetIds,
     activeSequenceIds,
@@ -66,11 +70,17 @@ export function GroupsPresetsPanel() {
     effects,
     selectedFixtureIds,
     updateEffect,
+    setEffectInPalette,
+    editingEffectId,
+    previewEffect,
+    requestPaletteEffectSave,
     startEditingLiveEffect,
     removeEffect,
     capturePresetFromLook,
     previewPresetId,
     setPreviewPresetId,
+    contentsPreview,
+    paletteReveal,
     editingPresetId,
     startEditingPreset,
     cancelEditingPreset,
@@ -92,10 +102,15 @@ export function GroupsPresetsPanel() {
     toggleSequence,
     stopSequences,
     convertCuesToPresets,
+    timelineMode,
     updateProject
   } = useShowStore()
   const groups = show?.presetGroups ?? []
   const sequences = show?.sequences ?? []
+  // Inline cues (Jake, 27 Nov 2026): there is no project-wide cue
+  // list — the count below is the collected view over the buttons'
+  // and steps' inline cues.
+  const cues = collectInlineCues(show, cueLists)
   const [search, setSearch] = useState('')
   const [paletteNote, setPaletteNote] = useState('')
   const paletteFile = useRef<HTMLInputElement>(null)
@@ -255,9 +270,48 @@ export function GroupsPresetsPanel() {
     return []
   }, [contextMenu, show])
 
+  // The effect being designed (Jake, 2 Dec 2026) — the editor's effect,
+  // or the tile currently previewing — for the palette background menu's
+  // "Add … to Preset Palette". An editor effect already in the palette
+  // has nothing to save, so the item only shows while there is something
+  // to save; a previewing tile is session-only, so it always counts.
+  const editingEffect = editingEffectId ? effects.find((e) => e.id === editingEffectId) : undefined
+  const designingEffectName = editingEffect?.name ?? previewEffect?.name ?? null
+  const designingEffectSaveable = Boolean(designingEffectName) && !(editingEffect && editingEffect.inPalette !== false)
+
   // --- membership helpers -------------------------------------------------
   const groupOfPreset = (presetId: string) => groups.find((g) => g.presetIds.includes(presetId))
   const groupOfSequence = (sequenceId: string) => groups.find((g) => (g.sequenceIds ?? []).includes(sequenceId))
+
+  // Show in Palette (Jake, 27 Nov 2026 — LightKey cue editing): the Get
+  // Info inspector's contents menu asks the palette to reveal an item —
+  // expand the group holding it and scroll it into view. The nonce in
+  // paletteReveal makes a repeat reveal of the same item fire again.
+  useEffect(() => {
+    if (!paletteReveal) return
+    const group = paletteReveal.kind === 'preset' ? groupOfPreset(paletteReveal.id) : paletteReveal.kind === 'sequence' ? groupOfSequence(paletteReveal.id) : undefined
+    if (group) setCollapsed((prev) => ({ ...prev, [group.id]: false }))
+    // The group expands on the next render; scroll after it paints.
+    const timer = window.setTimeout(() => {
+      document.querySelector(`[data-palette-row="${paletteReveal.kind}:${paletteReveal.id}"]`)?.scrollIntoView({ block: 'nearest' })
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [paletteReveal])
+
+  // The cue inspector's Edit on a sequence row opens the sequence
+  // editor here (the SequenceEditor renders inline in the palette).
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail
+      if (!id) return
+      const group = groupOfSequence(id)
+      if (group) setCollapsed((prev) => ({ ...prev, [group.id]: false }))
+      setExpandedSequenceId(id)
+      window.setTimeout(() => document.querySelector(`[data-palette-row="sequence:${id}"]`)?.scrollIntoView({ block: 'nearest' }), 0)
+    }
+    window.addEventListener('openlights-edit-sequence', handler)
+    return () => window.removeEventListener('openlights-edit-sequence', handler)
+  }, [])
   const ungroupedPresets = presets.filter((p) => !groupOfPreset(p.id))
   const ungroupedSequences = sequences.filter((s) => !groupOfSequence(s.id))
   const isCollapsed = (id: string) => collapsed[id] === true
@@ -493,7 +547,7 @@ export function GroupsPresetsPanel() {
     walk(null)
     for (const preset of ungroupedPresets) if (matches(preset.name)) rows.push({ kind: 'preset', id: preset.id })
     for (const sequence of ungroupedSequences) if (matches(sequence.name)) rows.push({ kind: 'sequence', id: sequence.id })
-    for (const effect of effects) if (matches(effect.name)) rows.push({ kind: 'effect', id: effect.id })
+    for (const effect of effects) if (effect.inPalette !== false && matches(effect.name)) rows.push({ kind: 'effect', id: effect.id })
     return rows
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groups, presets, sequences, effects, search, collapsed])
@@ -566,13 +620,49 @@ export function GroupsPresetsPanel() {
   const dragPayloadFor = (item: PaletteItem): LiveDropPayload | null => {
     if (item.kind === 'preset') {
       const preset = presets.find((p) => p.id === item.id)
-      return preset ? { presetIds: [preset.id], sequenceIds: [], presetNames: { [preset.id]: preset.name } } : null
+      return preset ? { presetIds: [preset.id], sequenceIds: [], effectIds: [], presetNames: { [preset.id]: preset.name } } : null
     }
     if (item.kind === 'sequence') {
       const sequence = sequences.find((s) => s.id === item.id)
-      return sequence ? { presetIds: [], sequenceIds: [sequence.id], sequenceNames: { [sequence.id]: sequence.name } } : null
+      return sequence ? { presetIds: [], sequenceIds: [sequence.id], effectIds: [], sequenceNames: { [sequence.id]: sequence.name } } : null
+    }
+    if (item.kind === 'effect') {
+      const effect = effects.find((e) => e.id === item.id)
+      return effect ? { presetIds: [], sequenceIds: [], effectIds: [effect.id], effectNames: { [effect.id]: effect.name } } : null
     }
     return null
+  }
+
+  // The timeline drop payload (Jake, 2 Dec 2026): unlike the Live
+  // drop, which carries only the single dragged row, a timeline drop
+  // carries the whole multi-selection — dragging several selected
+  // presets onto the waveform makes ONE marker holding all of them.
+  // When the dragged row is not part of the selection it carries
+  // just itself. Effects ride along in the payload but the store
+  // drops nothing for an effects-only payload (effects cannot be cue
+  // contents, same as NDI Ambience).
+  const timelinePayloadFor = (item: PaletteItem): LiveDropPayload | null => {
+    const items = isSelected(item) && selected.length > 1 ? selected : [item]
+    const presetIds: string[] = []
+    const sequenceIds: string[] = []
+    const effectIds: string[] = []
+    const presetNames: Record<string, string> = {}
+    const sequenceNames: Record<string, string> = {}
+    const effectNames: Record<string, string> = {}
+    for (const it of items) {
+      if (it.kind === 'preset') {
+        const preset = presets.find((p) => p.id === it.id)
+        if (preset) { presetIds.push(preset.id); presetNames[preset.id] = preset.name }
+      } else if (it.kind === 'sequence') {
+        const sequence = sequences.find((s) => s.id === it.id)
+        if (sequence) { sequenceIds.push(sequence.id); sequenceNames[sequence.id] = sequence.name }
+      } else if (it.kind === 'effect') {
+        const effect = effects.find((e) => e.id === it.id)
+        if (effect) { effectIds.push(effect.id); effectNames[effect.id] = effect.name }
+      }
+    }
+    if (!presetIds.length && !sequenceIds.length && !effectIds.length) return null
+    return { presetIds, sequenceIds, effectIds, presetNames, sequenceNames, effectNames }
   }
 
   const rowContextMenu = (event: React.MouseEvent, item: PaletteItem) => {
@@ -605,17 +695,26 @@ export function GroupsPresetsPanel() {
     const editing = editingPresetId === preset.id
     return (
       <div key={preset.id} data-palette-row={`preset:${preset.id}`} tabIndex={-1}
-        className={`group flex flex-col rounded ${isSelected(item) || active ? 'bg-panel2' : ''} ${dragOverId === preset.id ? 'outline outline-1 outline-[var(--accent)]' : ''}`}
+        className={`group flex flex-col rounded ${isSelected(item) || active || contentsPreview?.id === preset.id ? 'bg-panel2' : ''} ${dragOverId === preset.id ? 'outline outline-1 outline-[var(--accent)]' : ''}`}
         onMouseEnter={() => setHoveredRow(`preset:${preset.id}`)}
         onMouseLeave={() => setHoveredRow((current) => (current === `preset:${preset.id}` ? null : current))}
       >
         <div
           className="flex items-center gap-1 pr-1"
-          draggable
+          draggable={timelineMode === 'edit'}
           onDragStart={(event) => {
             paletteDrag(event, { kind: 'preset', id: preset.id })
             event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop(payload))
             event.dataTransfer.setData(LEGACY_PRESET_MIME, preset.id)
+            // The timeline drop carries the whole multi-selection (see
+            // timelinePayloadFor); the existing Live drop behaviour is
+            // untouched. In Playback mode the row is not draggable at
+            // all, so nothing can be dropped on the timeline by
+            // accident while live (Jake, 2 Dec 2026).
+            const timelinePayload = timelinePayloadFor(item)
+            if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length)) {
+              event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop(timelinePayload))
+            }
           }}
           onDragOver={(event) => { if (allowPaletteDrop(event)) setDragOverId(preset.id) }}
           onDragLeave={(event) => clearDragOver(event, preset.id)}
@@ -699,13 +798,17 @@ export function GroupsPresetsPanel() {
     const expanded = expandedSequenceId === sequence.id
     return (
       <div key={sequence.id} data-palette-row={`sequence:${sequence.id}`} tabIndex={-1}
-        className={`group flex flex-col rounded ${isSelected(item) ? 'bg-panel2' : ''} ${dragOverId === sequence.id ? 'outline outline-1 outline-[var(--accent)]' : ''}`}>
+        className={`group flex flex-col rounded ${isSelected(item) || contentsPreview?.id === sequence.id ? 'bg-panel2' : ''} ${dragOverId === sequence.id ? 'outline outline-1 outline-[var(--accent)]' : ''}`}>
         <div
           className="flex items-center gap-1 pr-1"
-          draggable
+          draggable={timelineMode === 'edit'}
           onDragStart={(event) => {
             paletteDrag(event, { kind: 'sequence', id: sequence.id })
             event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop(payload))
+            const timelinePayload = timelinePayloadFor(item)
+            if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length)) {
+              event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop(timelinePayload))
+            }
           }}
           onDragOver={(event) => { if (allowPaletteDrop(event)) setDragOverId(sequence.id) }}
           onDragLeave={(event) => clearDragOver(event, sequence.id)}
@@ -757,7 +860,7 @@ export function GroupsPresetsPanel() {
       >
         <div
           className="flex items-center gap-1 pr-1"
-          draggable
+          draggable={timelineMode === 'edit'}
           onDragStart={(event) => paletteDrag(event, { kind: 'group', id: group.id })}
           onClick={(event) => { selectItem(item, event.shiftKey); toggleCollapsed(group.id) }}
           onContextMenu={(event) => rowContextMenu(event, item)}
@@ -779,6 +882,47 @@ export function GroupsPresetsPanel() {
 
   const empty = !groups.length && !presets.length && !sequences.length && !effects.length
   const runningCount = activeSequenceIds.length
+
+  // NDI Ambience (Jake, 23 Nov 2026): the bottom row of the preset
+  // palette, dragged FROM here INTO the Live panel to create the on/off
+  // button. The palette is shared between Design and Live, so the row
+  // shows in both — the drag only lands on a Live page, and the row is
+  // the same entry in either tab. A plain click opens the NDI Ambience
+  // panel to set up the connection and the screen. The row is only
+  // draggable once the NDI connection is set up AND the screen is on
+  // the canvas; otherwise it says why, and a click still opens the
+  // panel so the missing piece can be fixed there.
+  const ndiSession = useNdiSession()
+  const ndiScreen = findNdiScreen(show?.stageObjects)
+  const ndiAvailability = ndiAmbienceAvailability(ndiSession, Boolean(ndiScreen))
+  const ndiAmbienceRow = () => {
+    if (!matchesQuery('NDI Ambience')) return null
+    const { usable, reason } = ndiAvailability
+    return (
+      <div key="ndi-ambience" data-palette-row="ndi-ambience" tabIndex={-1}
+        className={`flex flex-col rounded ${usable ? '' : 'opacity-70'}`}>
+        <div
+          className="flex items-center gap-1 pr-1"
+          draggable={usable && timelineMode === 'edit'}
+          onDragStart={usable ? (event) => {
+            event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop({ presetIds: [], sequenceIds: [], effectIds: [], ndiAmbience: true }))
+            event.dataTransfer.effectAllowed = 'copy'
+          } : undefined}
+          onClick={() => window.dispatchEvent(new CustomEvent('openlights-menu-command', { detail: { command: 'ndiAmbience' } }))}
+          onContextMenu={(event) => event.preventDefault()}
+          role="treeitem"
+          aria-selected={false}
+          title={usable ? 'Drag onto a Live page in Edit mode to add an NDI Ambience button — or click to open the NDI Ambience panel' : (reason ?? 'NDI Ambience is unavailable')}
+        >
+          <button type="button" className="min-w-0 flex flex-1 items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-panel2">
+            <span className="dot" style={{ backgroundColor: NDI_AMBIENCE_BUTTON_COLOR }} />
+            <span className="truncate">NDI Ambience</span>
+          </button>
+        </div>
+        {!usable && reason && <p className="px-2 pb-1 text-[11px] text-dim">{reason}</p>}
+      </div>
+    )
+  }
 
   return (
     <div aria-label="Preset palette panel" className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto py-1" onClick={() => setHeaderMenu(false)} onContextMenu={(event) => {
@@ -822,6 +966,7 @@ export function GroupsPresetsPanel() {
       {empty ? (
         <div className="px-2 py-3 text-[11px] text-dim">
           No presets yet. Right-click here to create a group, preset or sequence — folders are yours to make, none are built in.
+          {ndiAmbienceRow()}
         </div>
       ) : (
         <div
@@ -844,12 +989,36 @@ export function GroupsPresetsPanel() {
           {groups.filter((g) => (g.parentId ?? null) === null).map((group) => groupRow(group, 0))}
           {ungroupedPresets.map((preset) => presetRow(preset.id, null))}
           {ungroupedSequences.map((sequence) => sequenceRow(sequence.id, null))}
-          {effects.filter((effect) => matchesQuery(effect.name)).map((effect) => {
+          {/* The palette shows only effects added to it (Jake, 28 Nov
+              2026): creating an effect attaches it to the fixtures but
+              does not put it in the palette — it is added explicitly
+              from the effect row's right-click menu. */}
+          {effects.filter((effect) => effect.inPalette !== false && matchesQuery(effect.name)).map((effect) => {
             const item: PaletteItem = { kind: 'effect', id: effect.id }
+            const payload = dragPayloadFor(item)
             return (
-              <div key={effect.id} data-palette-row={`effect:${effect.id}`} tabIndex={-1} className={`flex items-center gap-1 rounded pr-1 ${isSelected(item) || effect.enabled ? 'bg-panel2' : ''}`}
+              <div key={effect.id} data-palette-row={`effect:${effect.id}`} tabIndex={-1} className={`flex items-center gap-1 rounded pr-1 ${isSelected(item) || effect.enabled || contentsPreview?.id === effect.id ? 'bg-panel2' : ''}`}
                 onMouseEnter={() => setHoveredRow(`effect:${effect.id}`)}
                 onMouseLeave={() => setHoveredRow((current) => (current === `effect:${effect.id}` ? null : current))}
+                draggable={payload !== null && timelineMode === 'edit'}
+                onDragStart={(event) => {
+                  // Effects drag onto the Live panel as buttons (Jake,
+                  // 26 Nov 2026 — proven in LightKey by his own test).
+                  // No paletteDrag: effects belong to no palette group,
+                  // so there is no palette-internal move to offer — only
+                  // the Live drop. Click behaviour is untouched.
+                  if (!payload) return
+                  event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop(payload))
+                  // The timeline strip takes the same payload — an
+                  // effects-only drag makes a marker whose cue holds the
+                  // effect (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue
+                  // can hold effects). A multi-select that also holds
+                  // presets or sequences carries them too.
+                  const timelinePayload = timelinePayloadFor(item)
+                  if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length || timelinePayload.effectIds.length)) {
+                    event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop(timelinePayload))
+                  }
+                }}
               >
                 <button type="button" role="treeitem" aria-selected={isSelected(item)}
                   className={`min-w-0 flex flex-1 items-center gap-2 rounded px-2 py-1.5 text-left text-xs ${effect.enabled ? 'selected' : 'hover:bg-panel2'}`}
@@ -861,13 +1030,24 @@ export function GroupsPresetsPanel() {
                     // effects stop) and the effect runs until clicked off.
                     // Shift/Cmd/Ctrl-click toggles just this effect on top
                     // of what is already selected, as before.
+                    // Read the live store, not the render closure: the
+                    // two clicks of a double-click to open the editor
+                    // otherwise both read the pre-click state and both
+                    // take the same branch, so the effect ends toggled
+                    // off half the time the editor is opened (Jake,
+                    // 2 Dec 2026). With fresh state the two clicks
+                    // cancel out and the double-click leaves the stored
+                    // switch where it was.
+                    const now = useShowStore.getState()
+                    const current = now.effects.find((item) => item.id === effect.id)
+                    const enabled = current?.enabled ?? false
                     const additive = event.shiftKey || event.metaKey || event.ctrlKey
                     if (additive) {
-                      updateEffect(effect.id, { enabled: !effect.enabled })
+                      updateEffect(effect.id, { enabled: !enabled })
                       selectItem(item, true)
                       return
                     }
-                    const only = effect.enabled && !effects.some((other) => other.enabled && other.id !== effect.id) && activePresetIds.length === 0
+                    const only = enabled && !now.effects.some((other) => other.enabled && other.id !== effect.id) && now.activePresetIds.length === 0
                     if (only) {
                       setActiveEffects([])
                       setSelected([])
@@ -896,10 +1076,13 @@ export function GroupsPresetsPanel() {
               </div>
             )
           })}
+          {ndiAmbienceRow()}
         </div>
       )}
       {contextMenu && <PaletteContextMenu
         x={contextMenu.x} y={contextMenu.y} target={contextMenu.target}
+        targetEffectInPalette={contextMenu.target?.kind === 'effect' ? effects.find((e) => e.id === contextMenu.target?.id)?.inPalette !== false : undefined}
+        designingEffectName={designingEffectSaveable ? designingEffectName : null}
         contextMenuRef={contextMenuRef}
         hasSelection={selected.length > 0}
         relatedCues={relatedCues}
@@ -937,7 +1120,7 @@ export function GroupsPresetsPanel() {
                 else if (item.kind === 'group') addGroup(item.id)
               }
             }
-            const unused = findUnusedItems(show, { presetIds: [...presetIds], sequenceIds: [...sequenceIds] })
+            const unused = findUnusedItems(show, { presetIds: [...presetIds], sequenceIds: [...sequenceIds] }, cueLists)
             setSelected([
               ...unused.presets.map((p): PaletteItem => ({ kind: 'preset', id: p.id })),
               ...unused.sequences.map((s): PaletteItem => ({ kind: 'sequence', id: s.id }))
@@ -952,6 +1135,7 @@ export function GroupsPresetsPanel() {
           else if (action === 'new-group-from-selection') newGroupFromSelection()
           else if (action === 'new-sequence') setComposer({ type: 'sequence' })
           else if (action === 'new-sequence-from-selection') newSequenceFromSelection()
+          else if (action === 'add-designing-effect-to-palette') requestPaletteEffectSave()
           else if (!target) return
           else if (action === 'show-properties') openProperties(target)
           else if (action === 'edit') editItem(target)
@@ -974,6 +1158,10 @@ export function GroupsPresetsPanel() {
               : target.kind === 'group' ? groups.find((g) => g.id === target.id)?.name
               : target.kind === 'effect' ? effects.find((e) => e.id === target.id)?.name : undefined
             if (label) deleteItem(target, label)
+          } else if (action === 'add-to-palette') {
+            if (target.kind === 'effect') setEffectInPalette(target.id, true)
+          } else if (action === 'remove-from-palette') {
+            if (target.kind === 'effect') setEffectInPalette(target.id, false)
           }
         }}
       />}
@@ -983,6 +1171,8 @@ export function GroupsPresetsPanel() {
 
 type PaletteMenuAction =
   | 'show-properties' | 'apply' | 'edit' | 'add-overrides' | 'rename' | 'duplicate' | 'delete'
+  | 'add-to-palette' | 'remove-from-palette'
+  | 'add-designing-effect-to-palette'
   | 'select-unused'
   | 'new-preset' | 'new-preset-snapshot' | 'new-group' | 'new-group-from-selection'
   | 'new-sequence' | 'new-sequence-from-selection'
@@ -996,8 +1186,18 @@ type PaletteMenuAction =
 // Two LightKey items are NOT here: "External Control" — no such feature
 // exists in OpenLights — and group "Duplicate" — a preset can belong to
 // only one group, so a duplicated group could not share its members.
-function PaletteContextMenu({ x, y, target, contextMenuRef, hasSelection, relatedCues, onShowInCue, onClose, onAction }: {
+function PaletteContextMenu({ x, y, target, targetEffectInPalette, designingEffectName, contextMenuRef, hasSelection, relatedCues, onShowInCue, onClose, onAction }: {
   x: number; y: number; target: PaletteItem | null
+  /** Whether the targeted effect is in the palette (Jake, 28 Nov 2026):
+   *  only meaningful for effect targets — an effect not in the palette
+   *  has no row to right-click, so this is always true in practice for
+   *  a shown row; undefined is treated as in the palette. */
+  targetEffectInPalette?: boolean
+  /** Name of the effect currently being designed (Jake, 2 Dec 2026) —
+   *  null when nothing is being designed, or when the designed effect
+   *  is already in the palette, so the save item only shows while
+   *  there is something to save. */
+  designingEffectName: string | null
   contextMenuRef: { current: HTMLDivElement | null }
   hasSelection: boolean
   relatedCues: { pageId: string; pageName: string; controlId: string; controlName: string }[]
@@ -1010,17 +1210,9 @@ function PaletteContextMenu({ x, y, target, contextMenuRef, hasSelection, relate
   const [showInCueOpen, setShowInCueOpen] = useState(false)
   // A menu opened at the click point can run off the bottom of the
   // window when the row is low in the palette; clamp it into the
-  // viewport after mount so every item stays clickable.
-  const [pos, setPos] = useState({ left: x, top: y })
-  useLayoutEffect(() => {
-    const el = contextMenuRef.current
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    setPos({
-      left: Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)),
-      top: Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))
-    })
-  }, [x, y, contextMenuRef])
+  // viewport after mount so every item stays clickable (shared helper
+  // in lib/menuPosition — the same clamp every other menu uses).
+  const pos = useClampedMenuPosition(x, y, contextMenuRef)
   const item = (action: PaletteMenuAction, label: string, disabled = false) => (
     <button key={action} type="button" role="menuitem" disabled={disabled}
       className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2 disabled:opacity-40"
@@ -1039,6 +1231,12 @@ function PaletteContextMenu({ x, y, target, contextMenuRef, hasSelection, relate
         {target.kind !== 'effect' && item('show-properties', 'Show Properties')}
         {target.kind !== 'effect' && item('apply', target.kind === 'sequence' ? 'Run / Stop' : 'Apply')}
         {item('edit', 'Edit')}
+        {/* Add to / Remove from Preset Palette (Jake, 28 Nov 2026):
+            creating an effect does not put it in the palette — it is
+            added here, explicitly, and can be removed the same way.
+            Removing it hides the row only; the effect keeps running
+            on its fixtures. */}
+        {target.kind === 'effect' && item(targetEffectInPalette === false ? 'add-to-palette' : 'remove-from-palette', targetEffectInPalette === false ? 'Add to Preset Palette' : 'Remove from Preset Palette')}
         {(target.kind === 'preset' || target.kind === 'sequence') && (
           <div className="relative" onMouseEnter={() => setShowInCueOpen(true)} onMouseLeave={() => setShowInCueOpen(false)}>
             <button type="button" role="menuitem" aria-haspopup="true" aria-expanded={showInCueOpen}
@@ -1069,6 +1267,13 @@ function PaletteContextMenu({ x, y, target, contextMenuRef, hasSelection, relate
         {item('delete', 'Delete')}
         <div className="my-1 border-t border-line" />
       </>}
+      {/* "Add … to Preset Palette" (Jake, 2 Dec 2026): the effect being
+          designed — editor open, or a tile previewing — saved from the
+          palette's own right-click, the same one-action save as the
+          chooser tile. Only on blank palette space, and only while
+          there is something to save. */}
+      {!target && designingEffectName && item('add-designing-effect-to-palette', `Add ${designingEffectName} to Preset Palette`)}
+      {!target && designingEffectName && <div className="my-1 border-t border-line" />}
       {/* "Select Unused Items" (Guide ch.9, p.144) — available on an item,
           a group, or blank palette space (whole palette as the scope). */}
       {item('select-unused', 'Select Unused Items')}

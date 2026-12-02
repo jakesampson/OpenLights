@@ -1,18 +1,19 @@
-import { app, BrowserWindow, ipcMain, dialog, session, Menu, nativeImage, type MenuItemConstructorOptions } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, session, Menu, nativeImage, utilityProcess, type UtilityProcess, type MenuItemConstructorOptions } from 'electron'
 import { migrateShow } from '../shared/migrations'
 import { usbOnlyStatus } from '../shared/outputSettings'
 import { renameProjectFile, duplicateProjectFile, deleteProjectFile } from '../shared/projectFiles'
 import { normalizeLiveWindows, LIVE_WINDOW_COMMANDS, type LiveWindowSpec } from '../shared/liveWindows'
 import { autoUpdater } from 'electron-updater'
-import { TITLE_BAR_OVERLAY_MAIN, titleBarOverlayForWizard } from './titleBarOverlay'
+import { TITLE_BAR_OVERLAY_MAIN, titleBarOverlayForScreen, type TitleBarOverlayMode } from './titleBarOverlay'
 import * as path from 'path'
 import { fileURLToPath } from 'url'
 import * as fs from 'fs'
 import * as os from 'os'
 import extract from 'extract-zip'
 import { DMXEngine } from '../shared/dmx'
+import type { NdiRegionColour, NdiSourceInfo } from '../shared/ndiAmbience'
 import type { DmxPortInfo, SerialDmxProtocol } from '../shared/types'
-import { WINDOWS_MENU } from '../shared/menuModel'
+import { menuGroupsFor } from '../shared/menuModel'
 import { importOflFixture, isOflFixture, mergeOflLibraries, duplicateProfileAsCustom, upsertCustomProfile, deleteCustomProfile, preservesUserLibrary, shouldClearBundledOflCache } from '../shared/oflFixtureFormat'
 import { validateProfile } from '../shared/profileValidation'
 import { BUILTIN_PROFILES } from '../shared/fixtureProfiles'
@@ -45,6 +46,209 @@ function shutdownDmx() {
   dmxShutdownDone = true
   void dmxEngine.shutdown().catch(() => {})
 }
+
+// --- NDI Ambience worker (UtilityProcess) ---------------------------------
+// The worker (src/main/ndi-worker.ts) owns the native NDI code — discovery,
+// receive, edge sampling — so a crash there cannot take the lighting app
+// down. Main only forwards messages between the worker and the renderer.
+// The worker is forked lazily on the first NDI call and lives until quit.
+let ndiWorker: UtilityProcess | null = null
+let ndiWorkerReady: Promise<string> | null = null
+let ndiPendingList: { resolve: (sources: NdiSourceInfo[]) => void; reject: (error: Error) => void } | null = null
+let ndiListPromise: Promise<NdiSourceInfo[]> | null = null
+let ndiPendingStart: { resolve: () => void; reject: (error: Error) => void } | null = null
+let ndiLastVersion: string | null = null
+
+function shutdownNdi() {
+  if (!ndiWorker) return
+  const worker = ndiWorker
+  ndiWorker = null
+  ndiWorkerReady = null
+  // Kill the worker immediately on quit rather than posting 'shutdown'
+  // and waiting for it to exit. The worker's native NDI cleanup
+  // (grandi.destroy()) can hang, and a surviving child process keeps the
+  // macOS Dock icon alive even after the main process exits — the user
+  // then has to Force Quit. None of the worker's state matters when the
+  // app is going away, so there is nothing to preserve by being gentle.
+  try {
+    worker.kill()
+  } catch { /* Already gone. */ }
+}
+
+function ensureNdiWorker(): UtilityProcess {
+  if (ndiWorker) return ndiWorker
+  const worker = utilityProcess.fork(path.join(__dirname, 'ndi-worker.js'))
+  ndiWorker = worker
+  // A UtilityProcess emits 'error' if the worker hits a fatal error.
+  // With no listener the emission throws in the main process and can
+  // kill the event loop — the same class of hang as the DMX port close
+  // (Jake, 24 Nov 2026 — Mac quit hang). The 'exit' handler below does
+  // the real cleanup; this only stops the event from throwing. The
+  // worker exits itself on parentPort close at quit.
+  worker.on('error', (type, location) => {
+    console.error('[ndi] worker error:', type, location)
+  })
+  ndiWorkerReady = new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('NDI worker did not start in time.')), 15000)
+    timer.unref()
+    worker.on('message', (message: unknown) => {
+      if (!message || typeof message !== 'object') return
+      const m = message as { type?: string; version?: string; message?: string; regions?: NdiRegionColour[]; sources?: NdiSourceInfo[]; at?: number; source?: NdiSourceInfo; framesReceived?: number; connections?: number; lastFrameAt?: number | null; startedAt?: number; width?: number; height?: number; data?: Uint8Array }
+      if (m.type === 'ready') {
+        clearTimeout(timer)
+        ndiLastVersion = m.version ?? ''
+        resolve(m.version ?? '')
+      } else if (m.type === 'sources') {
+        if (ndiPendingList) {
+          ndiPendingList.resolve(m.sources ?? [])
+          ndiPendingList = null
+        }
+      } else if (m.type === 'started') {
+        if (ndiPendingStart) {
+          ndiPendingStart.resolve()
+          ndiPendingStart = null
+        }
+        mainWindow?.webContents.send('ndi:status', { state: 'receiving', source: m.source })
+      } else if (m.type === 'stopped') {
+        mainWindow?.webContents.send('ndi:status', { state: 'stopped' })
+      } else if (m.type === 'regions') {
+        mainWindow?.webContents.send('ndi:regions', m.regions ?? [], m.at ?? Date.now())
+      } else if (m.type === 'frame') {
+        // Live video preview on the Screen (Jake, 23 Nov 2026):
+        // JPEG-encode the 360p BGRA thumbnail and hand the renderer a
+        // data URL — a few tens of KB, five times a second. A bad
+        // thumbnail is dropped silently: the region colours above are
+        // the lighting, the picture is a bonus.
+        try {
+          const width = m.width ?? 0
+          const height = m.height ?? 0
+          const data = m.data
+          if (data && width > 0 && height > 0 && data.length >= width * height * 4) {
+            const jpeg = nativeImage.createFromBitmap(Buffer.from(data), { width, height }).toJPEG(70)
+            mainWindow?.webContents.send('ndi:frame', `data:image/jpeg;base64,${jpeg.toString('base64')}`)
+          }
+        } catch { /* Drop the frame; the next tick sends another. */ }
+      } else if (m.type === 'receive-status') {
+        mainWindow?.webContents.send('ndi:receive-status', {
+          framesReceived: m.framesReceived ?? 0,
+          connections: m.connections ?? 0,
+          lastFrameAt: m.lastFrameAt ?? null,
+          startedAt: m.startedAt ?? Date.now()
+        })
+      } else if (m.type === 'error') {
+        const error = new Error(m.message ?? 'NDI error')
+        if (ndiPendingList) {
+          ndiPendingList.reject(error)
+          ndiPendingList = null
+        }
+        if (ndiPendingStart) {
+          ndiPendingStart.reject(error)
+          ndiPendingStart = null
+        }
+        mainWindow?.webContents.send('ndi:status', { state: 'error', message: m.message })
+      }
+    })
+    worker.on('exit', (code) => {
+      if (ndiWorker !== worker) return
+      ndiWorker = null
+      ndiWorkerReady = null
+      ndiLastVersion = null
+      const error = new Error(`NDI worker exited (code ${code}).`)
+      if (ndiPendingList) {
+        ndiPendingList.reject(error)
+        ndiPendingList = null
+      }
+      if (ndiPendingStart) {
+        ndiPendingStart.reject(error)
+        ndiPendingStart = null
+      }
+      clearTimeout(timer)
+      reject(error)
+      mainWindow?.webContents.send('ndi:status', { state: 'error', message: error.message })
+    })
+  })
+  // A rejected ready promise must not become an unhandled rejection when
+  // nobody awaited it yet — the next NDI call re-forks and reports it.
+  void ndiWorkerReady.catch(() => {})
+  return worker
+}
+
+async function ndiVersion(): Promise<{ available: boolean; version?: string; error?: string }> {
+  if (ndiLastVersion) return { available: true, version: ndiLastVersion }
+  try {
+    ensureNdiWorker()
+    const version = await ndiWorkerReady!
+    return { available: true, version }
+  } catch (error) {
+    return { available: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function ndiListSources(): Promise<{ sources: NdiSourceInfo[]; error?: string }> {
+  try {
+    const { available, error } = await ndiVersion()
+    if (!available) return { sources: [], error: error ?? 'NDI is unavailable.' }
+    if (!ndiListPromise) {
+      // One discovery at a time — a second call while one is running
+      // shares its result instead of starting a second finder.
+      ndiListPromise = new Promise<NdiSourceInfo[]>((resolve, reject) => {
+        ndiPendingList = { resolve, reject }
+      })
+      const timer = setTimeout(() => {
+        if (ndiPendingList) {
+          ndiPendingList.reject(new Error('NDI discovery timed out.'))
+          ndiPendingList = null
+        }
+      }, 10000)
+      timer.unref()
+      void ndiListPromise.then(
+        () => {
+          clearTimeout(timer)
+          ndiListPromise = null
+        },
+        () => {
+          clearTimeout(timer)
+          ndiListPromise = null
+        }
+      )
+      ensureNdiWorker().postMessage({ type: 'list' })
+    }
+    const sources = await ndiListPromise
+    return { sources }
+  } catch (error) {
+    return { sources: [], error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function ndiStart(source: NdiSourceInfo): Promise<{ success: boolean; error?: string }> {
+  try {
+    const { available, error } = await ndiVersion()
+    if (!available) return { success: false, error: error ?? 'NDI is unavailable.' }
+    const promise = new Promise<void>((resolve, reject) => {
+      ndiPendingStart = { resolve, reject }
+    })
+    const timer = setTimeout(() => {
+      if (ndiPendingStart) {
+        ndiPendingStart.reject(new Error('Connecting to the NDI source timed out.'))
+        ndiPendingStart = null
+      }
+    }, 15000)
+    timer.unref()
+    ensureNdiWorker().postMessage({ type: 'start', source })
+    await promise
+    clearTimeout(timer)
+    return { success: true }
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+function ndiStop() {
+  try {
+    ndiWorker?.postMessage({ type: 'stop' })
+  } catch { /* Worker gone — nothing is receiving. */ }
+}
+
 app.on('before-quit', () => {
   quitting = true
   // Tell the renderer the app itself is quitting (Cmd+Q / menu Quit), so
@@ -54,6 +258,17 @@ app.on('before-quit', () => {
   // plain window close (red dot / title-bar close button).
   mainWindow?.webContents.send('app:quitting')
   shutdownDmx()
+  shutdownNdi()
+  // Failsafe for the Cmd+Q path (Jake, 25 Nov 2026 — quit-fix branch).
+  // app.quit() dispatches beforeunload in the renderer, which the
+  // dirty-project guard can veto, and waits on native handles. Either can
+  // strand the app in the Dock with no window. Arm the timer HERE — before
+  // the graceful sequence runs — rather than in will-quit, which may
+  // never be reached. Ref'd on purpose: an unref'd timer can be skipped
+  // when nothing else keeps the event loop alive.
+  setTimeout(() => {
+    app.exit(0)
+  }, 2000)
 })
 function saveLiveWindows() { fs.writeFileSync(liveWindowsFile, JSON.stringify([...liveWindows.values()].map(({ window, spec }) => ({ ...spec, width: window.getBounds().width, height: window.getBounds().height })))) }
 function openLiveWindow(spec: LiveWindowSpec) {
@@ -264,9 +479,11 @@ function createWindow() {
     trafficLightPosition: process.platform === 'darwin' ? { x: 20, y: 19 } : undefined,
     titleBarOverlay: process.platform === 'darwin' ? false : TITLE_BAR_OVERLAY_MAIN
   })
-  const template: MenuItemConstructorOptions[] = WINDOWS_MENU.map((group) => ({
+  // The macOS app menu (Quit / Cmd+Q) comes first on darwin via
+  // menuGroupsFor; Windows and Linux get exactly WINDOWS_MENU.
+  const template: MenuItemConstructorOptions[] = menuGroupsFor(process.platform, app.name).map((group) => ({
     label: group.label,
-    submenu: group.items.map((item) => item.role ? { label: item.label, role: item.role } : { label: item.label, click: () => item.command && mainWindow?.webContents.send('menu:command', item.command) })
+    submenu: group.items.map((item) => item.type === 'separator' ? { type: 'separator' } : item.role ? { label: item.label, role: item.role } : item.submenu ? { label: item.label, submenu: item.submenu.map((sub) => ({ label: sub.label, click: () => mainWindow?.webContents.send('menu:command', sub.command) })) } : { label: item.label, click: () => item.command && mainWindow?.webContents.send('menu:command', item.command) })
   }))
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
   mainWindow.setMenuBarVisibility(true)
@@ -297,12 +514,18 @@ ipcMain.on('window:close', () => mainWindow?.close())
 // The setup wizard is a full-window modal whose page is purple, not the
 // main window's grey header — so while it is open the native caption
 // buttons must blend with the wizard page (see titleBarOverlay.ts). The
-// renderer reports the wizard state; on macOS this is a no-op (the native
-// traffic lights cannot be recoloured and the wizard bar clears them with
-// padding instead).
-ipcMain.on('window:set-titlebar-overlay', (_event, wizardOpen: unknown) => {
+// Project Browser is the same shape: a full-window modal over the app
+// background purple, so while it is open the buttons must blend with
+// that instead (Jake, 23 Nov 2026, screenshot image-ff69c11b.png — the
+// grey strip over the purple welcome screen). The renderer reports which
+// surface is showing; on macOS this is a no-op (the native traffic
+// lights cannot be recoloured and the wizard bar clears them with
+// padding instead). An unknown mode falls back to the main grey inside
+// titleBarOverlayForScreen, so a stray value can never leave the
+// window without an overlay.
+ipcMain.on('window:set-titlebar-overlay', (_event, mode: unknown) => {
   if (process.platform === 'darwin' || !mainWindow) return
-  mainWindow.setTitleBarOverlay(titleBarOverlayForWizard(wizardOpen === true))
+  mainWindow.setTitleBarOverlay(titleBarOverlayForScreen(mode as TitleBarOverlayMode))
 })
 
 app.whenReady().then(async () => {
@@ -340,9 +563,37 @@ app.whenReady().then(async () => {
 // left it running in the Dock with no window, so the only way out was
 // Force Quit. The activate handler above still recreates the window if the
 // app is re-activated while running.
+//
+// Use app.exit() rather than the graceful app.quit() (Jake, 25 Nov 2026 —
+// quit-fix branch): the latter dispatches beforeunload in the renderer and
+// waits on native handles (DMX serial port, NDI child); if either stalls,
+// the app is stranded in the Dock with no window until Force Quit. The
+// dirty-project modal is resolved before this handler is reached, and the
+// 1.5s autosave protects unsaved work, so there is nothing to preserve by
+// being graceful here.
 app.on('window-all-closed', () => {
-  app.quit()
+  quitting = true
+  shutdownDmx()
+  shutdownNdi()
+  app.exit(0)
 })
+
+// Quit notes (Jake, 24–25 Nov 2026 — Mac quit hang): app.quit() runs the
+// whole graceful sequence but does NOT terminate the process while a native
+// handle is still live. Proven in the VM with Electron 45 + serialport:
+// closing a DMX serial port while a write is stuck (the device stopped
+// draining) cancels the write, and serialport emits an 'error' event
+// (BindingsError: Canceled) on the port while closing. With no 'error'
+// listener that emission throws inside the stream machinery and kills
+// the main process's event loop — the close never completes and the app
+// sits in the Dock until Force Quit. Upstream protection: DMXEngine
+// attaches an 'error' listener when it connects (src/shared/dmx.ts), so
+// the close completes in ~100ms even with a wedged device
+// (tests/dmx-wedged-port.test.ts), and the NDI worker has an 'error'
+// listener for the same reason. The failsafe above is armed in
+// before-quit (not will-quit, which a veto or a frozen loop can prevent
+// from ever firing) so the process still terminates if a handle wedges
+// despite those protections.
 
 // DMX port handling
 ipcMain.handle('get-dmx-ports', async (): Promise<DmxPortInfo[]> => dmxEngine.listPorts())
@@ -370,6 +621,16 @@ ipcMain.handle('get-channels', async () => Array.from(dmxEngine.snapshot()))
 ipcMain.handle('disconnect-dmx', async () => {
   await dmxEngine.disconnect()
   return { success: true, status: dmxEngine.getStatus() }
+})
+
+// NDI Ambience — the renderer talks to the worker through main; regions
+// arrive as 'ndi:regions' events, status changes as 'ndi:status'.
+ipcMain.handle('ndi:version', async () => ndiVersion())
+ipcMain.handle('ndi:list', async () => ndiListSources())
+ipcMain.handle('ndi:start', async (_, source: NdiSourceInfo) => ndiStart(source))
+ipcMain.handle('ndi:stop', async () => {
+  ndiStop()
+  return { success: true }
 })
 
 // Show handling
@@ -476,7 +737,7 @@ ipcMain.handle('load-audio', async (_, requestedPath?: string) => {
     if (!mainWindow) return { success: false, error: 'No window' }
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
       properties: ['openFile'],
-      filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg'] }]
+      filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'mp4', 'aac', 'flac', 'ogg'] }]
     })
     if (canceled || filePaths.length === 0) return { success: false, canceled: true }
     filePath = filePaths[0]
@@ -487,7 +748,7 @@ ipcMain.handle('load-audio', async (_, requestedPath?: string) => {
     const mime =
       ext === 'mp3' ? 'audio/mpeg'
       : ext === 'wav' ? 'audio/wav'
-      : ext === 'm4a' ? 'audio/mp4'
+      : ext === 'm4a' || ext === 'mp4' ? 'audio/mp4'
       : ext === 'aac' ? 'audio/aac'
       : ext === 'flac' ? 'audio/flac'
       : ext === 'ogg' ? 'audio/ogg'

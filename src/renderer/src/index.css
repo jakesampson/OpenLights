@@ -64,6 +64,18 @@ body {
   border-color: var(--accent);
 }
 
+/* Compact cue-list transport (main Live tab, Jake 27 Nov 2026): the bar
+   is one slim row, so its Stop / Back / Go buttons use the small size
+   (same as the header Edit button below) — .btn-theme's own 6px 12px
+   padding and 32px min-height otherwise make the row 38px tall and
+   squeeze the Live canvas. */
+.cue-transport-compact .btn-theme {
+  min-height: 26px;
+  padding: 3px 10px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
 /* Patch library footer (Jake, 20 Nov 2026): the five footer buttons are
    one row of equal buttons — same width, same height, labels never wrap.
    They share the row evenly (flex-basis 0) once the model count is gone. */
@@ -162,8 +174,70 @@ button:focus-visible, [role="button"]:focus-visible, input:focus-visible, select
    covers the whole window, including the header's `-webkit-app-region:
    drag` strip underneath — without this the drag rect eats clicks in
    the top 50px regardless of z-index, and a drag starting on the scrim
-   would move the window instead of doing nothing. */
+   would move the window instead of doing nothing. The Project
+   Browser's own drag strip (`.welcome-drag-strip` below) is the one
+   exception: its top 50px deliberately drags the window. */
 .modal-scrim {
+  -webkit-app-region: no-drag;
+}
+
+/* While the Project Browser is open, the app header underneath is
+   hidden: its buttons' `-webkit-app-region: no-drag` rects would
+   otherwise punch dead spots into the welcome drag strip above them
+   — a press over a hidden header button is no-drag, so the strip
+   cannot drag there (proven 25 Nov 2026: a drag from (400,25), over
+   the hidden Overrides button, did nothing, while (1100,25) moved
+   the window). The header is unreachable behind the modal anyway,
+   exactly as the setup wizard does not render it at all. */
+.welcome-open .top-bar { display: none; }
+
+/* Project Browser window drag strip (Jake, 23 Nov 2026, screenshot
+   image-ff69c11b.png): the top 50px — the normal header height — drags
+   the window on the welcome screen, where there is no header to drag
+   from. FIXED, and the scrim starts below it (top: 50px): a
+   `-webkit-app-region: drag` region is honoured only where no
+   `no-drag` rect covers it — the full-window no-drag scrim subtracted
+   the strip away entirely, so the strip was the hit target everywhere
+   yet the window never moved (proven 25 Nov 2026 with a real XTest
+   drag under a window manager: even a body-level fixed strip injected
+   above the scrim did not move the window while the scrim covered the
+   whole window, while the same strip moved it once the scrim was gone).
+   The strip paints the top 50px in the app background itself, so the
+   purple is seamless with the scrim below it. */
+.welcome-drag-strip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 50px;
+  -webkit-app-region: drag;
+  background-color: var(--bg);
+}
+
+/* The Project Browser's close button sits in the header row, which can
+   reach the top 50px when the list is tall and scrolled to the top — so
+   it must paint above the drag strip (positioned, and later in the DOM)
+   and be excluded from dragging, or the strip would swallow its clicks. */
+.welcome-close-button {
+  position: relative;
+  -webkit-app-region: no-drag;
+}
+
+/* Setup wizard bar drag (Jake, 25 Nov 2026: the opening window could
+   not be dragged on Windows): the wizard is a full-window modal with no
+   header to drag from, and its scrim is no-drag — so the wizard could
+   never be dragged at all. The bar itself is the drag region, like the
+   in-app header: the no-drag (`.modal-scrim`) lives on the step body
+   below the bar, not on the modal root, so the bar's drag rect is not
+   covered by any no-drag rect. Every button in the bar
+   (Back / Next / Cancel, Create Groups for Me, Group, Learn more) is
+   positioned and excluded from dragging, or the bar would swallow its
+   clicks — same pattern as `.welcome-close-button` above. */
+.wizard-drag-bar {
+  -webkit-app-region: drag;
+}
+.wizard-drag-bar button {
+  position: relative;
   -webkit-app-region: no-drag;
 }
 
@@ -207,6 +281,20 @@ button:focus-visible, [role="button"]:focus-visible, input:focus-visible, select
   color: #fff;
 }
 .top-bar > .flex:first-child > button:not(.lightkey-action):not(.lightkey-project):hover { background: #6d6d6f; }
+/* The header Edit button (Jake, 22 Nov 2026): smaller than the other
+   header buttons, on the header's own grey, sitting close to the
+   effects wand — but it keeps its border, so it still reads as a
+   pressable button. The background is transparent rather than the
+   sampled header grey: the header grey shows through exactly, and the
+   preview-edit test requires that sampled grey to appear once in the
+   stylesheet (the top bar itself). It sits immediately right of the
+   effects wand (Jake, 23 Nov 2026): it is nth-child(3) with order 6,
+   right after the order-4 wand group, and the auto margin that used
+   to push it to the far right now lives on the search field instead.
+   This rule must stay above the blue .on rule for Done below — same
+   specificity, later wins. */
+.top-bar > .flex:first-child > button.btn-theme.header-edit-button { min-height: 26px; padding: 3px 10px; font-size: 12px; background: transparent; }
+.top-bar > .flex:first-child > button.btn-theme.header-edit-button:hover { background: #555658; }
 .top-bar details > summary { list-style: none; }
 .top-bar details > summary::-webkit-details-marker { display: none; }
 
@@ -258,8 +346,14 @@ button:focus-visible, [role="button"]:focus-visible, input:focus-visible, select
   align-items: center;
   gap: 7px;
   min-width: 240px;
-  max-width: 434px;
-  flex: 0 1 434px;
+  /* The Overrides field stretches like LightKey's own "No overrides"
+     field, capped at 640px so the pill never sprawls on a very wide
+     window; past that the search field's auto margin takes the rest.
+     (Jake, 23 Nov 2026: Edit sits next to the wand by order and the
+     search's auto margin now — the field no longer has to push the
+     wand toward Edit.) */
+  max-width: 640px;
+  flex: 1 1 434px;
   height: 34px;
   padding: 0 10px;
   border-radius: 8px;
@@ -293,12 +387,6 @@ select optgroup { background: #555658; color: #fff; }
 .lighting-toolbar > .header-icon:nth-child(3) { margin-left: 14px; }
 .lighting-toolbar > .header-more:first-of-type { margin-left: 217px; }
 .lighting-toolbar > .effects-menu { margin-left: 42px; }
-/* The Edit control starts the right cluster (Edit, search, layout/settings).
-   margin-left: auto absorbs all free space here, so the cluster is pinned to
-   the header's right edge: when the search field expands, this margin
-   shrinks and Edit slides left while the layout/settings button stays
-   exactly where it was — the LightKey slide-to-fit behaviour. */
-.top-bar > .flex:first-child > :nth-child(3) { margin-left: auto; }
 .header-icon {
   display: inline-flex;
   align-items: center;
@@ -346,7 +434,14 @@ select optgroup { background: #555658; color: #fff; }
    on Edit shrinks and Edit slides left, as in LightKey. The field and its
    input may shrink below their open size (minima 40px / 120px) on narrow
    windows instead of overflowing or overlapping anything. */
-.project-search { order: 8; display: flex; width: 32px; flex: 0 0 32px; align-items: center; flex-direction: row-reverse; color: var(--dim); transition: width 160ms ease, flex-basis 160ms ease; -webkit-app-region: no-drag; }
+/* The search field starts the right cluster (search, view options):
+   margin-left: auto absorbs all free space here, so the cluster is
+   pinned to the header's right edge — and Edit, ordered just before
+   it, sits immediately right of the effects wand (Jake, 23 Nov 2026).
+   When the search field expands, this margin shrinks and the search
+   grows left while the view-options button stays exactly where it
+   was — the LightKey slide-to-fit behaviour. */
+.project-search { order: 8; display: flex; width: 32px; flex: 0 0 32px; margin-left: auto; align-items: center; flex-direction: row-reverse; color: var(--dim); transition: width 160ms ease, flex-basis 160ms ease; -webkit-app-region: no-drag; }
 .project-search.open { width: 280px; flex: 0 1 280px; min-width: 40px; }
 .project-search-button { display: inline-flex; width: 32px; height: 32px; flex: 0 0 32px; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--dim); font-size: 25px; line-height: 1; }
 .project-search-button:hover, .project-search.open .project-search-button { background: color-mix(in srgb, var(--panel2) 75%, transparent); color: var(--text); }
@@ -411,7 +506,6 @@ select optgroup { background: #555658; color: #fff; }
   .lighting-toolbar > .header-icon:nth-child(3) { margin-left: 8px; }
   .lighting-toolbar > .header-more:first-of-type { margin-left: 80px; }
   .lighting-toolbar > .effects-menu { margin-left: 18px; }
-  .top-bar > .flex:first-child > :nth-child(3) { margin-left: auto; }
 }
 
 /* Narrow windows (Jake's ~1270 CSS px Mac window): shrink the open search
@@ -497,6 +591,32 @@ select optgroup { background: #555658; color: #fff; }
 .bottom-grid > .panel + .panel { border-left: 0; }
 .bottom-grid > .panel:first-child { border-left: 0; border-bottom: 0; }
 .bottom-grid > .panel:last-child { border-right: 0; border-bottom: 0; }
+
+/* Draggable panel dividers (Jake, 27 Nov 2026): the four main panels
+   resize by dragging — Preview | Preset Palette, bottom panel |
+   Shortcuts, and the main row over the bottom panel. The strip is 6px
+   with a visible grip bar, not a 1px invisible line: the grip is always
+   shown and brightens on hover, focus and drag, so the divider is
+   findable without hunting. The strip is a grid/flex item, never an
+   overlay, so it cannot cover panel content or steal its drags. */
+.panel-divider {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  touch-action: none;
+  z-index: 5;
+}
+.panel-divider-vertical { width: 6px; min-height: 0; cursor: col-resize; }
+.panel-divider-horizontal { height: 6px; width: 100%; cursor: row-resize; }
+.panel-divider-grip { flex: none; border-radius: 2px; background: var(--dim); opacity: 0.45; }
+.panel-divider-vertical .panel-divider-grip { width: 2px; height: 32px; }
+.panel-divider-horizontal .panel-divider-grip { width: 32px; height: 2px; }
+.panel-divider:hover, .panel-divider:focus-visible, .panel-divider:active { background: var(--panel2); outline: none; }
+.panel-divider:hover .panel-divider-grip, .panel-divider:focus-visible .panel-divider-grip, .panel-divider:active .panel-divider-grip { opacity: 1; }
 
 /* Stage preview keeps a 16:9 media frame and scales with the window */
 .stage {
@@ -700,7 +820,10 @@ select optgroup { background: #555658; color: #fff; }
    rail is now the flexible part of the column (`flex: 1 1 auto`,
    `min-height: 0`) and fills whatever height the panel gives it; the
    Master label, Full readout and BPM button are flex-none, so the track
-   ends above the tap-tempo button and can never overlap it. */
+   ends above the tap-tempo button and can never overlap it. The rail
+   has no border or background of its own (Jake, 25 Nov 2026): like
+   LightKey, the Master label, the fader track and the readout sit
+   directly on the panel background with no card around them. */
 .live-master-rail {
   display: flex;
   width: 96px;
@@ -710,9 +833,7 @@ select optgroup { background: #555658; color: #fff; }
   flex-direction: column;
   align-items: center;
   gap: 3px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel2);
+  background: transparent;
   padding: 6px 4px;
   overflow: hidden;
 }
@@ -779,17 +900,80 @@ select optgroup { background: #555658; color: #fff; }
   background: #d9d4f5;
 }
 
+/* Live canvas fader track (LightKey guide ch.11, pp.179, 215–216;
+   Jake's screenshots 27 Nov 2026 — the Spots Left/Right faders): a
+   dark track with a light fill from the bottom (vertical) or the left
+   (horizontal), tick marks along one edge (long at 0/25/50/75/100%),
+   a handle line at the value, the control name at the end of the
+   track (vertical, reading bottom-to-top like LightKey) and a %
+   readout. Same fill language as the Master track above. */
+.live-fader-track {
+  position: relative;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--bg);
+  cursor: ns-resize;
+  outline-offset: 2px;
+}
+
+.live-fader-track[data-orientation="horizontal"] {
+  cursor: ew-resize;
+}
+
+.live-fader-track:focus-visible {
+  outline: 2px solid var(--accent);
+}
+
+.live-fader-fill {
+  position: absolute;
+  background: #d9d4f5;
+}
+
+.live-fader-tick {
+  position: absolute;
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.live-fader-handle {
+  position: absolute;
+  background: #fff;
+}
+
+.live-fader-percent {
+  position: absolute;
+  top: 2px;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-size: 10px;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.live-fader-name-vertical {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  writing-mode: vertical-rl;
+  transform: translateX(-50%) rotate(180deg);
+  font-size: 11px;
+  line-height: 1;
+  pointer-events: none;
+}
+
 /* Tap-tempo box: a separate element under the rail, the same 96px
    width, never inside the rail. Its four quadrants sit behind the
    text; the lit one (one per beat, clockwise) is a lighter
-   lavender, as in LightKey. */
+   lavender, as in LightKey. No background of its own (Jake, 25 Nov
+   2026): the text and quadrants sit directly on the panel
+   background, like the rest of the Master column. */
 .live-master-bpm {
   position: relative;
   width: 96px;
   flex: none;
   overflow: hidden;
   border-radius: 4px;
-  background: var(--panel);
+  background: transparent;
   padding: 6px 2px;
   text-align: center;
   color: var(--text);
@@ -816,8 +1000,12 @@ select optgroup { background: #555658; color: #fff; }
 
 .live-master-bpm-text { position: relative; z-index: 1; }
 
-.preview-stack { position: relative; min-height: 0; overflow: hidden; }
-.preview-stack > .stage { height: 100%; }
+/* The Preview column is a flex column so Fixture Storage (Guide p.70)
+   can sit below the canvas in edit mode; the stage takes the remaining
+   height. With no tray (non-edit mode, or the setup wizard) the stage
+   fills the column exactly as before. */
+.preview-stack { position: relative; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.preview-stack > .stage { flex: 1 1 auto; min-height: 0; }
 .design-property-overlay { position: absolute; left: 12px; bottom: 12px; z-index: 20; width: min(720px, calc(100% - 24px)); max-height: 42%; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--panel) 94%, transparent); padding: 8px; box-shadow: 0 8px 30px #0008; }
 .playback-shell { position: relative; min-height: 0; overflow: hidden; padding: 10px; }
 .live-page-shell { min-height: 0; overflow: auto; padding: 6px; }
@@ -950,6 +1138,29 @@ select optgroup { background: #555658; color: #fff; }
   outline: none;
 }
 
+/* Position circle (LightKey's round Position control): the same focus
+   treatment as the colour wheel — no white bounding-box outline on
+   the svg itself while dragging (the same report as the wheel arcs,
+   Jake 19 Nov 2026); keyboard focus still shows, as a circular ring. */
+.position-circle {
+  outline: none;
+}
+.position-circle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 50%;
+}
+
+/* No bounding-box outline on fixture groups in the Preview (Jake,
+   26 Nov 2026): the focused fixture group's outline drew a white box
+   around the whole fixture + beam, because the <g> bounding box spans
+   the label, the icon and the beam cone. Selection is shown by the
+   LightKey box + blue label instead; keyboard focus still lands on
+   the fixture, and Enter/Space selects it (which draws the box). */
+.stage-preview [role="button"] {
+  outline: none;
+}
+
 /* Colour wheel value popup: the small `Label: value` pill above the
    pointer while dragging only. pointer-events: none, so it can never
    intercept input or cover the wheel's hit area. Positioned by the
@@ -968,16 +1179,12 @@ select optgroup { background: #555658; color: #fff; }
   transform: translate(-50%, calc(-100% - 10px));
 }
 
-/* Live Edit button properties popup: slides in from the right over the
-   canvas (Jake, 18 Nov 2026). The popup scrolls on its own; the canvas
-   behind it does not move. */
-@keyframes live-properties-slide-in {
-  from { transform: translateX(24px); opacity: 0; }
-  to { transform: translateX(0); opacity: 1; }
-}
-.live-properties-popup {
-  animation: live-properties-slide-in 160ms ease-out;
-}
+/* Live Edit button properties inspector: LightKey's panel (Jake, 27
+   Nov 2026) — embedded beside the canvas since 28 Nov 2026, so it has
+   no slide-in animation any more: an in-flow panel has nothing to slide
+   over (the canvas beside it shrinks instead). The panel scrolls on its
+   own; the canvas beside it scrolls too. The .live-properties-popup
+   class stays as a stable hook for the dialog. */
 
 /* Newly patched fixtures fade/scale in when they land on the Preview
    (Jake, 19 Nov 2026). LightKey itself shows them with no animation, so
@@ -1012,4 +1219,7 @@ select optgroup { background: #555658; color: #fff; }
   .main-grid { grid-template-columns: 1fr !important; }
   .side-panel { display: none; }
   .bottom-grid { grid-template-columns: 1fr !important; height: auto; }
+  /* No room to drag on a narrow window: the dividers hide with the
+     panels they separate. */
+  .panel-divider { display: none; }
 }
