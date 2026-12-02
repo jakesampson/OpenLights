@@ -149,6 +149,24 @@ export function activeCueSequenceIds(
   return [...ids]
 }
 
+/** Effect ids a lit Live button's inline cue holds (Jake, 2 Dec 2026 —
+ *  Timeline/Cue v2: a cue's effects start with the cue). The same
+ *  derivation as activeCueSequenceIds, for effects — the caller feeds
+ *  these into the running-effect set, deduplicated across all pages,
+ *  so an effect shared by two lit cues keeps running while either is
+ *  lit and stops only when the last holder deactivates. */
+export function activeCueEffectIds(
+  pages: LivePage[] | undefined,
+  active: Record<string, number>
+): string[] {
+  const ids = new Set<string>()
+  for (const page of pages ?? []) for (const cue of page.controls) {
+    if ((active[cue.id] ?? 0) <= 0) continue
+    for (const id of cue.cue?.effectIds ?? []) ids.add(id)
+  }
+  return [...ids]
+}
+
 /** Effect ids run by active Live buttons, deduplicated across all pages —
  *  the same derivation as activeCueSequenceIds, for effects (Jake,
  *  26 Nov 2026). A button drives its effects while its level is above
@@ -186,10 +204,6 @@ export function applyLiveDrop(
     // An ambience button is standalone — it never joins a cue, and
     // dropping it onto one does nothing rather than corrupting it.
     if (clean.ndiAmbience) return { page, refs: [] }
-    // Effects are the same: a cue cannot hold effects (cues still don't
-    // capture running effects), so an effect drop onto a cue button does
-    // nothing — drop it on the page to make a button for it.
-    if (clean.effectIds.length) return { page, refs: [] }
     const cue = page.controls.find((item) => item.id === target.cueId)
     if (!cue) return { page, refs: [] }
     // A button carrying an inline cue takes the drop into the CUE
@@ -198,14 +212,18 @@ export function applyLiveDrop(
     // with the cue). A standalone button takes it into its own lists,
     // as before. (The store's dropOnLivePage takes the cue branch
     // first; this keeps the pure function consistent for direct
-    // callers.)
+    // callers.) Effects join the same way (Jake, 2 Dec 2026 —
+    // Timeline/Cue v2: a cue can hold effects — a dimmer strobe
+    // effect dropped on a cue button joins the cue and starts when
+    // the cue fires).
     if (cue.cue) {
       const updated: LiveControl = {
         ...cue,
         cue: {
           ...cue.cue,
           presetIds: uniqueIds([...(cue.cue.presetIds ?? []), ...clean.presetIds]),
-          sequenceIds: uniqueIds([...(cue.cue.sequenceIds ?? []), ...clean.sequenceIds])
+          sequenceIds: uniqueIds([...(cue.cue.sequenceIds ?? []), ...clean.sequenceIds]),
+          effectIds: uniqueIds([...(cue.cue.effectIds ?? []), ...clean.effectIds])
         }
       }
       return {
@@ -216,7 +234,8 @@ export function applyLiveDrop(
     const updated = {
       ...cue,
       presetIds: uniqueIds([...(cue.presetIds ?? []), ...clean.presetIds]),
-      sequenceIds: uniqueIds([...(cue.sequenceIds ?? []), ...clean.sequenceIds])
+      sequenceIds: uniqueIds([...(cue.sequenceIds ?? []), ...clean.sequenceIds]),
+      effectIds: uniqueIds([...(cue.effectIds ?? []), ...clean.effectIds])
     }
     return {
       page: { ...page, controls: page.controls.map((item) => item.id === cue.id ? updated : item) },
@@ -271,7 +290,9 @@ export function applyLiveDrop(
           // preferences, where the addCue factory would read it). The
           // button keeps its own lists too, as setControlCue leaves
           // them; the output reads the cue first. Effect-only drops
-          // stay standalone — a cue cannot hold effects.
+          // stay standalone — a dropped effect makes its own button,
+          // with no cue minted for it (the cue route is a drop onto
+          // an existing cue button, step or marker).
           ...(unit.presetIds.length || unit.sequenceIds.length
             ? { cue: { id: makeId(), name: dropLabel(unit), presetIds: unit.presetIds, sequenceIds: unit.sequenceIds, fixtureValues: {}, fadeMs: 1000 } as CueDef }
             : {}),

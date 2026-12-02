@@ -114,19 +114,21 @@ interface ShowState {
   removeTimelineSong: (songId: string) => void
   updateTimelineSong: (songId: string, patch: Partial<TimelineSongDef>) => void
   addTimelineMarker: (songId: string, marker: TimelineMarkerDef) => void
-  /** Build a marker's cue from a palette drop (preset / sequence ids)
-   *  and place it — the palette-drag equivalent of addCueToList.
-   *  Returns the marker id, or null when the payload holds nothing a
-   *  cue can carry (effects and NDI Ambience are not cue contents). */
+  /** Build a marker's cue from a palette drop (preset / sequence /
+   *  effect ids) and place it — the palette-drag equivalent of
+   *  addCueToList. Returns the marker id, or null when the payload
+   *  holds nothing a cue can carry (NDI Ambience is not a cue
+   *  content). */
   addTimelineMarkerFromDrop: (songId: string, timeSec: number, payload: LiveDropPayload) => string | null
   /** Place a marker holding a copy of an existing inline cue (a Live
    *  button's cue or a cuelist step's cue) — the copy gets a fresh id,
    *  so editing it never touches the original. Returns the marker id,
    *  or null when no cue carries that id. */
   addTimelineMarkerFromCue: (songId: string, timeSec: number, cueId: string) => string | null
-  /** Drop a palette payload onto an EXISTING marker: its presets and
-   *  sequences join that marker's cue (the drop-onto-a-button rule —
-   *  see dropOnLivePage). Effects / NDI-only payloads are ignored. */
+  /** Drop a palette payload onto an EXISTING marker: its presets,
+   *  sequences and effects join that marker's cue (the drop-onto-a-
+   *  button rule — see dropOnLivePage). NDI-only payloads are
+   *  ignored. */
   addToTimelineMarker: (songId: string, markerId: string, payload: LiveDropPayload) => void
   updateTimelineMarker: (songId: string, markerId: string, patch: Partial<TimelineMarkerDef>) => void
   /** Deleting a marker deletes its cue with it (the holder rule). */
@@ -901,7 +903,7 @@ function newCueAdHocValues(fixtures: FixtureDef[], manualOverrides: Record<strin
  * hoc values. Explicit ids (a palette drag onto a cuelist) replace the
  * active look — the dragged objects are the cue; the ad hoc layer is
  * always the current overrides, in both cases. */
-function buildNewCue(state: ShowState, explicit?: { presetIds?: string[]; sequenceIds?: string[] }, name?: string): CueDef {
+function buildNewCue(state: ShowState, explicit?: { presetIds?: string[]; sequenceIds?: string[]; effectIds?: string[] }, name?: string): CueDef {
   const fixtures = state.show?.fixtures ?? []
   return {
     id: crypto.randomUUID(),
@@ -912,6 +914,12 @@ function buildNewCue(state: ShowState, explicit?: { presetIds?: string[]; sequen
     sequenceIds: explicit
       ? [...new Set(explicit.sequenceIds ?? [])].filter((id) => state.show?.sequences?.some((s) => s.id === id))
       : [...state.activeSequenceIds].filter((id) => state.show?.sequences?.some((s) => s.id === id)),
+    // Effects join the cue the same way (Jake, 2 Dec 2026 —
+    // Timeline/Cue v2: a cue can hold effects); ids that are not
+    // project effects are dropped, as presets/sequences are above.
+    effectIds: explicit
+      ? [...new Set(explicit.effectIds ?? [])].filter((id) => state.effects.some((e) => e.id === id))
+      : [],
     fixtureValues: newCueAdHocValues(fixtures, state.manualOverrides),
     fadeMs: state.show?.preferences?.defaultFadeMs ?? 1000
   }
@@ -1801,8 +1809,11 @@ const actions: ShowState = {
       const control = page.controls.find((item) => item.id === target.cueId)
       if (control?.cue) {
         const clean = normalizeDropPayload(payload)
-        if (clean.ndiAmbience || clean.effectIds.length || (!clean.presetIds.length && !clean.sequenceIds.length)) return state
-        const found = patchInlineCue(state, control.cue.id, (cue) => ({ ...cue, presetIds: [...new Set([...(cue.presetIds ?? []), ...clean.presetIds])], sequenceIds: [...new Set([...(cue.sequenceIds ?? []), ...clean.sequenceIds])] }))
+        // Effects join the cue too (Jake, 2 Dec 2026 — Timeline/Cue
+        // v2: a cue can hold effects); only Ambience is still refused,
+        // and a payload with nothing in it.
+        if (clean.ndiAmbience || (!clean.presetIds.length && !clean.sequenceIds.length && !clean.effectIds.length)) return state
+        const found = patchInlineCue(state, control.cue.id, (cue) => ({ ...cue, presetIds: [...new Set([...(cue.presetIds ?? []), ...clean.presetIds])], sequenceIds: [...new Set([...(cue.sequenceIds ?? []), ...clean.sequenceIds])], effectIds: [...new Set([...(cue.effectIds ?? []), ...clean.effectIds])] }))
         if (!found) return state
         return { ...persistWithCuePatch(state, found), selectedPageObjects: [{ type: 'cue' as const, id: control.id }] }
       }
@@ -1812,8 +1823,8 @@ const actions: ShowState = {
       // resolve through. The selection is left alone — the widget stays
       // selected and the inspector stays open.
       const clean = normalizeDropPayload(payload)
-      if (clean.ndiAmbience || clean.effectIds.length || (!clean.presetIds.length && !clean.sequenceIds.length)) return state
-      const found = patchInlineCue(state, target.cueId, (cue) => ({ ...cue, presetIds: [...new Set([...(cue.presetIds ?? []), ...clean.presetIds])], sequenceIds: [...new Set([...(cue.sequenceIds ?? []), ...clean.sequenceIds])] }))
+      if (clean.ndiAmbience || (!clean.presetIds.length && !clean.sequenceIds.length && !clean.effectIds.length)) return state
+      const found = patchInlineCue(state, target.cueId, (cue) => ({ ...cue, presetIds: [...new Set([...(cue.presetIds ?? []), ...clean.presetIds])], sequenceIds: [...new Set([...(cue.sequenceIds ?? []), ...clean.sequenceIds])], effectIds: [...new Set([...(cue.effectIds ?? []), ...clean.effectIds])] }))
       if (found) return persistWithCuePatch(state, found)
     }
     let n = 0
@@ -3190,13 +3201,13 @@ const actions: ShowState = {
       const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
       if (!song) return state
       const clean = normalizeDropPayload(payload)
-      // A cue carries presets and sequences only (the drop-onto-a-
-      // button rule — see dropOnLivePage): effects and NDI Ambience
-      // are not cue contents, so they are stripped from the payload
-      // rather than carried in. A payload of only those drops
-      // nothing.
-      if (!clean.presetIds.length && !clean.sequenceIds.length) return state
-      const cue = buildNewCue(state, { presetIds: clean.presetIds, sequenceIds: clean.sequenceIds }, dropLabel(clean))
+      // A cue carries presets, sequences and effects (Jake, 2 Dec
+      // 2026 — Timeline/Cue v2: a cue can hold effects, so an effect
+      // dropped on the strip makes a marker whose cue holds it, and
+      // firing the marker starts it). Only NDI Ambience is still not
+      // a cue content — a payload of only that drops nothing.
+      if (!clean.presetIds.length && !clean.sequenceIds.length && !clean.effectIds.length) return state
+      const cue = buildNewCue(state, { presetIds: clean.presetIds, sequenceIds: clean.sequenceIds, effectIds: clean.effectIds }, dropLabel(clean))
       const marker: TimelineMarkerDef = { id: crypto.randomUUID(), timeSec: Math.max(0, timeSec), cue }
       markerId = marker.id
       return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: [...item.markers, marker].sort((a, b) => a.timeSec - b.timeSec) } : item) })
@@ -3224,14 +3235,16 @@ const actions: ShowState = {
     const marker = song?.markers.find((item) => item.id === markerId)
     if (!song || !marker) return state
     const clean = normalizeDropPayload(payload)
-    // Effects and NDI Ambience are not cue contents (see
-    // addTimelineMarkerFromDrop): they are stripped, and a payload
-    // of only those adds nothing to the marker.
-    if (!clean.presetIds.length && !clean.sequenceIds.length) return state
+    // Effects join the marker's cue too (Jake, 2 Dec 2026 —
+    // Timeline/Cue v2: a cue can hold effects); only NDI Ambience
+    // is still not a cue content, and a payload of only that adds
+    // nothing to the marker.
+    if (!clean.presetIds.length && !clean.sequenceIds.length && !clean.effectIds.length) return state
     const cue = {
       ...marker.cue,
       presetIds: [...new Set([...(marker.cue.presetIds ?? []), ...clean.presetIds])],
-      sequenceIds: [...new Set([...(marker.cue.sequenceIds ?? []), ...clean.sequenceIds])]
+      sequenceIds: [...new Set([...(marker.cue.sequenceIds ?? []), ...clean.sequenceIds])],
+      effectIds: [...new Set([...(marker.cue.effectIds ?? []), ...clean.effectIds])]
     }
     return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.map((m) => m.id === markerId ? { ...m, cue } : m) } : item) })
   }),
@@ -3593,12 +3606,25 @@ const actions: ShowState = {
       // would keep its name, light up, and drive nothing. Strip the id
       // from every Live button; migrateShow heals shows already broken.
       // deleteEffectAndKeepValues funnels through here, so it is covered.
+      // And from every inline cue that holds it (Jake, 2 Dec 2026 —
+      // Timeline/Cue v2: a cue can hold effects, so deleting an effect
+      // strips it from every cue that references it — buttons, cuelist
+      // steps and timeline markers alike), mirroring the button rule.
       const strip = (ids?: string[]) => (ids ?? []).filter((item) => item !== id)
+      const stripCue = (cue: CueDef) => ({ ...cue, effectIds: strip(cue.effectIds) })
       const livePages = (s.show?.livePages ?? []).map((page) => ({
         ...page,
-        controls: page.controls.map((control) => ({ ...control, effectIds: strip(control.effectIds) }))
+        controls: page.controls.map((control) => ({ ...control, effectIds: strip(control.effectIds), cue: control.cue ? stripCue(control.cue) : control.cue }))
       }))
-      return persistState(s, { effects, livePages }, { effects })
+      const cueLists = s.cueLists.map((list) => ({
+        ...list,
+        steps: list.steps.map((step) => ({ ...step, cue: stripCue(step.cue) }))
+      }))
+      const timelines = (s.show?.timelines ?? []).map((song) => ({
+        ...song,
+        markers: song.markers.map((marker) => ({ ...marker, cue: stripCue(marker.cue) }))
+      }))
+      return persistState(s, { effects, livePages, cueLists, timelines }, { effects, cueLists })
     })
   },
 

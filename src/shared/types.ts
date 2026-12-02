@@ -95,6 +95,16 @@ export interface CueDef {
   presetIds?: string[]
   /** Sequences that run while this cue is active. */
   sequenceIds?: string[]
+  /** Effects that start while this cue is active (Jake, 2 Dec 2026 —
+   *  Timeline/Cue v2: effects as cue contents — a cue can hold an
+   *  effect as well as still values, e.g. a strobing dimmer effect
+   *  plus a static red colour. References to project-level effects by
+   *  id; firing the cue starts them, deactivating it stops them, and
+   *  deleting an effect strips it from every cue. Inside the cue the
+   *  effect owns the channels it animates — the cue's static values
+   *  for those channels are ignored (see lib/effectOwnership).
+   *  Absent = no effects. */
+  effectIds?: string[]
   /** Ad-hoc properties — the cue's own values (LightKey's "Ad hoc
    *  properties" item, Guide ch.11 p.201): fixture properties with no
    *  preset, or properties the operator set on the cue itself. Applied

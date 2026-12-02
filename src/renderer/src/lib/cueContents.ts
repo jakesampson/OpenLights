@@ -1,7 +1,7 @@
 import type { CueDef, LiveControl } from '@shared/types'
 
 export type CueContentsCommand =
-  | { type: 'add-preset' | 'remove-preset' | 'add-sequence' | 'remove-sequence'; id: string }
+  | { type: 'add-preset' | 'remove-preset' | 'add-sequence' | 'remove-sequence' | 'add-effect' | 'remove-effect'; id: string }
   | { type: 'set-ad-hoc'; fixtureId: string; property: string; value: number }
   | { type: 'remove-ad-hoc'; fixtureId: string; property?: string }
   | { type: 'clear-ad-hoc' }
@@ -11,6 +11,7 @@ const changeId = (items: string[], id: string, add: boolean) => add ? [...new Se
 export function applyCueContents(control: LiveControl, command: CueContentsCommand): LiveControl {
   if (command.type === 'add-preset' || command.type === 'remove-preset') return { ...control, presetIds: changeId(control.presetIds ?? [], command.id, command.type === 'add-preset') }
   if (command.type === 'add-sequence' || command.type === 'remove-sequence') return { ...control, sequenceIds: changeId(control.sequenceIds ?? [], command.id, command.type === 'add-sequence') }
+  if (command.type === 'add-effect' || command.type === 'remove-effect') return { ...control, effectIds: changeId(control.effectIds ?? [], command.id, command.type === 'add-effect') }
   if (command.type === 'clear-ad-hoc') return { ...control, adHocValues: {} }
   if (command.type !== 'set-ad-hoc' && command.type !== 'remove-ad-hoc') return control
   const adHocValues = structuredClone(control.adHocValues ?? {})
@@ -36,6 +37,10 @@ export function applyCueContents(control: LiveControl, command: CueContentsComma
 export function applyCueDefContents(cue: CueDef, command: CueContentsCommand): CueDef {
   if (command.type === 'add-preset' || command.type === 'remove-preset') return { ...cue, presetIds: changeId(cue.presetIds ?? [], command.id, command.type === 'add-preset') }
   if (command.type === 'add-sequence' || command.type === 'remove-sequence') return { ...cue, sequenceIds: changeId(cue.sequenceIds ?? [], command.id, command.type === 'add-sequence') }
+  // Effects join or leave the cue the same way (Jake, 2 Dec 2026 —
+  // Timeline/Cue v2: a cue can hold effects — firing the cue starts
+  // them, deactivating it stops them).
+  if (command.type === 'add-effect' || command.type === 'remove-effect') return { ...cue, effectIds: changeId(cue.effectIds ?? [], command.id, command.type === 'add-effect') }
   if (command.type === 'clear-ad-hoc') return { ...cue, fixtureValues: {} }
   if (command.type !== 'set-ad-hoc' && command.type !== 'remove-ad-hoc') return cue
   const fixtureValues = structuredClone(cue.fixtureValues ?? {})

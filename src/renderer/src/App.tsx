@@ -33,12 +33,12 @@ import { adaptiveBackgroundHue } from './lib/adaptiveBackground'
 import { liveFadeMs, liveOutputLevels } from './lib/liveFrames'
 import { isFaderControl, isLatchingControl } from './lib/liveControlBehavior'
 import { faderControlsValue, splitFaderValues } from './lib/liveFaderControls'
-import { activeCueSequenceIds, activeLiveEffectIds } from './lib/liveDrops'
+import { activeCueEffectIds, activeCueSequenceIds, activeLiveEffectIds } from './lib/liveDrops'
 import { orderedLiveControls } from './lib/cuePriority'
 import { configureAmbienceFixtures } from './lib/ndiAmbience'
 import { ensureNdiSession, getNdiSessionState, initNdiSession, setSessionActive, useNdiSession } from './lib/ndiSession'
 import { findNdiScreen } from '@shared/ndiAmbience'
-import { activeOwnedEffects } from './lib/effectOwnership'
+import { activeOwnedEffects, cueEffectOwnedChannels } from './lib/effectOwnership'
 import { dimmerEffectOwnedChannels, liveBaseValues, stripOwnedDimmerChannels } from './lib/effectDimmerOwnership'
 import { ContextMenu } from './components/ContextMenu'
 import { OverridesField } from './components/OverridesField'
@@ -453,9 +453,16 @@ export default function App() {
   // on, an owned effect only while its owner is active. Computed once
   // here so the output loop and the dimmer-ownership strip below agree
   // on exactly which effects are running.
+  // A cue's effects join the same set (Jake, 2 Dec 2026 —
+  // Timeline/Cue v2: firing a cue starts its effects): the effects a
+  // lit button's inline cue holds, plus the active cue's effects —
+  // the active cue covers cuelist steps and timeline markers, which
+  // light no button. Deduplicated, so an effect shared by two active
+  // cues keeps running while either holder is active and stops only
+  // when the last one deactivates.
   const runtimeEffects = useMemo(
-    () => activeOwnedEffects(effects, { presets: activePresetIds, sequences: activeSequenceIds, cues: activeLiveValues, liveEffects: activeLiveEffectIds(show?.livePages, activeLiveValues) }),
-    [effects, activePresetIds, activeSequenceIds, activeLiveValues, show?.livePages]
+    () => activeOwnedEffects(effects, { presets: activePresetIds, sequences: activeSequenceIds, cues: activeLiveValues, liveEffects: [...activeLiveEffectIds(show?.livePages, activeLiveValues), ...activeCueEffectIds(show?.livePages, activeLiveValues), ...(resolveActiveCue({ show, cueLists, activeCueRef })?.effectIds ?? [])] }),
+    [effects, activePresetIds, activeSequenceIds, activeLiveValues, show?.livePages, show, cueLists, activeCueRef]
   )
   // The LED channels a running Dimmer effect owns on virtual-dimmer
   // fixtures (Jake, 28 Nov 2026 — the layering blank): the preset/live/
@@ -554,19 +561,32 @@ export default function App() {
       // scale on a fader's intensity: it used to be scaled once by
       // liveIntensityLevels (via withEffectiveIntensity) and again by
       // scaledMaster, so 50% came out at ~25%.
-      const emit = (id: string, name: string, values: FixtureValuePatch) => {
+      const emit = (id: string, name: string, values: FixtureValuePatch, strip?: Set<number>) => {
+        const stripPatch = (patch: Record<number, number>) => {
+          if (!strip || !strip.size) return patch
+          const next = { ...patch }
+          for (const channel of strip) delete next[channel]
+          return next
+        }
         if (!isFaderControl(control)) {
-          Object.assign(patch, computeCueChannels(show?.fixtures ?? [], { id, name, fadeMs: 0, fixtureValues: withEffectiveIntensity(values, levels) }, master * level / 255))
+          Object.assign(patch, stripPatch(computeCueChannels(show?.fixtures ?? [], { id, name, fadeMs: 0, fixtureValues: withEffectiveIntensity(values, levels) }, master * level / 255)))
           return
         }
         const { scaled, full } = splitFaderValues(values, faderControlsValue(control), level)
-        Object.assign(patch, computeCueChannels(show?.fixtures ?? [], { id, name, fadeMs: 0, fixtureValues: scaled }, master))
-        Object.assign(patch, computeCueChannels(show?.fixtures ?? [], { id, name, fadeMs: 0, fixtureValues: withEffectiveIntensity(full, levels) }, master))
+        Object.assign(patch, stripPatch(computeCueChannels(show?.fixtures ?? [], { id, name, fadeMs: 0, fixtureValues: scaled }, master)))
+        Object.assign(patch, stripPatch(computeCueChannels(show?.fixtures ?? [], { id, name, fadeMs: 0, fixtureValues: withEffectiveIntensity(full, levels) }, master)))
       }
       const cue = control.cue
       if (cue && !cue.blackout) {
         const resolved = resolveCue(cue, presets, show?.fixtures ?? [])
-        emit(resolved.id, resolved.name, resolved.fixtureValues)
+        // Inside one cue an effect owns the channels it animates
+        // (Jake, 2 Dec 2026 — Timeline/Cue v2): the cue's static
+        // values for those channels are ignored here, so the effect
+        // wins on them — a strobing dimmer effect plus a static red
+        // colour strobes the dimmer while the red stays steady. The
+        // strip uses the same runtime effect list the output loop
+        // runs, so it can never disagree about what is running.
+        emit(resolved.id, resolved.name, resolved.fixtureValues, cueEffectOwnedChannels(cue, runtimeEffects, show?.fixtures ?? []))
       }
       for (const id of control.presetIds ?? []) {
         const preset = presets.find((item) => item.id === id)
@@ -602,7 +622,7 @@ export default function App() {
     // effect layer and blank the rig. The effect layer already carries
     // the button's colour from the base look.
     configureLiveOutput(stripOwnedDimmerChannels(patch, ownedDimmerChannels), changed || liveChanged ? pageFade : 0)
-  }, [show?.livePages, show?.fixtures, presets, activeLiveValues, liveActivationOrder, activeLivePageId, master, effectiveLevels, ownedDimmerChannels])
+  }, [show?.livePages, show?.fixtures, presets, activeLiveValues, liveActivationOrder, activeLivePageId, master, effectiveLevels, ownedDimmerChannels, runtimeEffects])
 
   useEffect(() => {
     // Same ownership strip as the preset/live patches (Jake, 28 Nov
@@ -832,19 +852,42 @@ export default function App() {
     const state = useShowStore.getState()
     state.updateProject({ layout: { preview: true, palette: true, inspector: true, shortcuts: true, ...state.show?.layout, [panel]: value } })
   }
+  // Timeline dead-space fix (Jake, 2 Dec 2026 — screenshot after pulling
+  // v1): the strip used to sit BELOW the main grid with a right margin,
+  // so the palette column ended at the main row and the space right of
+  // the strip was dead. The strip now lives IN the main grid as its
+  // second row, first column, and the palette (+ its divider) spans both
+  // rows — the palette stretches down alongside the strip, and there is
+  // no dead space. Hiding the timeline drops the spans and the second
+  // row, returning exactly the pre-timeline arrangement.
+  const previewVisible = show?.layout?.preview !== false
+  const paletteVisible = show?.layout?.palette !== false
+  // Whether the strip takes space: mounted and shown — not in the setup
+  // wizard, and not hidden from the Panels menu.
+  const timelineTakesSpace = !setupWizardStep && show?.layout?.timeline !== false
+  const twoColumnMain = previewVisible && paletteVisible
+  // The palette spans both rows only in the two-column layout; in a
+  // single column the strip sits below it instead (same as v1).
+  const paletteSpansStrip = timelineTakesSpace && twoColumnMain
   // The Design workspace (Preview + side panel + bottom panel) renders
   // either under the header in the normal flow, or inside the setup wizard
   // modal for its preview / groups / directions steps — one JSX tree, used
   // in exactly one place at a time.
   const designWorkspace = (<>
-      {/* Main row */}
-      <div className="main-grid" style={{ display: show?.layout?.preview === false && show?.layout?.palette === false ? 'none' : undefined, gridTemplateColumns: show?.layout?.preview === false || show?.layout?.palette === false ? '1fr' : `minmax(0, 1fr) 6px ${panelSizes.paletteWidth}px` }}>
-        {show?.layout?.preview !== false && <div className="preview-stack relative"><StagePreview designMode={tab === 'Design'} />{editingEffectId && tab === 'Design' && <div ref={setMovementChartHost} className="pointer-events-none absolute inset-0 z-30" data-testid="movement-chart-host" />}{blind && <div role="status" className="absolute left-3 top-3 z-40 rounded bg-amber-400 px-2 py-1 text-xs font-bold text-black">BLIND · preview only</div>}{freeze && <div role="status" className="absolute right-3 top-3 z-40 rounded bg-sky-400 px-2 py-1 text-xs font-bold text-black">FROZEN · output held</div>}{previewEditing && <FixtureStorageTray />}</div>}
+      {/* Main row + timeline strip (Jake, 2 Dec 2026): the strip is the
+          grid's second row, first column — the main column only, up to
+          the preset palette — and the palette spans both rows, so it
+          stretches down alongside the strip instead of leaving dead
+          space to the strip's right. */}
+      <div className="main-grid" style={{ display: !previewVisible && !paletteVisible && !timelineTakesSpace ? 'none' : undefined, gridTemplateColumns: twoColumnMain ? `minmax(0, 1fr) 6px ${panelSizes.paletteWidth}px` : '1fr', gridTemplateRows: timelineTakesSpace && (previewVisible || paletteVisible) ? 'minmax(0, 1fr) auto' : undefined }}>
+        {previewVisible && <div className="preview-stack relative" style={{ gridColumn: 1, gridRow: 1 }}><StagePreview designMode={tab === 'Design'} />{editingEffectId && tab === 'Design' && <div ref={setMovementChartHost} className="pointer-events-none absolute inset-0 z-30" data-testid="movement-chart-host" />}{blind && <div role="status" className="absolute left-3 top-3 z-40 rounded bg-amber-400 px-2 py-1 text-xs font-bold text-black">BLIND · preview only</div>}{freeze && <div role="status" className="absolute right-3 top-3 z-40 rounded bg-sky-400 px-2 py-1 text-xs font-bold text-black">FROZEN · output held</div>}{previewEditing && <FixtureStorageTray />}</div>}
 
         {/* Draggable divider (Jake, 27 Nov 2026): Preview | Preset
             Palette. Dragging left widens the palette, dragging right
-            narrows it; hidden when either panel is hidden. */}
-        {show?.layout?.preview !== false && show?.layout?.palette !== false && <PanelDivider orientation="vertical" label="Resize preset palette" onDrag={(dx) => resizePanelBy('paletteWidth', -dx)} />}
+            narrows it; hidden when either panel is hidden. It spans
+            both rows while the strip is shown, so the drag target stays
+            full-height alongside the palette. */}
+        {twoColumnMain && <PanelDivider orientation="vertical" label="Resize preset palette" onDrag={(dx) => resizePanelBy('paletteWidth', -dx)} style={paletteSpansStrip ? { gridRow: '1 / span 2' } : undefined} />}
 
         {/* In Preview edit mode the side panel becomes the Preview
             Inspector (LightKey Guide p.53: "On the right of the window is
@@ -866,7 +909,7 @@ export default function App() {
           if ((event.target as Element).closest('[data-palette-row], [role="menu"]')) return
           event.preventDefault()
           window.dispatchEvent(new CustomEvent('openlights-preset-palette-context', { detail: { x: event.clientX, y: event.clientY } }))
-        }} style={{ display: show?.layout?.palette === false ? 'none' : undefined }}>
+        }} style={{ display: paletteVisible ? undefined : 'none', gridColumn: twoColumnMain ? 3 : 1, gridRow: paletteSpansStrip ? '1 / span 2' : 1 }}>
           {previewEditing ? <PreviewEditPanel /> : (<>
             <div className="flex items-center justify-between px-2 py-1">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-dim">
@@ -876,22 +919,19 @@ export default function App() {
             <GroupsPresetsPanel />
           </>)}
         </div>
-      </div>
 
-      {/* Timeline strip (Jake, 2 Dec 2026): the only addition — a
-          horizontal panel above Design and below Preview, spanning the
-          main column only (up to the preset palette). It sits between
-          the main grid and the divider over the bottom panel, so no
-          existing UI moves. Hidden during the setup wizard; hidden via
-          display:none from the Panels menu (stays mounted, keeps
-          playing, like the other panels). The right margin matches the
-          palette column + its divider when both Preview and palette
-          are visible — exactly the main grid's two-column layout. */}
-      {!setupWizardStep && (
-        <div style={{ display: show?.layout?.timeline === false ? 'none' : undefined, marginRight: show?.layout?.preview !== false && show?.layout?.palette !== false ? panelSizes.paletteWidth + 6 : undefined }}>
-          <TimelineStrip />
-        </div>
-      )}
+        {/* Timeline strip (Jake, 2 Dec 2026): the only addition — a
+            horizontal panel above Design and below Preview, spanning the
+            main column only. Hidden during the setup wizard; hidden via
+            display:none from the Panels menu (stays mounted, keeps
+            playing, like the other panels). With both Preview and
+            palette hidden it takes the grid's only row, full width. */}
+        {!setupWizardStep && (
+          <div style={{ display: show?.layout?.timeline === false ? 'none' : undefined, gridColumn: 1, gridRow: !previewVisible && !paletteVisible ? 1 : 2 }}>
+            <TimelineStrip />
+          </div>
+        )}
+      </div>
 
       {/* Draggable divider (Jake, 27 Nov 2026): main row over the
           Live/Design bottom panel. Dragging up grows the bottom panel,

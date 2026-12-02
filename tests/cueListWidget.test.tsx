@@ -165,7 +165,7 @@ describe('cuelist widget (LightKey walkthrough)', () => {
     const panel = inspectorEl()
     expect(panel.textContent).toContain('001 New Cue')
     expect(panel.textContent).toContain('Empty Cue')
-    expect(panel.textContent).toContain('Drag presets and sequences here')
+    expect(panel.textContent).toContain('Drag presets, sequences and effects here')
     expect(panel.textContent).toContain('Hold Time')
     // Timing values live in inputs, so they are not in textContent.
     expect((panel.querySelector('[aria-label="Hold Time"]') as HTMLInputElement).value).toBe('')

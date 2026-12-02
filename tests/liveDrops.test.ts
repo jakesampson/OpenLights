@@ -233,8 +233,7 @@ describe('dropping an effect on a page (Jake, 26 Nov 2026)', () => {
     const control = page.controls[2]
     expect(control).toMatchObject({ name: 'K.I.T.T.', type: 'push', presetIds: [], sequenceIds: [], effectIds: ['kitt'] })
     expect(control.timing).toEqual({ fadeInMs: 500, fadeOutMs: 500, delayMs: 0, curve: 'linear' })
-    // An effect button is standalone — a cue cannot hold effects, so
-    // no cue is minted for it.
+    // An effect button is standalone — no cue is minted for it.
     expect(control.cue).toBeUndefined()
     expect(refs).toEqual([{ type: 'cue', id: control.id }])
   })
@@ -252,9 +251,11 @@ describe('dropping an effect on a page (Jake, 26 Nov 2026)', () => {
     expect(refs).toHaveLength(2)
   })
 
-  it('does nothing when an effect is dropped onto a cue button', () => {
+  it('adds the effect to a standalone button when dropped onto it (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue can hold effects, and a standalone button takes the drop into its own lists)', () => {
     const page = makePage()
-    expect(applyLiveDrop(page, effectPayload(), { kind: 'cue', cueId: 'c1' }, makeId).page).toBe(page)
+    const { page: next } = applyLiveDrop(page, effectPayload(), { kind: 'cue', cueId: 'c1' }, makeId)
+    expect(next.controls[0].effectIds).toEqual(['kitt'])
+    expect(next.controls[0].presetIds).toEqual(['p-old'])
   })
 })
 

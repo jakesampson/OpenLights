@@ -14,12 +14,16 @@ export function PanelDivider({
   orientation,
   label,
   onDrag,
-  onDragEnd
+  onDragEnd,
+  style
 }: {
   orientation: 'vertical' | 'horizontal'
   label: string
   onDrag: (deltaPx: number) => void
   onDragEnd?: () => void
+  /** Grid placement when the divider is a grid item (the palette
+   *  divider spans both main-grid rows alongside the timeline strip). */
+  style?: React.CSSProperties
 }) {
   const drag = useRef<{ start: number } | null>(null)
   const horizontal = orientation === 'horizontal'
@@ -28,6 +32,7 @@ export function PanelDivider({
     aria-orientation={orientation}
     aria-label={label}
     tabIndex={0}
+    style={style}
     className={`panel-divider panel-divider-${orientation}`}
     onPointerDown={(event) => {
       if (event.button !== 0) return

@@ -30,7 +30,7 @@ import type { CueDef, LiveControl, TimelineMarkerDef, TimelineSongDef } from '@s
 const WAVEFORM_BUCKETS = 800
 const NEAR_MARKER_PX = 8
 
-function cueSummary(cue: CueDef, presets: { id: string; name: string }[], sequences: { id: string; name: string }[]): string {
+function cueSummary(cue: CueDef, presets: { id: string; name: string }[], sequences: { id: string; name: string }[], effects: { id: string; name: string }[] = []): string {
   const parts: string[] = []
   for (const id of cue.presetIds ?? []) {
     const preset = presets.find((p) => p.id === id)
@@ -39,6 +39,12 @@ function cueSummary(cue: CueDef, presets: { id: string; name: string }[], sequen
   for (const id of cue.sequenceIds ?? []) {
     const sequence = sequences.find((s) => s.id === id)
     if (sequence) parts.push(sequence.name)
+  }
+  // A marker's effects (Jake, 2 Dec 2026 — Timeline/Cue v2): named
+  // in the detail line with the rest of the cue's contents.
+  for (const id of cue.effectIds ?? []) {
+    const effect = effects.find((e) => e.id === id)
+    if (effect) parts.push(effect.name)
   }
   const adHocCount = Object.keys(cue.fixtureValues ?? {}).length
   if (adHocCount) parts.push(`${adHocCount} fixture${adHocCount === 1 ? '' : 's'} ad-hoc`)
@@ -53,6 +59,7 @@ function markerColor(marker: TimelineMarkerDef, presets: Parameters<typeof liveC
 export function TimelineStrip() {
   const show = useShowStore((s) => s.show)
   const presets = useShowStore((s) => s.presets)
+  const effects = useShowStore((s) => s.effects)
   const songs = show?.timelines ?? []
   const timelineMode = useShowStore((s) => s.timelineMode)
   const setTimelineMode = useShowStore((s) => s.setTimelineMode)
@@ -676,7 +683,7 @@ export function TimelineStrip() {
             {selectedMarker ? (
               <>
                 <span className="min-w-0 flex-1 truncate">
-                  <b className="text-text">{selectedMarker.cue.name}</b> at {formatTimelineTime(selectedMarker.timeSec)} — {cueSummary(selectedMarker.cue, presets, show?.sequences ?? [])} · fade {(selectedMarker.cue.fadeMs / 1000).toFixed(1)}s
+                  <b className="text-text">{selectedMarker.cue.name}</b> at {formatTimelineTime(selectedMarker.timeSec)} — {cueSummary(selectedMarker.cue, presets, show?.sequences ?? [], effects)} · fade {(selectedMarker.cue.fadeMs / 1000).toFixed(1)}s
                   {activeTimelineMarker?.id === selectedMarker.id ? ' · now playing' : ''}
                 </span>
                 <button type="button" aria-label={`Delete marker ${selectedMarker.cue.name}`} title="Delete marker" onClick={deleteSelectedMarker} className="rounded px-1.5 text-dim hover:bg-panel hover:text-text">×</button>

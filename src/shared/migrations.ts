@@ -441,6 +441,34 @@ export function migrateShow(raw: unknown, extraLibraryProfiles: FixtureProfile[]
       if (step.cue) step.cue = { ...cue, fans: Array.isArray(cue.fans) ? cue.fans : [] }
     }
   }
+  // A cue's effect references heal like the button's own (Jake, 2 Dec
+  // 2026 — Timeline/Cue v2): an effect deleted from the project must
+  // not leave a dangling id in a button's, step's or marker's cue —
+  // the runtime would look it up and find nothing. ids that are not
+  // project effects are dropped; a non-array is reset to empty.
+  const effectIds = new Set((doc.effects as unknown[]).map((raw) => record(raw).id).filter((id): id is string => typeof id === 'string'))
+  const healCueEffects = (cue: Document) => { cue.effectIds = (Array.isArray(cue.effectIds) ? cue.effectIds : []).filter((id): id is string => typeof id === 'string' && effectIds.has(id)) }
+  for (const rawPage of doc.livePages as unknown[]) {
+    const controls = record(rawPage).controls
+    for (const rawControl of Array.isArray(controls) ? controls : []) {
+      const control = record(rawControl)
+      if (control.cue) healCueEffects(record(control.cue))
+    }
+  }
+  for (const rawList of doc.cueLists as unknown[]) {
+    const steps = record(rawList).steps
+    for (const rawStep of Array.isArray(steps) ? steps : []) {
+      const step = record(rawStep)
+      if (step.cue) healCueEffects(record(step.cue))
+    }
+  }
+  for (const rawSong of doc.timelines as unknown[]) {
+    const markers = record(rawSong).markers
+    for (const rawMarker of Array.isArray(markers) ? markers : []) {
+      const marker = record(rawMarker)
+      if (marker.cue) healCueEffects(record(marker.cue))
+    }
+  }
   doc.midiMappings = (doc.midiMappings as unknown[]).map((raw) => {
     const mapping = record(raw)
     return { ...mapping, trigger: mapping.trigger ?? (mapping.targetType === 'master' && mapping.midiType === 'cc' ? 'value' : 'press') }

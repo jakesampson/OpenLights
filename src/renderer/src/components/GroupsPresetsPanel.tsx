@@ -997,12 +997,13 @@ export function GroupsPresetsPanel() {
                   // the Live drop. Click behaviour is untouched.
                   if (!payload) return
                   event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop(payload))
-                  // Effects alone cannot be cue contents, so an
-                  // effects-only drag sets no timeline payload — the
-                  // timeline strip drops nothing for it. A multi-select
-                  // that also holds presets or sequences does carry.
+                  // The timeline strip takes the same payload — an
+                  // effects-only drag makes a marker whose cue holds the
+                  // effect (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue
+                  // can hold effects). A multi-select that also holds
+                  // presets or sequences carries them too.
                   const timelinePayload = timelinePayloadFor(item)
-                  if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length)) {
+                  if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length || timelinePayload.effectIds.length)) {
                     event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop(timelinePayload))
                   }
                 }}

@@ -629,6 +629,12 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
         const sequence = show?.sequences?.find((s) => s.id === id)
         if (sequence) rows.push({ key: `cue:sequence:${id}`, kind: 'sequence', id, name: sequence.name, source: 'cue', values: sequenceContentsValues(id) })
       }
+      // A cue's effects (Jake, 2 Dec 2026 — Timeline/Cue v2): listed
+      // with the rest of the cue's contents, and removable like them.
+      for (const id of cue.effectIds ?? []) {
+        const effect = effects.find((e) => e.id === id)
+        if (effect) rows.push({ key: `cue:effect:${id}`, kind: 'effect', id, name: effect.name, source: 'cue', values: {} })
+      }
       if (Object.keys(cue.fixtureValues ?? {}).length) rows.push({ key: 'cue:ad-hoc', kind: 'ad-hoc', id: `cue:${cue.id}`, name: 'Ad hoc properties', source: 'cue', values: cue.fixtureValues ?? {} })
     }
     for (const id of control.presetIds ?? []) {
@@ -672,7 +678,8 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
       if (row.source === 'cue' && control.cue) editCueDefContents(control.cue.id, { type: 'clear-ad-hoc' })
       else editCueContents(control.id, { type: 'clear-ad-hoc' })
     } else if (row.kind === 'effect') {
-      patchControl(control.id, { effectIds: (control.effectIds ?? []).filter((id) => id !== row.id) })
+      if (row.source === 'cue' && control.cue) editCueDefContents(control.cue.id, { type: 'remove-effect', id: row.id })
+      else patchControl(control.id, { effectIds: (control.effectIds ?? []).filter((id) => id !== row.id) })
     } else if (row.source === 'cue' && control.cue) {
       editCueDefContents(control.cue.id, { type: row.kind === 'preset' ? 'remove-preset' : 'remove-sequence', id: row.id })
     } else {
@@ -685,14 +692,11 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     const payload = readDrop(event)
     if (!payload) return
     event.preventDefault(); event.stopPropagation()
-    // Presets / sequences join the cue when the button carries one (the
-    // store routes a 'cue' drop to the cue), else the button's own lists.
-    // Effects cannot join a cue — on a standalone button they join its
-    // effect list instead, so they are stripped from the drop payload.
-    if (payload.effectIds.length && !control.cue) {
-      patchControl(control.id, { effectIds: [...new Set([...(control.effectIds ?? []), ...payload.effectIds])] })
-    }
-    dropOnLivePage({ ...payload, effectIds: [] }, { kind: 'cue', cueId: control.id })
+    // The drop joins the cue when the button carries one (the store
+    // routes a 'cue' drop to the cue), else the button's own lists —
+    // effects included (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue can
+    // hold effects, so an effect dropped on a cue button joins it).
+    dropOnLivePage(payload, { kind: 'cue', cueId: control.id })
   }
   useEffect(() => {
     if (!contentsMenu) return
@@ -715,7 +719,7 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
   // id, so the per-row × removes that whole preset from the cue (the
   // reference model has no per-property removal — a preset is one
   // ingredient).
-  type StepContentRow = { key: string; kind: 'group' | 'dimmer' | 'colour' | 'preset' | 'sequence' | 'ad-hoc'; label: string; presetId?: string; sequenceId?: string }
+  type StepContentRow = { key: string; kind: 'group' | 'dimmer' | 'colour' | 'preset' | 'sequence' | 'effect' | 'ad-hoc'; label: string; presetId?: string; sequenceId?: string; effectId?: string }
   const stepContentsRows = (cue: CueDef): StepContentRow[] => {
     const rows: StepContentRow[] = []
     const fixtures = show?.fixtures ?? []
@@ -736,6 +740,12 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
       const sequence = show?.sequences?.find((s) => s.id === sequenceId)
       if (sequence) rows.push({ key: `sequence:${sequenceId}`, kind: 'sequence', label: sequence.name, sequenceId })
     }
+    // A step's effects (Jake, 2 Dec 2026 — Timeline/Cue v2): listed
+    // with the rest of the step's contents, and removable like them.
+    for (const effectId of cue.effectIds ?? []) {
+      const effect = effects.find((e) => e.id === effectId)
+      if (effect) rows.push({ key: `effect:${effectId}`, kind: 'effect', label: effect.name, effectId })
+    }
     if (Object.keys(cue.fixtureValues ?? {}).length) rows.push({ key: 'ad-hoc', kind: 'ad-hoc', label: 'Ad hoc properties' })
     return rows
   }
@@ -743,6 +753,7 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     if (row.kind === 'ad-hoc') editCueDefContents(cueId, { type: 'clear-ad-hoc' })
     else if (row.presetId) editCueDefContents(cueId, { type: 'remove-preset', id: row.presetId })
     else if (row.sequenceId) editCueDefContents(cueId, { type: 'remove-sequence', id: row.sequenceId })
+    else if (row.effectId) editCueDefContents(cueId, { type: 'remove-effect', id: row.effectId })
   }
 
   // Dragging presets / sequences into a cue step's contents (Jake's
@@ -760,7 +771,10 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     const payload = readDrop(event)
     if (!payload) return
     event.preventDefault(); event.stopPropagation()
-    dropOnLivePage({ ...payload, effectIds: [] }, { kind: 'cue', cueId })
+    // Effects join the step's cue too (Jake, 2 Dec 2026 —
+    // Timeline/Cue v2: a cue can hold effects); only Ambience is
+    // still refused, by the store.
+    dropOnLivePage(payload, { kind: 'cue', cueId })
   }
 
   const beginResize = (event: React.PointerEvent, ref: PageObjectRef, x: number, y: number, width: number, height: number, handle: ResizeHandle) => {
@@ -1895,16 +1909,18 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                 const rows = stepContentsRows(inspectorStepCue)
                 if (!rows.length) return <div className="py-2 text-center">
                   <p className="font-semibold">Empty Cue</p>
-                  <p className="text-dim">Drag presets and sequences here</p>
+                  <p className="text-dim">Drag presets, sequences and effects here</p>
                 </div>
                 return rows.map((row) => {
                   if (row.kind === 'group') return <p key={row.key} className="px-1 py-0.5 text-dim">{row.label}</p>
-                  const icon = row.kind === 'dimmer' ? '☀' : row.kind === 'colour' ? '●' : row.kind === 'sequence' ? '↻' : row.kind === 'ad-hoc' ? '✎' : '✛'
+                  const icon = row.kind === 'dimmer' ? '☀' : row.kind === 'colour' ? '●' : row.kind === 'sequence' ? '↻' : row.kind === 'effect' ? '∿' : row.kind === 'ad-hoc' ? '✎' : '✛'
                   const contentRow: ContentRow = row.kind === 'ad-hoc'
                     ? { key: `step:ad-hoc`, kind: 'ad-hoc', id: `cue:${inspectorStepCue.id}`, name: 'Ad hoc properties', source: 'cue', values: inspectorStepCue.fixtureValues ?? {} }
                     : row.presetId
                       ? { key: `step:preset:${row.presetId}`, kind: 'preset', id: row.presetId, name: presets.find((p) => p.id === row.presetId)?.name ?? row.label, source: 'cue', values: presets.find((p) => p.id === row.presetId)?.fixtureValues ?? {} }
-                      : { key: `step:sequence:${row.sequenceId}`, kind: 'sequence', id: row.sequenceId!, name: row.label, source: 'cue', values: sequenceContentsValues(row.sequenceId!) }
+                      : row.effectId
+                        ? { key: `step:effect:${row.effectId}`, kind: 'effect', id: row.effectId, name: row.label, source: 'cue', values: {} }
+                        : { key: `step:sequence:${row.sequenceId}`, kind: 'sequence', id: row.sequenceId!, name: row.label, source: 'cue', values: sequenceContentsValues(row.sequenceId!) }
                   const dotColor = row.kind === 'colour' && row.presetId ? (() => {
                     const values = resolveCueValues({ ...inspectorStepCue, presetIds: [row.presetId], sequenceIds: [], fixtureValues: {} }, presets, show?.fixtures ?? [])
                     const patch = Object.values(values).find((p) => (p.red ?? p.green ?? p.blue ?? 0) !== 0)

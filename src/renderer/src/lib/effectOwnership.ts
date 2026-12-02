@@ -1,4 +1,6 @@
-import type { EffectDef } from '@shared/types'
+import { fixtureChannelMap } from '@shared/fixtureProfiles'
+import type { CueDef, EffectDef, FixtureDef } from '@shared/types'
+import { isDimmerAttribute } from './automationRuntime'
 
 /**
  * Which effects the output loop runs. An effect with no owner is global
@@ -24,4 +26,106 @@ export function activeOwnedEffects(effects: EffectDef[], active: { presets: stri
     if (effect.owner.type === 'sequence') return active.sequences.includes(effect.owner.id) ? [effect] : []
     return (active.cues[effect.owner.id] ?? 0) > 0 ? [effect] : []
   })
+}
+
+/** Colour attributes a colour effect writes (patternRuntime's
+ *  writeColor): RGB, or CMY on a CMY fixture — never white / amber /
+ *  UV / lime, so a static white in the same cue is not the effect's to
+ *  own and stays. Beam variants (red2, "red 2") match by base name. */
+const COLOUR_BASES = ['red', 'green', 'blue', 'cyan', 'magenta', 'yellow'] as const
+
+const normAttr = (attr: string): string => attr.trim().toLowerCase().replace(/\s+/g, '')
+
+/** Does this channel-map key name the base attribute, or one of its
+ *  numbered beam variants (red, red2, "red 2")? */
+function matchesBase(key: string, base: string): boolean {
+  const n = normAttr(key)
+  return n === base || (n.startsWith(base) && /^\d+$/.test(n.slice(base.length)))
+}
+
+/**
+ * What an effect animates, as channel-map attribute names — or the
+ * sentinels 'colour' (the RGB/CMY family) and 'dimmer' (the intensity
+ * channel, or the LED channels on a virtual-dimmer fixture).
+ *
+ * Movement effects animate pan + tilt together (one path); curve
+ * effects animate their components — hue / saturation / brightness
+ * are the colour family, pan / tilt the position ones; pattern
+ * effects animate their attribute ('color' = colour, 'intensity' =
+ * dimmer); the legacy oscillator animates its single attribute.
+ */
+export function effectOwnedAttributes(effect: EffectDef): string[] {
+  if (effect.kind === 'movement') return ['pan', 'tilt']
+  if (effect.kind === 'curve' && effect.curveComponents?.length) {
+    const attrs = new Set<string>()
+    for (const component of effect.curveComponents) {
+      const name = component.component.trim().toLowerCase()
+      if (name === 'hue' || name === 'saturation' || name === 'brightness' || name === 'color') attrs.add('colour')
+      else attrs.add(name)
+    }
+    return [...attrs]
+  }
+  const attribute = (effect.attribute ?? '').trim().toLowerCase()
+  if (attribute === 'color') return ['colour']
+  if (attribute === 'intensity') return ['dimmer']
+  return attribute ? [attribute] : []
+}
+
+/**
+ * The DMX channels an effect writes on these fixtures: the channels
+ * its owned attributes resolve to in each fixture's channel map.
+ * A dimmer effect on a virtual-dimmer fixture (no intensity channel)
+ * writes the LED channels instead — the same set
+ * writeVirtualDimmer scales — so those are the owned ones there.
+ */
+export function effectOwnedChannels(effect: EffectDef, fixtures: FixtureDef[]): Set<number> {
+  const channels = new Set<number>()
+  const owned = effectOwnedAttributes(effect)
+  if (!owned.length) return channels
+  const byId = new Map(fixtures.map((f) => [f.id, f]))
+  for (const fixtureId of effect.fixtureIds) {
+    const fixture = byId.get(fixtureId)
+    if (!fixture) continue
+    const map = fixtureChannelMap(fixture)
+    for (const attr of owned) {
+      if (attr === 'colour') {
+        for (const [key, offset] of Object.entries(map)) {
+          if (COLOUR_BASES.some((base) => matchesBase(key, base))) channels.add(fixture.channelStart + offset)
+        }
+      } else if (attr === 'dimmer') {
+        if (map.intensity !== undefined) {
+          channels.add(fixture.channelStart + map.intensity)
+        } else {
+          for (const [key, offset] of Object.entries(map)) {
+            if (isDimmerAttribute(key)) channels.add(fixture.channelStart + offset)
+          }
+        }
+      } else {
+        for (const [key, offset] of Object.entries(map)) {
+          if (matchesBase(key, attr)) channels.add(fixture.channelStart + offset)
+        }
+      }
+    }
+  }
+  return channels
+}
+
+/**
+ * The DMX channels a cue's own effects own (Jake, 2 Dec 2026 —
+ * Timeline/Cue v2 layering rule): inside one cue, an effect owns the
+ * channels it animates, so the cue's static values for those channels
+ * are ignored and the effect wins on them. Only effects in the given
+ * (running) list count — a cue's effect that is not running owns
+ * nothing. The caller passes the runtime effect list, so the strip
+ * and the running set can never disagree.
+ */
+export function cueEffectOwnedChannels(cue: CueDef, effects: EffectDef[], fixtures: FixtureDef[]): Set<number> {
+  const channels = new Set<number>()
+  const ids = new Set(cue.effectIds ?? [])
+  if (!ids.size) return channels
+  for (const effect of effects) {
+    if (!ids.has(effect.id)) continue
+    for (const channel of effectOwnedChannels(effect, fixtures)) channels.add(channel)
+  }
+  return channels
 }

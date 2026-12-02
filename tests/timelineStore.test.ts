@@ -22,6 +22,7 @@ function testShow(): ShowDef {
       { id: 'preset-blue', name: 'Blue', category: 'color', fixtureValues: { w1: { red: 0, green: 0, blue: 255, intensity: 255 } } }
     ],
     sequences: [{ id: 'seq1', name: 'Rainbow', steps: [] }],
+    effects: [{ id: 'fx1', name: 'Strobe', fixtureIds: ['w1'], attribute: 'intensity', waveform: 'square', speed: 1, syncToBpm: false, size: 255, offset: 0, enabled: true, phaseSpread: 0 }],
     livePages: [{
       id: 'page', name: 'Page', controls: [
         { id: 'b1', name: 'Warm Welcome', type: 'push', cue: buttonCue, presetIds: [], x: 0, y: 0 }
@@ -140,20 +141,24 @@ describe('addTimelineMarkerFromDrop', () => {
     expect(song().markers.map((m) => m.timeSec)).toEqual([5, 20])
   })
 
-  it('drops nothing for an effects-only or NDI-only payload', () => {
+  it('drops nothing for an NDI-only payload, but an effects-only payload makes a marker holding the effect (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue can hold effects)', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    expect(s().addTimelineMarkerFromDrop(id, 5, { presetIds: [], sequenceIds: [], effectIds: ['fx1'] })).toBeNull()
     expect(s().addTimelineMarkerFromDrop(id, 5, { presetIds: [], sequenceIds: [], effectIds: [], ndiAmbience: true })).toBeNull()
     expect(song().markers).toEqual([])
+    const markerId = s().addTimelineMarkerFromDrop(id, 5, { presetIds: [], sequenceIds: [], effectIds: ['fx1'] })
+    expect(markerId).toBeTruthy()
+    expect(markerAt(0).cue.effectIds).toEqual(['fx1'])
+    expect(markerAt(0).cue.presetIds).toEqual([])
   })
 
-  it('keeps the presets when a mixed payload also holds an effect', () => {
+  it('carries the effect too when a mixed payload holds one (Jake, 2 Dec 2026 — Timeline/Cue v2)', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
     const markerId = s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: ['fx1'] })
     expect(markerId).toBeTruthy()
     expect(markerAt(0).cue.presetIds).toEqual(['preset-red'])
+    expect(markerAt(0).cue.effectIds).toEqual(['fx1'])
   })
 })
 
@@ -199,12 +204,13 @@ describe('addToTimelineMarker / updateTimelineMarker / removeTimelineMarker', ()
     expect(markerAt(0).cue.sequenceIds).toEqual(['seq1'])
   })
 
-  it('adds nothing for an effects-only payload on an existing marker', () => {
+  it('adds the effect to an existing marker for an effects-only payload (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue can hold effects)', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
     s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: [] })
     s().addToTimelineMarker(id, markerAt(0).id, { presetIds: [], sequenceIds: [], effectIds: ['fx1'] })
     expect(markerAt(0).cue.presetIds).toEqual(['preset-red'])
+    expect(markerAt(0).cue.effectIds).toEqual(['fx1'])
   })
 
   it('moving a marker re-sorts the list', () => {
