@@ -274,6 +274,10 @@ export interface TimelineSongDef {
   audioPath?: string
   /** Beats per minute, for the beat grid and snap-to-beat. */
   bpm: number
+  /** True when the BPM came from the Detect button / auto-detection
+   *  (Jake, 2 Dec 2026): the strip shows a "Detected" tag, and any
+   *  hand edit (typing, ×½, ×2) clears it again. */
+  bpmDetected?: boolean
   /** Cached decoded length in seconds (see above). */
   durationSec?: number
   markers: TimelineMarkerDef[]

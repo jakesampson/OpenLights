@@ -114,6 +114,55 @@ export function computePeaks(channelData: ArrayLike<number>, bucketCount: number
   return peaks
 }
 
+export interface WaveformColumn {
+  /** Most negative sample in the column's window (<= 0). */
+  min: number
+  /** Most positive sample in the column's window (>= 0). */
+  max: number
+}
+
+/** One min/max pair per displayed pixel (Jake, 2 Dec 2026 — waveform
+ *  rework): the waveform is drawn from these columns, not from fixed
+ *  buckets, so it is recomputed for the width actually on screen and
+ *  stays detailed when zoomed in instead of staying blocky. Min AND
+ *  max (not max only) — a max-only bar hides everything between the
+ *  drum hits, which is exactly the dynamics Jake could not read. */
+export function computeWaveformColumns(channelData: ArrayLike<number>, sampleRate: number, durationSec: number, widthPx: number): WaveformColumn[] {
+  const columns: WaveformColumn[] = []
+  if (widthPx <= 0 || channelData.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0 || !Number.isFinite(durationSec) || durationSec <= 0) return columns
+  const totalSamples = Math.min(channelData.length, Math.floor(durationSec * sampleRate))
+  if (totalSamples <= 0) return columns
+  const width = Math.floor(widthPx)
+  for (let x = 0; x < width; x++) {
+    const start = Math.floor((x / width) * totalSamples)
+    const end = Math.max(start + 1, Math.floor(((x + 1) / width) * totalSamples))
+    let min = 0
+    let max = 0
+    for (let i = start; i < end && i < totalSamples; i++) {
+      const v = channelData[i]
+      if (v < min) min = v
+      if (v > max) max = v
+    }
+    columns.push({ min, max })
+  }
+  return columns
+}
+
+/** dB-style amplitude scaling for the waveform (Jake, 2 Dec 2026 —
+ *  waveform rework): linear scaling slams everything loud flat at
+ *  the ceiling and makes quiet sections unreadable. A -60 dB floor
+ *  maps silence to 0, a quiet verse (~-26 dB) to about half height,
+ *  and full scale to 1 — so the loud/quiet contrast (drops, drum
+ *  hits) reads, and loud sections keep their internal shape instead
+ *  of a solid rectangle. Global scaling only — never per-window
+ *  normalisation, which would erase the loud/quiet contrast. */
+export function logScaleAmplitude(amplitude: number): number {
+  const a = Math.abs(amplitude)
+  if (!(a > 0) || !Number.isFinite(a)) return 0
+  const db = 20 * Math.log10(Math.min(a, 1))
+  return Math.max(0, Math.min(1, (db + 60) / 60))
+}
+
 /** Markers the playhead crosses between two audio-clock readings —
  *  the ones to fire now, in time order. A marker fires when the
  *  playhead passes its time (fromSec < t <= toSec); a marker exactly

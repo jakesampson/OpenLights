@@ -6,8 +6,8 @@
 // the items it was dragged from, never a cue of its own.
 import { describe, expect, it } from 'vitest'
 import {
-  clampTimelineZoom, computePeaks, decodeTimelineRef, encodeTimelineRef, formatTimelineDuration, formatTimelineTime,
-  latestMarkerAtOrBefore, markersActiveAt, markersToFire, markerRowIndexes, snapToBeat, timeFromX, timelineDuration,
+  clampTimelineZoom, computePeaks, computeWaveformColumns, decodeTimelineRef, encodeTimelineRef, formatTimelineDuration, formatTimelineTime,
+  latestMarkerAtOrBefore, logScaleAmplitude, markersActiveAt, markersToFire, markerRowIndexes, snapToBeat, timeFromX, timelineDuration,
   xFromTime, zoomScrollLeft, TIMELINE_ZOOM_MAX, TIMELINE_ZOOM_MIN, TIMELINE_ZOOM_STEP
 } from '../src/shared/timeline'
 import type { TimelineMarkerDef, TimelineSongDef } from '../src/shared/types'
@@ -83,6 +83,83 @@ describe('computePeaks', () => {
   it('returns an empty list for empty input', () => {
     expect(computePeaks(new Float32Array(0), 10)).toEqual([])
     expect(computePeaks(new Float32Array([0.5]), 0)).toEqual([])
+  })
+})
+
+describe('computeWaveformColumns', () => {
+  it('gives one min/max pair per pixel, from the samples in that pixel window', () => {
+    // 10 samples over 1s at 10 Hz: sample i sits at t = i/10.
+    const data = new Float32Array([0.1, -0.9, 0.2, 0.3, 0.0, 0.5, -0.4, 0.7, -0.2, 0.1])
+    const cols = computeWaveformColumns(data, 10, 1, 2)
+    expect(cols).toHaveLength(2)
+    expect(cols[0].min).toBeCloseTo(-0.9, 5)
+    expect(cols[0].max).toBeCloseTo(0.3, 5)
+    expect(cols[1].min).toBeCloseTo(-0.4, 5)
+    expect(cols[1].max).toBeCloseTo(0.7, 5)
+  })
+
+  it('keeps a loud section from reading as a flat ceiling — the troughs between hits survive', () => {
+    // A loud section: a drum hit (1.0) then a quiet gap (0.1) in
+    // every 0.1s, for 1s. A max-only bucket would read 1.0 across
+    // the whole second; the columns must show the gaps too.
+    const rate = 1000
+    const data = new Float32Array(rate)
+    for (let i = 0; i < rate; i++) {
+      const t = i / rate
+      const inHit = (t % 0.1) < 0.01
+      data[i] = inHit ? 0.9 * Math.sin(2 * Math.PI * 100 * t) : 0.1 * Math.sin(2 * Math.PI * 100 * t)
+    }
+    const cols = computeWaveformColumns(data, rate, 1, 100)
+    const maxes = cols.map((c) => c.max)
+    const mins = cols.map((c) => c.min)
+    // Some columns sit inside a hit (tall), others inside a gap (short).
+    expect(Math.max(...maxes)).toBeGreaterThan(0.8)
+    expect(Math.min(...maxes)).toBeLessThan(0.3)
+    expect(Math.min(...mins)).toBeLessThan(-0.8)
+    expect(Math.max(...mins)).toBeGreaterThan(-0.3)
+  })
+
+  it('stays detailed when zoomed: more pixels means finer columns, not the same buckets stretched', () => {
+    const rate = 1000
+    const data = new Float32Array(rate)
+    for (let i = 0; i < rate; i++) data[i] = Math.sin(2 * Math.PI * 5 * (i / rate))
+    const coarse = computeWaveformColumns(data, rate, 1, 10)
+    const fine = computeWaveformColumns(data, rate, 1, 100)
+    expect(fine).toHaveLength(100)
+    // The fine columns track the 5 Hz wave: neighbouring columns
+    // differ, instead of all sharing one bucket's max.
+    const diffs = fine.slice(1).map((c, i) => Math.abs(c.max - fine[i].max))
+    expect(Math.max(...diffs)).toBeGreaterThan(0.05)
+    expect(coarse).toHaveLength(10)
+  })
+
+  it('returns nothing for empty or invalid input', () => {
+    expect(computeWaveformColumns(new Float32Array(0), 1000, 1, 10)).toEqual([])
+    expect(computeWaveformColumns(new Float32Array([0.5]), 1000, 1, 0)).toEqual([])
+    expect(computeWaveformColumns(new Float32Array([0.5]), 0, 1, 10)).toEqual([])
+  })
+})
+
+describe('logScaleAmplitude', () => {
+  it('maps silence to 0 and full scale to 1', () => {
+    expect(logScaleAmplitude(0)).toBe(0)
+    expect(logScaleAmplitude(-0)).toBe(0)
+    expect(logScaleAmplitude(1)).toBe(1)
+    expect(logScaleAmplitude(-1)).toBe(1)
+    expect(logScaleAmplitude(NaN)).toBe(0)
+  })
+
+  it('lifts quiet sections so they stay visible, instead of linear scaling crushing them', () => {
+    // A quiet verse at 0.05 amplitude: linear would draw it at 5%
+    // height (invisible); dB scaling draws it at about half height.
+    expect(logScaleAmplitude(0.05)).toBeGreaterThan(0.4)
+    expect(logScaleAmplitude(0.05)).toBeLessThan(0.6)
+    // And it is monotonic: louder always draws taller.
+    expect(logScaleAmplitude(0.5)).toBeGreaterThan(logScaleAmplitude(0.1))
+    expect(logScaleAmplitude(0.9)).toBeGreaterThan(logScaleAmplitude(0.5))
+    // -6 dB (half amplitude) sits at 0.9, not 0.5 — the top is
+    // compressed, which is what stops loud sections slamming flat.
+    expect(logScaleAmplitude(0.5)).toBeCloseTo(0.9, 2)
   })
 })
 

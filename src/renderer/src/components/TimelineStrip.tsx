@@ -51,14 +51,14 @@
  *  accidentally edited while playing live. Transport still works. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShowStore } from '../stores/showStore'
-import { computePeaks, formatTimelineDuration, formatTimelineTime, markersActiveAt, markersToFire, markerRowIndexes, snapToBeat, timeFromX, timelineDuration, clampTimelineZoom, zoomScrollLeft, TIMELINE_REF_MIME, TIMELINE_DROP_MIME, TIMELINE_ZOOM_STEP } from '@shared/timeline'
+import { computeWaveformColumns, formatTimelineDuration, formatTimelineTime, logScaleAmplitude, markersActiveAt, markersToFire, markerRowIndexes, snapToBeat, timeFromX, timelineDuration, clampTimelineZoom, zoomScrollLeft, TIMELINE_REF_MIME, TIMELINE_DROP_MIME, TIMELINE_ZOOM_STEP } from '@shared/timeline'
+import { detectBpm, doubleBpm, halveBpm } from '@shared/bpmDetect'
 import { decodeTimelineDrop } from '../lib/timelineDrops'
 import { LEGACY_PRESET_MIME, LIVE_DROP_MIME } from '../lib/liveDrops'
 import { contrastingTextColor, liveControlButtonColor } from '../lib/liveButtonColor'
 import { markerLabel, markerRefSummaries } from '../lib/timelineLayer'
 import type { LiveControl, TimelineMarkerDef, TimelineSongDef } from '@shared/types'
 
-const WAVEFORM_BUCKETS = 800
 const NEAR_MARKER_PX = 8
 
 /** A marker's flag colour, the way a Live button takes its colour:
@@ -100,8 +100,22 @@ export function TimelineStrip() {
   const [audioUrl, setAudioUrl] = useState('')
   const [audioMissing, setAudioMissing] = useState(false)
   const [audioError, setAudioError] = useState<string | null>(null)
-  const [peaks, setPeaks] = useState<number[]>([])
+  // The decoded audio, mixed to mono (Jake, 2 Dec 2026 — waveform
+  // rework + BPM detect): the waveform draws per-pixel min/max
+  // columns from this on every draw, and the detector runs on it.
+  // Kept in state (a reference — no copy) so the draw effect
+  // re-runs when a song decodes, and mirrored in refs so the Detect
+  // handler always reads the current buffer, not a stale closure.
+  const [channelData, setChannelData] = useState<Float32Array | null>(null)
+  const channelDataRef = useRef<Float32Array | null>(null)
+  const channelRateRef = useRef(0)
   const [decodedDuration, setDecodedDuration] = useState(0)
+  // BPM detection state (Jake, 2 Dec 2026): whether a detection is
+  // running, what it last reported, and which songs already had
+  // their one automatic run this session.
+  const [detectingBpm, setDetectingBpm] = useState(false)
+  const [bpmMessage, setBpmMessage] = useState<string | null>(null)
+  const autoDetectedRef = useRef<Set<string>>(new Set())
   const [dragMarker, setDragMarker] = useState<{ id: string; timeSec: number } | null>(null)
   // Zoom (Jake, 2 Dec 2026): session-only, 1 = fit-to-width. The
   // inner waveform div is viewport × zoom wide and scrolls inside
@@ -187,6 +201,47 @@ export function TimelineStrip() {
     resetZoom()
   }
 
+  // --- BPM detection (Jake, 2 Dec 2026) ----------------------------------
+  // A BPM Jake sets himself (typing, ×½, ×2) is his: the detected
+  // flag clears. While the song is playing, the Live panel's master
+  // BPM follows the edit — the song's own BPM and the master stay in
+  // step, so a mid-song tempo change reaches the beat-synced
+  // effects. Paused or stopped, the master stays where it is.
+  const applyManualBpm = (bpm: number) => {
+    if (!songId) return
+    useShowStore.getState().updateTimelineSong(songId, { bpm, bpmDetected: false })
+    setBpmMessage(null)
+    if (playingRef.current) useShowStore.getState().setBpm(bpm)
+  }
+
+  // Run the detector on the decoded buffer (one-off, never per
+  // frame). `manual` is the Detect button: it always applies a
+  // confident result. The automatic run (manual = false) only
+  // applies when the BPM is still the 120 default — a BPM Jake
+  // already set is never overwritten by a guess. A low-confidence
+  // or failed detection leaves the field alone and says so.
+  const runBpmDetect = useCallback(async (manual: boolean) => {
+    const data = channelDataRef.current
+    const rate = channelRateRef.current
+    if (!data || !rate || !songId) return
+    setDetectingBpm(true)
+    setBpmMessage(null)
+    // Let the button state paint before the one-off analysis blocks.
+    await new Promise((r) => setTimeout(r, 0))
+    const result = detectBpm(data, rate)
+    setDetectingBpm(false)
+    if (!result) {
+      setBpmMessage('Couldn\'t detect a tempo — tap or type it.')
+      return
+    }
+    const state = useShowStore.getState()
+    const current = state.show?.timelines?.find((s) => s.id === songId)
+    if (!current) return
+    if (!manual && current.bpm !== 120) return
+    state.updateTimelineSong(songId, { bpm: result.bpm, bpmDetected: true })
+    if (playingRef.current) state.setBpm(result.bpm)
+  }, [songId])
+
   // --- audio loading -------------------------------------------------------
   // Restore the selected song's file (the Automation panel's pattern:
   // the main process returns a data URL, the renderer decodes it for
@@ -198,13 +253,17 @@ export function TimelineStrip() {
       setAudioUrl('')
       setAudioMissing(false)
       setAudioError(null)
-      setPeaks([])
+      setChannelData(null)
+      channelDataRef.current = null
+      channelRateRef.current = 0
+      setBpmMessage(null)
       setDecodedDuration(0)
       return
     }
     let cancelled = false
     setAudioMissing(false)
     setAudioError(null)
+    setBpmMessage(null)
     void (async () => {
       if (!window.electronAPI) return
       const result = await window.electronAPI.loadAudio(song.audioPath)
@@ -212,7 +271,9 @@ export function TimelineStrip() {
       if (!result.success || !result.dataUrl) {
         setAudioMissing(true)
         setAudioUrl('')
-        setPeaks([])
+        setChannelData(null)
+        channelDataRef.current = null
+        channelRateRef.current = 0
         setDecodedDuration(0)
         return
       }
@@ -225,10 +286,28 @@ export function TimelineStrip() {
         const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0))
         await ctx.close()
         if (cancelled) return
-        setPeaks(computePeaks(buffer.getChannelData(0), WAVEFORM_BUCKETS))
+        // Mix all channels to mono: the waveform and the detector
+        // both work on the mix, so a song with content on one side
+        // only still reads correctly.
+        const mono = new Float32Array(buffer.length)
+        for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+          const data = buffer.getChannelData(ch)
+          for (let i = 0; i < buffer.length; i++) mono[i] += data[i] / buffer.numberOfChannels
+        }
+        setChannelData(mono)
+        channelDataRef.current = mono
+        channelRateRef.current = buffer.sampleRate
         setDecodedDuration(buffer.duration)
         if (buffer.duration > 0 && Math.abs((song.durationSec ?? 0) - buffer.duration) > 0.5) {
           useShowStore.getState().updateTimelineSong(song.id, { durationSec: Math.round(buffer.duration * 10) / 10 })
+        }
+        // Automatic detection, once per song per session (Jake, 2
+        // Dec 2026): the decoded buffer is already there, so the
+        // tempo fills itself in for confirming — it never overwrites
+        // a BPM Jake set by hand (see runBpmDetect).
+        if (!autoDetectedRef.current.has(song.id)) {
+          autoDetectedRef.current.add(song.id)
+          void runBpmDetect(false)
         }
       } catch (e) {
         if (!cancelled) setAudioError(e instanceof Error ? e.message : 'Could not decode this audio file')
@@ -277,13 +356,29 @@ export function TimelineStrip() {
       for (let t = 0; t <= duration; t += 15) {
         ctx.fillText(formatTimelineTime(t), xFor(t) + 3, 11)
       }
-      if (peaks.length) {
-        const mid = rulerH + (height - rulerH) / 2
-        const barWidth = width / peaks.length
-        ctx.fillStyle = 'rgb(99, 102, 241)'
-        for (let i = 0; i < peaks.length; i++) {
-          const h = Math.max(1, peaks[i] * (height - rulerH) * 0.9)
-          ctx.fillRect(i * barWidth, mid - h / 2, Math.max(barWidth * 0.7, 1), h)
+      if (channelData) {
+        // The waveform, redrawn (Jake, 2 Dec 2026 — waveform rework):
+        // a continuous filled peak path, not discrete rectangles —
+        // one min/max column per displayed pixel, recomputed from the
+        // decoded samples on every draw, so it stays detailed when
+        // zoomed in. Min AND max: the troughs between drum hits are
+        // what make the dynamics readable. Amplitudes are scaled
+        // logarithmically (dB): loud sections keep their internal
+        // shape instead of slamming flat at the ceiling, and quiet
+        // sections stay visible. Global scaling only — never
+        // per-window normalisation, which would erase the loud/quiet
+        // contrast the drops need.
+        const columns = computeWaveformColumns(channelData, channelRateRef.current, duration, Math.max(1, Math.floor(width)))
+        if (columns.length) {
+          const mid = rulerH + (height - rulerH) / 2
+          const halfH = ((height - rulerH) / 2) * 0.95
+          ctx.fillStyle = 'rgb(99, 102, 241)'
+          ctx.beginPath()
+          ctx.moveTo(0, mid - logScaleAmplitude(columns[0].max) * halfH)
+          for (let i = 1; i < columns.length; i++) ctx.lineTo(i, mid - logScaleAmplitude(columns[i].max) * halfH)
+          for (let i = columns.length - 1; i >= 0; i--) ctx.lineTo(i, mid + logScaleAmplitude(columns[i].min) * halfH)
+          ctx.closePath()
+          ctx.fill()
         }
       } else if (audioMissing) {
         ctx.fillStyle = 'rgba(255,255,255,0.35)'
@@ -302,7 +397,7 @@ export function TimelineStrip() {
     const observer = new ResizeObserver(draw)
     observer.observe(wrap)
     return () => observer.disconnect()
-  }, [peaks, duration, song?.bpm, song?.audioPath, audioMissing, zoom])
+  }, [channelData, duration, song?.bpm, song?.audioPath, audioMissing, zoom])
 
   // --- transport -----------------------------------------------------------
   const stopPlayback = () => {
@@ -805,7 +900,7 @@ export function TimelineStrip() {
           <div className="mb-1 flex flex-wrap items-center gap-2">
             <span className="min-w-0 flex-1 truncate text-xs font-semibold" title={song?.name}>{song?.name ?? 'No song selected'}</span>
             <span className="font-mono text-xs text-dim">{formatTimelineTime(playheadSec)} / {formatTimelineTime(duration)}</span>
-            <label className="flex items-center gap-1 text-xs text-dim">
+            <span className="flex items-center gap-1 text-xs text-dim">
               BPM
               <input
                 type="number"
@@ -817,18 +912,49 @@ export function TimelineStrip() {
                 onChange={(event) => {
                   if (!song) return
                   const bpm = Math.max(30, Math.min(300, Math.round(Number(event.target.value)) || 120))
-                  useShowStore.getState().updateTimelineSong(song.id, { bpm })
-                  // While the song is playing, the Live panel's master
-                  // BPM follows the edit (Jake, 2 Dec 2026) — the
-                  // song's own BPM and the master stay in step, so a
-                  // mid-song tempo change reaches the beat-synced
-                  // effects. Paused or stopped, the master stays
-                  // where it is.
-                  if (playingRef.current) useShowStore.getState().setBpm(bpm)
+                  // A hand edit clears the detected flag (see
+                  // applyManualBpm) — the value is Jake's now.
+                  applyManualBpm(bpm)
                 }}
                 className="w-14 rounded bg-panel2 px-1 py-0.5 text-center text-xs"
               />
-            </label>
+              {/* Detect (Jake, 2 Dec 2026): estimate the tempo from
+                  the audio. Runs automatically when a song is added;
+                  this button re-runs it. The ×½ / ×2 buttons correct
+                  the classic octave error (56 or 226 for a 113 song)
+                  in one tap. */}
+              <button
+                type="button"
+                aria-label="Detect BPM from the audio"
+                title="Detect the tempo from the audio"
+                disabled={!song || !channelData || detectingBpm}
+                onClick={() => void runBpmDetect(true)}
+                className="rounded bg-panel2 px-1.5 py-0.5 text-xs hover:bg-panel disabled:opacity-40"
+              >{detectingBpm ? 'Detecting…' : 'Detect'}</button>
+              <button
+                type="button"
+                aria-label="Halve BPM"
+                title="Halve the BPM — correct an octave-high detection"
+                disabled={!song}
+                onClick={() => { if (song) applyManualBpm(halveBpm(song.bpm)) }}
+                className="rounded bg-panel2 px-1.5 py-0.5 text-xs hover:bg-panel disabled:opacity-40"
+              >×½</button>
+              <button
+                type="button"
+                aria-label="Double BPM"
+                title="Double the BPM — correct an octave-low detection"
+                disabled={!song}
+                onClick={() => { if (song) applyManualBpm(doubleBpm(song.bpm)) }}
+                className="rounded bg-panel2 px-1.5 py-0.5 text-xs hover:bg-panel disabled:opacity-40"
+              >×2</button>
+              {song?.bpmDetected && (
+                <span
+                  className="rounded bg-accent/20 px-1 py-0.5 text-[10px] font-semibold text-accent"
+                  title="This BPM was detected from the audio — confirm it, halve/double it, or type your own"
+                >Detected</span>
+              )}
+            </span>
+            {bpmMessage && <span className="text-xs text-amber-300" role="status">{bpmMessage}</span>}
             <label className="flex cursor-pointer items-center gap-1 text-xs text-dim">
               <input type="checkbox" checked={snap} onChange={(event) => setSnap(event.target.checked)} className="accent-[var(--accent)]" />
               Snap to beat
