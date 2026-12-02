@@ -11,6 +11,7 @@ import { ProjectSearch } from './components/ProjectSearch'
 import { SHORTCUTS, buildShortcutsList, matchShortcut } from './lib/shortcuts'
 import { LiveTab } from './components/LiveTab'
 import { LiveWorkspace } from './components/LiveWorkspace'
+import { TimelineStrip } from './components/TimelineStrip'
 import { MasterFader } from './components/MasterFader'
 import { PanelDivider } from './components/PanelDivider'
 import { clampPanelSizes, loadPanelSizes, savePanelSizes, type PanelSizes } from './lib/panelSizes'
@@ -827,7 +828,7 @@ export default function App() {
   // the whole layout object. (The old Inspector toggle wrote a flag
   // nothing read: the Inspector is the side panel in Preview-edit mode,
   // so its visibility already follows the Preset Palette column.)
-  const setLayoutPanel = (panel: 'preview' | 'palette' | 'shortcuts', value: boolean) => {
+  const setLayoutPanel = (panel: 'preview' | 'palette' | 'shortcuts' | 'timeline', value: boolean) => {
     const state = useShowStore.getState()
     state.updateProject({ layout: { preview: true, palette: true, inspector: true, shortcuts: true, ...state.show?.layout, [panel]: value } })
   }
@@ -876,6 +877,21 @@ export default function App() {
           </>)}
         </div>
       </div>
+
+      {/* Timeline strip (Jake, 2 Dec 2026): the only addition — a
+          horizontal panel above Design and below Preview, spanning the
+          main column only (up to the preset palette). It sits between
+          the main grid and the divider over the bottom panel, so no
+          existing UI moves. Hidden during the setup wizard; hidden via
+          display:none from the Panels menu (stays mounted, keeps
+          playing, like the other panels). The right margin matches the
+          palette column + its divider when both Preview and palette
+          are visible — exactly the main grid's two-column layout. */}
+      {!setupWizardStep && (
+        <div style={{ display: show?.layout?.timeline === false ? 'none' : undefined, marginRight: show?.layout?.preview !== false && show?.layout?.palette !== false ? panelSizes.paletteWidth + 6 : undefined }}>
+          <TimelineStrip />
+        </div>
+      )}
 
       {/* Draggable divider (Jake, 27 Nov 2026): main row over the
           Live/Design bottom panel. Dragging up grows the bottom panel,
@@ -1091,9 +1107,9 @@ export default function App() {
                     screen is in the Window menu and on F11, Open Live
                     window is in the Window menu, Automation… is in the
                     View menu. */}
-                {(['preview', 'palette', 'shortcuts'] as const).map((panel) => {
+                {(['preview', 'palette', 'shortcuts', 'timeline'] as const).map((panel) => {
                   const visible = show?.layout?.[panel] ?? true
-                  const label = panel === 'preview' ? 'Preview' : panel === 'palette' ? 'Preset Palette' : 'Shortcuts'
+                  const label = panel === 'preview' ? 'Preview' : panel === 'palette' ? 'Preset Palette' : panel === 'timeline' ? 'Timeline' : 'Shortcuts'
                   return <button key={panel} type="button" className="rounded px-3 py-2 text-left text-xs text-text hover:bg-panel2" onClick={() => { setLayoutPanel(panel, !visible); setViewMenuOpen(false) }}>{visible ? `Hide ${label}` : `Show ${label}`}</button>
                 })}
               </div>

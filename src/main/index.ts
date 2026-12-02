@@ -737,7 +737,7 @@ ipcMain.handle('load-audio', async (_, requestedPath?: string) => {
     if (!mainWindow) return { success: false, error: 'No window' }
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
       properties: ['openFile'],
-      filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg'] }]
+      filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'mp4', 'aac', 'flac', 'ogg'] }]
     })
     if (canceled || filePaths.length === 0) return { success: false, canceled: true }
     filePath = filePaths[0]
@@ -748,7 +748,7 @@ ipcMain.handle('load-audio', async (_, requestedPath?: string) => {
     const mime =
       ext === 'mp3' ? 'audio/mpeg'
       : ext === 'wav' ? 'audio/wav'
-      : ext === 'm4a' ? 'audio/mp4'
+      : ext === 'm4a' || ext === 'mp4' ? 'audio/mp4'
       : ext === 'aac' ? 'audio/aac'
       : ext === 'flac' ? 'audio/flac'
       : ext === 'ogg' ? 'audio/ogg'

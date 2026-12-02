@@ -6,6 +6,7 @@ import { isLiveWindow } from '../lib/liveWindowBridge'
 import {
   decodeLiveDrop, dropLabel, LIVE_DROP_MIME, LEGACY_PRESET_MIME, type LiveDropPayload
 } from '../lib/liveDrops'
+import { encodeTimelineCue, TIMELINE_CUE_MIME } from '@shared/timeline'
 import { formatTimingMs, parseTimingMs } from '../lib/liveTiming'
 import { resolveCueValues } from '@shared/cueResolution'
 import { manualCrossfadeProgress } from '../lib/cueListPlayback'
@@ -223,7 +224,7 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     selectedPageObjects, pageClipboard, setPageObjectSelection, togglePageObjectSelection,
     selectPageObjectsInRect, clearPageObjectSelection, moveSelectedPageObjects, deleteSelectedPageObjects,
     duplicateSelectedPageObjects, copySelectedPageObjects, pastePageObjects, resizePageObject, resizePageObjectTo, renamePageObject,
-    setPageObjectStyle, configureFrame, dropOnLivePage, liveAlignmentOff, setLiveAlignmentOff
+    setPageObjectStyle, configureFrame, dropOnLivePage, liveAlignmentOff, setLiveAlignmentOff, timelineMode
   } = useShowStore()
   // Inline cues (Jake, 27 Nov 2026): there is no project-wide cue
   // list any more — `cues` here is the collected view over the Live
@@ -1213,6 +1214,13 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     selectRef(ref)
     if (!editing || locked || event.button !== 0) return
     if ((event.target as HTMLElement).closest('input, select, textarea, [data-fader-track]')) return
+    // A press on a cuelist step row never arms a widget move — the row
+    // is itself draggable onto the timeline (Jake, 2 Dec 2026), and
+    // arming here would take pointer capture and break the native
+    // drag. The row's click / double-click still work: they bubble
+    // through selectRef above, and only a move past the threshold
+    // becomes a drag.
+    if ((event.target as HTMLElement).closest('[data-timeline-step]')) return
     armedDrag.current = { ref, startX: event.clientX, startY: event.clientY, x, y }
   }
   const onControlPointerMove = (event: React.PointerEvent) => {
@@ -1475,7 +1483,18 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
           const buttonColor = liveControlButtonColor(control, presets) ?? '#ffffff'
           const buttonActive = level > 0
           const textColor = control.style?.color && control.style.color.toLowerCase() !== '#e5e7eb' ? control.style.color : liveButtonTextColor(buttonColor, buttonActive)
-          return <div key={control.id} data-project-id={control.id} data-page-object={`cue:${control.id}`} className={`absolute select-none rounded border p-1 text-xs ${editing && !locked ? 'cursor-grab' : ''}`} style={{ left: x, top: y, width: w, height: h, overflow: 'hidden', backgroundColor: liveButtonBackground(buttonColor, buttonActive), borderColor: isSelected(ref) ? (editing ? '#facc15' : 'var(--accent)') : buttonColor, borderStyle: namingControlId === control.id ? 'dashed' : undefined, color: textColor }} onPointerDown={(e) => onControlPointerDown(e, ref, x, y)} onPointerMove={onControlPointerMove} onPointerUp={onControlPointerUp} onPointerCancel={onControlPointerCancel} onClickCapture={onControlClickCapture} onDoubleClick={() => openPropertiesPopup(ref)} onDragOver={allowDrop} onDrop={(event) => dropOnCue(event, control.id)}>
+          return <div key={control.id} data-project-id={control.id} data-page-object={`cue:${control.id}`} className={`absolute select-none rounded border p-1 text-xs ${editing && !locked ? 'cursor-grab' : ''}`} style={{ left: x, top: y, width: w, height: h, overflow: 'hidden', backgroundColor: liveButtonBackground(buttonColor, buttonActive), borderColor: isSelected(ref) ? (editing ? '#facc15' : 'var(--accent)') : buttonColor, borderStyle: namingControlId === control.id ? 'dashed' : undefined, color: textColor }} onPointerDown={(e) => onControlPointerDown(e, ref, x, y)} onPointerMove={onControlPointerMove} onPointerUp={onControlPointerUp} onPointerCancel={onControlPointerCancel} onClickCapture={onControlClickCapture} onDoubleClick={() => openPropertiesPopup(ref)} onDragOver={allowDrop} onDrop={(event) => dropOnCue(event, control.id)} draggable={!editing && control.type === 'push' && Boolean(control.cue) && timelineMode === 'edit'} onDragStart={(event) => {
+            // Dragging a cue button up onto the timeline (Jake, 2 Dec
+            // 2026): the strip makes a marker holding a copy of this
+            // button's cue. Live mode only (!editing) — in Edit mode
+            // the pointer-drag move is the button's move, and that path
+            // is untouched. Only buttons that hold a cue are draggable;
+            // standalone buttons are not. In timeline Playback mode no
+            // drag source is offered at all.
+            if (!control.cue) return
+            event.dataTransfer.setData(TIMELINE_CUE_MIME, encodeTimelineCue(control.cue.id))
+            event.dataTransfer.effectAllowed = 'copy'
+          }}>
             {namingControlId === control.id ? <input autoFocus aria-label="Cue name" title="Enter a cue name and press Return" placeholder="Enter a cue name and press Return" defaultValue={control.name} className="w-full rounded bg-bg p-1 text-xs" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { const value = (e.target as HTMLInputElement).value.trim(); if (value) patchControl(control.id, { name: value }); setNamingControlId(null) } else if (e.key === 'Escape') setNamingControlId(null) }} onBlur={(e) => { const value = e.target.value.trim(); if (value) patchControl(control.id, { name: value }); setNamingControlId(null) }} /> : <div className="flex h-full flex-col">{cueBody(control, level, textColor)}</div>}
             {resizeHandle(ref, x, y, w, h)}
           </div>
@@ -1607,7 +1626,19 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                       const active = activeCueListId === list.id && current === index && cuePlaying && activeCueId === step.cue.id
                       const selected = widgetSelectedSteps.includes(step.id)
                       return (
-                        <div key={step.id} aria-label={stepCue?.name ?? 'Missing cue'} className={`grid cursor-default grid-cols-[16px_14px_minmax(0,1fr)_64px_72px_36px] items-center gap-1 rounded py-1 ${active ? 'bg-accent/20' : selected ? 'bg-panel' : ''}`} style={{ paddingLeft: item.depth * 12 }} onClick={(event) => selectStep(step.id, event.shiftKey || event.metaKey || event.ctrlKey)} onDoubleClick={() => goToCue(list.id, index)} onContextMenu={(event) => openWidgetMenu(event, step.id)}>
+                        <div key={step.id} data-timeline-step={step.id} aria-label={stepCue?.name ?? 'Missing cue'} className={`grid cursor-default grid-cols-[16px_14px_minmax(0,1fr)_64px_72px_36px] items-center gap-1 rounded py-1 ${active ? 'bg-accent/20' : selected ? 'bg-panel' : ''}`} style={{ paddingLeft: item.depth * 12 }} onClick={(event) => selectStep(step.id, event.shiftKey || event.metaKey || event.ctrlKey)} onDoubleClick={() => goToCue(list.id, index)} onContextMenu={(event) => openWidgetMenu(event, step.id)} draggable={timelineMode === 'edit' && Boolean(stepCue)} onDragStart={(event) => {
+                          // Dragging a cuelist step up onto the timeline
+                          // (Jake, 2 Dec 2026): the strip makes a marker
+                          // holding a copy of this step's cue. Steps drag
+                          // in both Live and Edit modes — the widget-move
+                          // arming in onWidgetPointerDown excludes step
+                          // rows, so the native drag is not swallowed by
+                          // a widget move. In timeline Playback mode no
+                          // drag source is offered at all.
+                          if (!stepCue) return
+                          event.dataTransfer.setData(TIMELINE_CUE_MIME, encodeTimelineCue(stepCue.id))
+                          event.dataTransfer.effectAllowed = 'copy'
+                        }}>
                           <input type="checkbox" aria-label={`Include ${stepCue?.name ?? 'cue'} in playback`} title={step.disabled ? 'Skipped during playback — check to include' : 'Included in playback — uncheck to skip'} checked={!step.disabled} onChange={() => updateCueStep(list.id, step.id, { disabled: !step.disabled ? true : undefined })} onClick={(event) => event.stopPropagation()} className="h-3.5 w-3.5 accent-[var(--accent)]" />
                           <span aria-hidden="true" className="w-3.5 text-center text-[10px] leading-none text-[#38bdf8]">{active ? '▶' : ''}</span>
                           {renamingStep?.stepId === step.id && renamingStep.listId === list.id ? <input autoFocus aria-label="Cue name" defaultValue={stepCue?.name ?? ''} className="min-w-0 rounded bg-bg p-0.5" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { const value = (e.target as HTMLInputElement).value.trim(); if (value && stepCue) updateCue(stepCue.id, { name: value }); setRenamingStep(null) } else if (e.key === 'Escape') setRenamingStep(null) }} onBlur={(e) => { const value = e.target.value.trim(); if (value && stepCue) updateCue(stepCue.id, { name: value }); setRenamingStep(null) }} /> : <span className={`min-w-0 truncate ${active ? 'font-semibold text-[#7dd3fc]' : ''}`}>{stepCue?.name ?? 'Missing cue'}</span>}

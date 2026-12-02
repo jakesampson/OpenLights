@@ -12,10 +12,11 @@ import type { CueDef, CueListDef, LivePage, ShowDef } from '@shared/types'
 import type { PageObjectRef } from './livePageObjects'
 
 /** Structural copy of the store's ActiveCueRef (the holder of a cue):
- *  a button's cue or a cuelist step's cue. */
+ *  a button's cue, a cuelist step's cue, or a timeline marker's cue. */
 export type ActiveCueRef =
   | { kind: 'button'; pageId: string; controlId: string }
   | { kind: 'step'; listId: string; stepId: string }
+  | { kind: 'timeline'; songId: string; markerId: string }
 
 export interface OverrideTargetState {
   show: ShowDef | null
@@ -49,6 +50,7 @@ function activeCueId(state: OverrideTargetState): string | undefined {
   const ref = state.activeCueRef
   if (!ref) return undefined
   if (ref.kind === 'button') return findControl(state.show?.livePages, ref.controlId)?.cue?.id
+  if (ref.kind === 'timeline') return state.show?.timelines?.find((s) => s.id === ref.songId)?.markers.find((m) => m.id === ref.markerId)?.cue.id
   return state.cueLists.find((l) => l.id === ref.listId)?.steps.find((s) => s.id === ref.stepId)?.cue.id
 }
 

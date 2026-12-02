@@ -3,6 +3,7 @@ import { SequenceEditor } from './SequenceEditor'
 import { PresetContents } from './PresetContents'
 import { useShowStore, collectInlineCues } from '../stores/showStore'
 import { encodeLiveDrop, LIVE_DROP_MIME, LEGACY_PRESET_MIME, NDI_AMBIENCE_BUTTON_COLOR, type LiveDropPayload } from '../lib/liveDrops'
+import { TIMELINE_DROP_MIME } from '@shared/timeline'
 import { ndiAmbienceAvailability, useNdiSession } from '../lib/ndiSession'
 import { findNdiScreen } from '@shared/ndiAmbience'
 import { findRelatedCues, findRelatedCuesForSequence, findUnusedItems } from '../lib/presetPalette'
@@ -98,6 +99,7 @@ export function GroupsPresetsPanel() {
     toggleSequence,
     stopSequences,
     convertCuesToPresets,
+    timelineMode,
     updateProject
   } = useShowStore()
   const groups = show?.presetGroups ?? []
@@ -619,6 +621,38 @@ export function GroupsPresetsPanel() {
     return null
   }
 
+  // The timeline drop payload (Jake, 2 Dec 2026): unlike the Live
+  // drop, which carries only the single dragged row, a timeline drop
+  // carries the whole multi-selection — dragging several selected
+  // presets onto the waveform makes ONE marker holding all of them.
+  // When the dragged row is not part of the selection it carries
+  // just itself. Effects ride along in the payload but the store
+  // drops nothing for an effects-only payload (effects cannot be cue
+  // contents, same as NDI Ambience).
+  const timelinePayloadFor = (item: PaletteItem): LiveDropPayload | null => {
+    const items = isSelected(item) && selected.length > 1 ? selected : [item]
+    const presetIds: string[] = []
+    const sequenceIds: string[] = []
+    const effectIds: string[] = []
+    const presetNames: Record<string, string> = {}
+    const sequenceNames: Record<string, string> = {}
+    const effectNames: Record<string, string> = {}
+    for (const it of items) {
+      if (it.kind === 'preset') {
+        const preset = presets.find((p) => p.id === it.id)
+        if (preset) { presetIds.push(preset.id); presetNames[preset.id] = preset.name }
+      } else if (it.kind === 'sequence') {
+        const sequence = sequences.find((s) => s.id === it.id)
+        if (sequence) { sequenceIds.push(sequence.id); sequenceNames[sequence.id] = sequence.name }
+      } else if (it.kind === 'effect') {
+        const effect = effects.find((e) => e.id === it.id)
+        if (effect) { effectIds.push(effect.id); effectNames[effect.id] = effect.name }
+      }
+    }
+    if (!presetIds.length && !sequenceIds.length && !effectIds.length) return null
+    return { presetIds, sequenceIds, effectIds, presetNames, sequenceNames, effectNames }
+  }
+
   const rowContextMenu = (event: React.MouseEvent, item: PaletteItem) => {
     event.preventDefault(); event.stopPropagation()
     if (!isSelected(item)) setSelected([item])
@@ -655,11 +689,20 @@ export function GroupsPresetsPanel() {
       >
         <div
           className="flex items-center gap-1 pr-1"
-          draggable
+          draggable={timelineMode === 'edit'}
           onDragStart={(event) => {
             paletteDrag(event, { kind: 'preset', id: preset.id })
             event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop(payload))
             event.dataTransfer.setData(LEGACY_PRESET_MIME, preset.id)
+            // The timeline drop carries the whole multi-selection (see
+            // timelinePayloadFor); the existing Live drop behaviour is
+            // untouched. In Playback mode the row is not draggable at
+            // all, so nothing can be dropped on the timeline by
+            // accident while live (Jake, 2 Dec 2026).
+            const timelinePayload = timelinePayloadFor(item)
+            if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length)) {
+              event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop(timelinePayload))
+            }
           }}
           onDragOver={(event) => { if (allowPaletteDrop(event)) setDragOverId(preset.id) }}
           onDragLeave={(event) => clearDragOver(event, preset.id)}
@@ -746,10 +789,14 @@ export function GroupsPresetsPanel() {
         className={`group flex flex-col rounded ${isSelected(item) || contentsPreview?.id === sequence.id ? 'bg-panel2' : ''} ${dragOverId === sequence.id ? 'outline outline-1 outline-[var(--accent)]' : ''}`}>
         <div
           className="flex items-center gap-1 pr-1"
-          draggable
+          draggable={timelineMode === 'edit'}
           onDragStart={(event) => {
             paletteDrag(event, { kind: 'sequence', id: sequence.id })
             event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop(payload))
+            const timelinePayload = timelinePayloadFor(item)
+            if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length)) {
+              event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop(timelinePayload))
+            }
           }}
           onDragOver={(event) => { if (allowPaletteDrop(event)) setDragOverId(sequence.id) }}
           onDragLeave={(event) => clearDragOver(event, sequence.id)}
@@ -801,7 +848,7 @@ export function GroupsPresetsPanel() {
       >
         <div
           className="flex items-center gap-1 pr-1"
-          draggable
+          draggable={timelineMode === 'edit'}
           onDragStart={(event) => paletteDrag(event, { kind: 'group', id: group.id })}
           onClick={(event) => { selectItem(item, event.shiftKey); toggleCollapsed(group.id) }}
           onContextMenu={(event) => rowContextMenu(event, item)}
@@ -844,7 +891,7 @@ export function GroupsPresetsPanel() {
         className={`flex flex-col rounded ${usable ? '' : 'opacity-70'}`}>
         <div
           className="flex items-center gap-1 pr-1"
-          draggable={usable}
+          draggable={usable && timelineMode === 'edit'}
           onDragStart={usable ? (event) => {
             event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop({ presetIds: [], sequenceIds: [], effectIds: [], ndiAmbience: true }))
             event.dataTransfer.effectAllowed = 'copy'
@@ -941,7 +988,7 @@ export function GroupsPresetsPanel() {
               <div key={effect.id} data-palette-row={`effect:${effect.id}`} tabIndex={-1} className={`flex items-center gap-1 rounded pr-1 ${isSelected(item) || effect.enabled || contentsPreview?.id === effect.id ? 'bg-panel2' : ''}`}
                 onMouseEnter={() => setHoveredRow(`effect:${effect.id}`)}
                 onMouseLeave={() => setHoveredRow((current) => (current === `effect:${effect.id}` ? null : current))}
-                draggable={payload !== null}
+                draggable={payload !== null && timelineMode === 'edit'}
                 onDragStart={(event) => {
                   // Effects drag onto the Live panel as buttons (Jake,
                   // 26 Nov 2026 — proven in LightKey by his own test).
@@ -950,6 +997,14 @@ export function GroupsPresetsPanel() {
                   // the Live drop. Click behaviour is untouched.
                   if (!payload) return
                   event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop(payload))
+                  // Effects alone cannot be cue contents, so an
+                  // effects-only drag sets no timeline payload — the
+                  // timeline strip drops nothing for it. A multi-select
+                  // that also holds presets or sequences does carry.
+                  const timelinePayload = timelinePayloadFor(item)
+                  if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length)) {
+                    event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop(timelinePayload))
+                  }
                 }}
               >
                 <button type="button" role="treeitem" aria-selected={isSelected(item)}

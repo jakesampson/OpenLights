@@ -1,5 +1,5 @@
 /** Missing versions are legacy version 0. */
-export const CURRENT_SCHEMA_VERSION = 6
+export const CURRENT_SCHEMA_VERSION = 7
 import { BUILTIN_PROFILES } from './fixtureProfiles'
 import { proposeShortName } from './shortNames'
 import { frameConfigFor, LIVE_CUE_SIZE, LIVE_LABEL_SIZE, LIVE_LIST_SIZE, styleFor, validLiveSize } from './liveObjectDefaults'
@@ -257,6 +257,14 @@ const steps: Record<number, (source: Document) => Document> = {
     }
     delete doc.cues
     return doc
+  },
+  // 2 Dec 2026 (Jake): the Timeline — songs with markers that fire
+  // cues from an audio playhead. Old shows have none, so they start
+  // with an empty song list; nothing else changes.
+  6: (source) => {
+    const doc: Document = { ...source, schemaVersion: 7 }
+    if (!Array.isArray(doc.timelines)) doc.timelines = []
+    return doc
   }
 }
 
@@ -273,7 +281,7 @@ export function migrateShow(raw: unknown, extraLibraryProfiles: FixtureProfile[]
   if (version <= CURRENT_SCHEMA_VERSION) delete doc.cues
   const defaults: Document = { id: 'recovered-show', name: 'Recovered show', createdAt: 0, updatedAt: 0, masterIntensity: 255, bpm: 120 }
   for (const [key, fallback] of Object.entries(defaults)) if (typeof doc[key] !== typeof fallback || (typeof doc[key] === 'number' && !Number.isFinite(doc[key]))) doc[key] = fallback
-  for (const key of ['fixtures', 'automations', 'presets', 'cueLists', 'midiMappings', 'effects', 'livePages', 'favoriteProfileIds', 'fixtureProfiles', 'colorFavorites']) {
+  for (const key of ['fixtures', 'automations', 'presets', 'cueLists', 'midiMappings', 'effects', 'livePages', 'favoriteProfileIds', 'fixtureProfiles', 'colorFavorites', 'timelines']) {
     if (!Array.isArray(doc[key])) {
       if (doc[key] !== undefined) doc.migrationInvalidFields = { ...record(doc.migrationInvalidFields), [key]: doc[key] }
       doc[key] = []
@@ -304,7 +312,7 @@ export function migrateShow(raw: unknown, extraLibraryProfiles: FixtureProfile[]
     }
   })
   if (record(doc.startup).mode !== 'restore' && record(doc.startup).mode !== 'none') doc.startup = { ...record(doc.startup), mode: 'none' }
-  doc.layout = { preview: true, palette: true, inspector: true, shortcuts: true, ...record(doc.layout) }
+  doc.layout = { preview: true, palette: true, inspector: true, shortcuts: true, timeline: true, ...record(doc.layout) }
   doc.preferences = { defaultFadeMs: 1000, pageFadeMs: 500, theme: 'dark', dmxProtocol: 'open-dmx-usb', ...record(doc.preferences) }
   if (!Array.isArray(doc.stageObjects)) doc.stageObjects = (Array.isArray(doc.previewTrusses) ? doc.previewTrusses : []).map((raw) => { const truss = record(raw); return { ...truss, kind: 'truss', trussShape: truss.shape, fill: 'none', opacity: 1 } })
   // Short names (LightKey Guide p.30): fixtures stored before schema v3

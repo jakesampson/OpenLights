@@ -507,24 +507,42 @@ describe('no background, no drag bar, drag from anywhere (Jake, 28 Nov 2026)', (
     expect(widgetEl().className).toContain('border-accent')
   })
 
-  it('drags from a step row in Edit mode, and a plain click still selects the cue', () => {
+  it('does NOT drag the widget from a step row in Edit mode — the row drags onto the timeline instead, and a plain click still selects the cue', () => {
+    // Timeline v1 (Jake, 2 Dec 2026): a cuelist step row is a drag
+    // source for the timeline (it carries the step's cue), so a press
+    // on it never arms a widget move — arming there would take
+    // pointer capture and break the native drag. The widget still
+    // drags from anywhere else on it, and a plain click on a row
+    // still selects the step.
     seedShow()
     renderInRoot(<App />)
     switchToLive()
     enterEditMode()
-    // Press on the step row and move past the threshold: the widget moves.
+    // The row is a timeline drag source, not a widget handle.
     const row = stepRow('001 Violet')
+    expect(row.getAttribute('data-timeline-step')).toBe('s1')
+    expect((row as HTMLElement).draggable).toBe(true)
+    // Press on the step row and move past the threshold: the widget
+    // does NOT move.
     act(() => { row.dispatchEvent(pointer('pointerdown', 100, 100)) })
+    act(() => { widgetEl().dispatchEvent(pointer('pointermove', 200, 150)) })
+    act(() => { widgetEl().dispatchEvent(pointer('pointerup', 200, 150, 0)) })
+    const unmoved = useShowStore.getState().show!.livePages![0].cueListWidgets![0]
+    expect(unmoved.x).toBe(20)
+    expect(unmoved.y).toBe(20)
+    // Press on the widget background (not a step row) and move the
+    // same way: the widget moves, as before.
+    act(() => { widgetEl().dispatchEvent(pointer('pointerdown', 100, 100)) })
     act(() => { widgetEl().dispatchEvent(pointer('pointermove', 200, 150)) })
     act(() => { widgetEl().dispatchEvent(pointer('pointerup', 200, 150, 0)) })
     const moved = useShowStore.getState().show!.livePages![0].cueListWidgets![0]
     expect(moved.x).toBe(120)
     expect(moved.y).toBe(70)
-    // The click that follows the drag's pointerup is swallowed, so the
-    // row under the pointer is not selected by the drag.
+    // The click that follows the widget drag's pointerup is swallowed
+    // (one shot), so the row under the pointer is not selected by it.
     act(() => { row.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
     expect(stepRow('001 Violet').className).not.toContain('bg-panel')
-    // A plain click (no movement) on the other row selects it instead.
+    // A plain click (no movement) on the other row selects it.
     const row2 = stepRow('002 Blue')
     act(() => { row2.dispatchEvent(pointer('pointerdown', 100, 100)) })
     act(() => { row2.dispatchEvent(pointer('pointerup', 100, 100, 0)) })

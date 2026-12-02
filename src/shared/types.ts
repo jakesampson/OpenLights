@@ -249,6 +249,39 @@ export interface CueListGroupDef {
   afterStepId?: string | null
 }
 
+/** A song on the Timeline (Jake, 2 Dec 2026): an audio file reference
+ *  plus the markers that fire cues from its playhead. The audio bytes
+ *  are never stored in the show file — only the path, so a song whose
+ *  file moved still keeps its markers and shows "audio file missing".
+ *  `durationSec` is cached from the decoded file when it was last
+ *  loaded; the waveform falls back to the markers' span when it is
+ *  unknown. */
+export interface TimelineSongDef {
+  id: string
+  name: string
+  /** Filesystem path to the audio file (mp3/wav/m4a/mp4 — whatever
+   *  Chromium's decoder accepts). Absent = no file picked yet. */
+  audioPath?: string
+  /** Beats per minute, for the beat grid and snap-to-beat. */
+  bpm: number
+  /** Cached decoded length in seconds (see above). */
+  durationSec?: number
+  markers: TimelineMarkerDef[]
+}
+
+/** One cue on the Timeline, at an exact time in the song (Jake,
+ *  2 Dec 2026): the same model as a cuelist step's step.cue — the
+ *  marker's cue is a full, separate copy, and deleting the marker
+ *  deletes its cue with it. The cue's own fadeMs is the transition
+ *  into it when the playhead reaches it (there is no list-transition
+ *  fade on a timeline — the playhead IS the transition). */
+export interface TimelineMarkerDef {
+  id: string
+  /** Seconds from the start of the song. */
+  timeSec: number
+  cue: CueDef
+}
+
 export interface CueListDef {
   id: string
   name: string
@@ -640,7 +673,10 @@ export interface ShowDef {
   fixtureProfiles?: FixtureProfile[]
   favoriteProfileIds?: string[]
   stageObjects?: StageObject[]
-  layout?: { preview: boolean; palette: boolean; inspector: boolean; shortcuts: boolean }
+  layout?: { preview: boolean; palette: boolean; inspector: boolean; shortcuts: boolean; timeline?: boolean }
+  /** Timeline songs (Jake, 2 Dec 2026): the audio-driven cue lists.
+   *  Absent (old shows) = no songs. */
+  timelines?: TimelineSongDef[]
   /** When true, switching Live pages releases cues instead of restoring that page's active levels. */
   deactivateOnPageSwitch?: boolean
   /** The cue to restore on load, by the id of the INLINE cue that holds
