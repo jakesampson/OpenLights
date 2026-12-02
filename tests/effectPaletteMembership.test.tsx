@@ -146,6 +146,34 @@ describe('explicit Add to Preset Palette', () => {
     expect(effectRowOuter('eff-1')).toBeNull()
   })
 
+  it('double-clicking the palette row to open the editor leaves the stored switch where it was (Jake, 2 Dec 2026)', () => {
+    setupShow()
+    act(() => {
+      useShowStore.setState({ effects: [effect({ inPalette: true, enabled: true })] })
+    })
+    renderInRoot(<GroupsPresetsPanel />)
+    const row = () => container?.querySelector('[data-palette-row="effect:eff-1"] [role="treeitem"]') as HTMLElement | null
+    expect(row()).not.toBeNull()
+    // The two clicks of a double-click, dispatched without a render
+    // between them (the fast double-click that left the effect off half
+    // the time the editor was opened): both must read the live store,
+    // so they cancel out and the stored switch ends where it started.
+    act(() => {
+      row()!.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+      row()!.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+      row()!.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }))
+    })
+    expect(useShowStore.getState().effects[0].enabled).toBe(true)
+    // And from off: the double-click leaves it off.
+    act(() => { useShowStore.getState().updateEffect('eff-1', { enabled: false }) })
+    act(() => {
+      row()!.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+      row()!.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+      row()!.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }))
+    })
+    expect(useShowStore.getState().effects[0].enabled).toBe(false)
+  })
+
   it('the Design effect indicator menu offers Add to Preset Palette, and it shows the row', () => {
     setupShow()
     act(() => {

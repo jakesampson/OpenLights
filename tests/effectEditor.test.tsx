@@ -1604,3 +1604,73 @@ describe('live-effect draft sessions from the palette (Jake, 22 Nov 2026)', () =
     expect(state.editingEffectId).toBeNull()
   })
 })
+
+describe('right-click Add to Preset Palette while adding an effect (Jake, 2 Dec 2026)', () => {
+  const menuItem = (label: string) => {
+    const menu = container?.querySelector('[role="menu"]') as HTMLElement | null
+    expect(menu).not.toBeNull()
+    const found = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].find((item) => item.textContent === label) as HTMLElement | undefined
+    expect(found).toBeDefined()
+    return found!
+  }
+
+  it('right-clicking a built-in tile saves it to the palette as a project effect', () => {
+    setShow()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<DesignTab />)
+    // A tile click only previews — nothing is added.
+    const tile = templateTile('Beat Flash')
+    act(() => { tile.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    act(() => { menuItem('Add to Preset Palette').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].name).toBe('Beat Flash')
+    expect(state.effects[0].attribute).toBe('intensity')
+    expect(state.effects[0].fixtureIds).toEqual(['fx1'])
+    expect(state.effects[0].enabled).toBe(true)
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(state.previewEffect).toBeNull()
+  })
+
+  it('right-clicking a built-in tile while previewing it still saves the template, not the preview', () => {
+    setShow()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<DesignTab />)
+    act(() => { templateTile('Beat Flash').click() })
+    expect(useShowStore.getState().previewEffect?.name).toBe('Beat Flash')
+    const tile = templateTile('Beat Flash')
+    act(() => { tile.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    act(() => { menuItem('Add to Preset Palette').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(state.previewEffect).toBeNull()
+  })
+
+  it('right-clicking a saved template saves the applied effect to the palette', () => {
+    setShow()
+    seedSavedTemplate()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<DesignTab />)
+    const tile = savedTemplateTile('Chase Dimmer')
+    act(() => { tile.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    act(() => { menuItem('Add to Preset Palette').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].name).toBe('Chase Dimmer')
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(state.effects[0].enabled).toBe(true)
+  })
+
+  it('right-clicking the editor saves the effect being edited to the palette', () => {
+    setShow()
+    act(() => { useShowStore.getState().addEffect({ ...chaseEffect(), inPalette: false }) })
+    act(() => { useShowStore.getState().startEditingLiveEffect('e-chase') })
+    renderInRoot(<DesignTab />)
+    const editor = container?.querySelector('[data-testid="effect-editor"]') as HTMLElement | null
+    expect(editor).not.toBeNull()
+    act(() => { editor!.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    act(() => { menuItem('Add to Preset Palette').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    expect(useShowStore.getState().effects[0].inPalette).toBe(true)
+  })
+})

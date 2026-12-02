@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { EffectDef } from '../src/shared/types'
-import { activeOwnedEffects } from '../src/renderer/src/lib/effectOwnership'
+import { activeOwnedEffects, withEditingEffectPreview } from '../src/renderer/src/lib/effectOwnership'
 
 const effect = (id: string, owner?: EffectDef['owner'], enabled = true): EffectDef => ({ id, name: id, fixtureIds: [], attribute: 'intensity', waveform: 'sine', speed: 1, syncToBpm: false, size: 255, offset: 0, enabled, phaseSpread: 0, owner })
 describe('effect ownership', () => {
@@ -31,5 +31,28 @@ describe('effect ownership', () => {
     const owned = [effect('solo', { type: 'preset', id: 'p' }, false)]
     expect(activeOwnedEffects(owned, { presets: [], sequences: [], cues: {} }).map((item) => item.id)).toEqual([])
     expect(activeOwnedEffects(owned, { presets: ['p'], sequences: [], cues: {} }).map((item) => item.id)).toEqual(['solo'])
+  })
+
+  it('forces the effect being edited on while the editor is open (Jake, 2 Dec 2026)', () => {
+    // The Design preview must show the effect being built, whatever its
+    // stored switch or owner says — opening the editor by double-clicking
+    // the palette row must never leave it dark. The stored record is
+    // never touched; closing the editor hands back to the stored state.
+    const off = effect('dim', undefined, false)
+    const on = withEditingEffectPreview([], off)
+    expect(on).toHaveLength(1)
+    expect(on[0].enabled).toBe(true)
+    expect(off.enabled).toBe(false)
+    // Already running: the forced copy replaces the runtime copy, so
+    // the effect is never applied twice.
+    const running = [effect('dim', undefined, true), effect('other', undefined, true)]
+    const again = withEditingEffectPreview(running, effect('dim', undefined, false))
+    expect(again.map((item) => item.id)).toEqual(['other', 'dim'])
+    expect(again.find((item) => item.id === 'dim')?.enabled).toBe(true)
+    // An owned effect whose owner is inactive still previews while
+    // being edited; no editing effect returns the set unchanged.
+    const owned = effect('owned', { type: 'preset', id: 'p' }, false)
+    expect(withEditingEffectPreview([], owned)).toHaveLength(1)
+    expect(withEditingEffectPreview(running)).toBe(running)
   })
 })

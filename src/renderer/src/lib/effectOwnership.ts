@@ -28,6 +28,22 @@ export function activeOwnedEffects(effects: EffectDef[], active: { presets: stri
   })
 }
 
+/**
+ * The effects the output loop runs while an effect is open in the
+ * editor (Jake, 2 Dec 2026 — the Design preview must show the effect
+ * being built): the effect being edited runs with `enabled` forced on,
+ * whatever its stored switch or owner says — like the chooser preview,
+ * the edit is what the user is looking at. Closing the editor hands
+ * the rig back to the stored state; the stored record is never touched
+ * here. The forced copy replaces any runtime copy of the same id, so
+ * the effect is never applied twice (an 'add' blend would double
+ * otherwise). No editing effect returns the runtime set unchanged.
+ */
+export function withEditingEffectPreview(runtimeEffects: EffectDef[], editingEffect?: EffectDef): EffectDef[] {
+  if (!editingEffect) return runtimeEffects
+  return [...runtimeEffects.filter((e) => e.id !== editingEffect.id), { ...editingEffect, enabled: true }]
+}
+
 /** Colour attributes a colour effect writes (patternRuntime's
  *  writeColor): RGB, or CMY on a CMY fixture — never white / amber /
  *  UV / lime, so a static white in the same cue is not the effect's to

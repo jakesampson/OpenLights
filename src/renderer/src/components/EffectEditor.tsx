@@ -269,6 +269,7 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
   const setEditingEffectId = useShowStore((s) => s.setEditingEffectId)
   const previewEffectTemplateId = useShowStore((s) => s.previewEffectTemplateId)
   const setPreviewEffect = useShowStore((s) => s.setPreviewEffect)
+  const setEffectInPalette = useShowStore((s) => s.setEffectInPalette)
   const [query, setQuery] = useState('')
   const [mode, setMode] = useState<'templates' | 'template-editor'>('templates')
   const [hoveredId, setHoveredId] = useState<string | null>(null)
@@ -286,6 +287,20 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     window.addEventListener('pointerdown', close)
     return () => window.removeEventListener('pointerdown', close)
   }, [templateMenu])
+  // Right-click menu on a built-in template tile (Jake, 2 Dec 2026):
+  // a tile click only previews (transient), so saving it to the palette
+  // has to create the project effect first — the menu does both in one
+  // action. Same outside-click close as the template menu.
+  const [tileMenu, setTileMenu] = useState<{ x: number; y: number; id: string } | null>(null)
+  const tileMenuRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!tileMenu) return
+    const close = (event: PointerEvent) => {
+      if (tileMenuRef.current && !tileMenuRef.current.contains(event.target as Node)) setTileMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    return () => window.removeEventListener('pointerdown', close)
+  }, [tileMenu])
   /** An effect already controls this property — LightKey asks Replace or Overlay (p.152). */
   const [conflict, setConflict] = useState<{ apply: () => void; existing: EffectDef } | null>(null)
   // The template editor opens on the property the wand menu picked.
@@ -387,6 +402,46 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
       openEditor(effect.id)
     }
     const clash = existingFor(template.property)
+    if (clash && !conflict) {
+      setConflict({ apply: run, existing: clash })
+      return
+    }
+    run()
+  }
+
+  // Right-click save on a built-in tile (Jake, 2 Dec 2026): a tile
+  // click only previews, so the save creates the project effect from
+  // the template first, then puts it in the palette — one action, no
+  // extra steps. Same Replace/Overlay conflict flow as Add: a second
+  // enabled effect on the same property asks first instead of
+  // silently stacking on top of the one already running.
+  const saveTileToPalette = (template: LightKeyTemplate) => {
+    setTileMenu(null)
+    setPreviewEffect(null)
+    const run = () => {
+      addEffect({ ...createEffectFromTemplate(template, targetFixtureIds), inPalette: true })
+    }
+    const clash = existingFor(template.property)
+    if (clash && !conflict) {
+      setConflict({ apply: run, existing: clash })
+      return
+    }
+    run()
+  }
+
+  // Right-click save on a saved template (Jake, 2 Dec 2026): applying
+  // a template creates the project effect, then it goes in the palette
+  // — one action. Same conflict flow as Apply.
+  const saveProjectTemplateToPalette = (id: string) => {
+    setTemplateMenu(null)
+    setPreviewEffect(null)
+    const template = projectTemplates.find((t) => t.id === id)
+    if (!template) return
+    const run = () => {
+      const newId = applyEffectTemplate(id)
+      if (newId) setEffectInPalette(newId, true)
+    }
+    const clash = existingFor(template.attribute)
     if (clash && !conflict) {
       setConflict({ apply: run, existing: clash })
       return
@@ -663,6 +718,15 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
           setHoveredId((current) => (current === template.id ? null : current))
         }}
         onClick={() => { if (!grayed) togglePreview(template) }}
+        onContextMenu={(event) => {
+          // Right-click save (Jake, 2 Dec 2026): a tile click only
+          // previews, so the palette save lives on right-click. A
+          // greyed tile (not effectable for the selection) offers
+          // nothing — there is no effect to save.
+          if (grayed) return
+          event.preventDefault(); event.stopPropagation()
+          setTileMenu({ x: event.clientX, y: event.clientY, id: template.id })
+        }}
         onKeyDown={(event) => {
           if (grayed || event.repeat || (event.key !== 'Enter' && event.key !== ' ')) return
           event.preventDefault()
@@ -828,6 +892,8 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
           } else if (action === 'duplicate') duplicateEffectTemplate(id)
           else if (action === 'delete') {
             if (template && confirm(`Delete template “${template.name}”?`)) deleteEffectTemplate(id)
+          } else if (action === 'add-to-palette') {
+            saveProjectTemplateToPalette(id)
           } else if (action === 'new-preset' || action === 'new-preset-snapshot' || action === 'new-group' || action === 'new-sequence') {
             // The palette owns the composer; ask it to open (same event
             // shape the palette's own menu uses internally).
@@ -835,12 +901,27 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
           }
         }}
       />}
+      {tileMenu && (() => {
+        const template = [...visibleSections.flatMap((s) => s.templates)].find((t) => t.id === tileMenu.id)
+        if (!template) return null
+        return (
+          <TileContextMenu
+            x={tileMenu.x}
+            y={tileMenu.y}
+            templateName={template.name}
+            menuRef={tileMenuRef}
+            onClose={() => setTileMenu(null)}
+            onAddToPalette={() => saveTileToPalette(template)}
+          />
+        )
+      })()}
     </div>
   )
 }
 
 type EffectTemplateMenuAction =
   | 'apply' | 'edit' | 'rename' | 'duplicate' | 'delete'
+  | 'add-to-palette'
   | 'new-preset' | 'new-preset-snapshot' | 'new-group' | 'new-sequence'
 
 // Right-click menu on a saved effect template, modelled on LightKey's
@@ -876,6 +957,8 @@ function EffectTemplateContextMenu({ x, y, templateId, templateName, menuRef, on
       {item('apply', 'Apply')}
       {item('edit', 'Edit')}
       <div className="my-1 border-t border-line" />
+      {item('add-to-palette', 'Add to Preset Palette')}
+      <div className="my-1 border-t border-line" />
       {item('rename', 'Rename')}
       {item('duplicate', 'Duplicate')}
       {item('delete', 'Delete')}
@@ -884,6 +967,26 @@ function EffectTemplateContextMenu({ x, y, templateId, templateName, menuRef, on
       {item('new-preset-snapshot', 'New Preset With Snapshot')}
       {item('new-group', 'New Group')}
       {item('new-sequence', 'New Sequence')}
+      <div className="my-1 border-t border-line" />
+      <button type="button" role="menuitem" className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2" onClick={onClose}>Close</button>
+    </div>
+  )
+}
+
+/** Right-click menu on a built-in template tile (Jake, 2 Dec 2026): the
+ *  tile click only previews, so the one action here saves the template
+ *  as a project effect and puts it in the palette. Same clamp and
+ *  styling as the saved-template menu. */
+function TileContextMenu({ x, y, templateName, menuRef, onClose, onAddToPalette }: {
+  x: number; y: number; templateName: string
+  menuRef: { current: HTMLDivElement | null }
+  onClose: () => void
+  onAddToPalette: () => void
+}) {
+  const pos = useClampedMenuPosition(x, y, menuRef)
+  return (
+    <div ref={menuRef} role="menu" aria-label={`${templateName} actions`} className="fixed z-[300] min-w-56 rounded border border-line bg-panel p-1 shadow-xl" style={{ left: pos.left, top: pos.top }}>
+      <button type="button" role="menuitem" className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2" onClick={onAddToPalette}>Add to Preset Palette</button>
       <div className="my-1 border-t border-line" />
       <button type="button" role="menuitem" className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2" onClick={onClose}>Close</button>
     </div>
@@ -3083,6 +3186,7 @@ export function EffectEditor({ effectTabHost, effectToolsHost, movementChartHost
   const duplicateEffect = useShowStore((s) => s.duplicateEffect)
   const deleteEffectAndKeepValues = useShowStore((s) => s.deleteEffectAndKeepValues)
   const saveEffectTemplate = useShowStore((s) => s.saveEffectTemplate)
+  const setEffectInPalette = useShowStore((s) => s.setEffectInPalette)
   const editingEffectTemplateId = useShowStore((s) => s.editingEffectTemplateId)
   const cancelEditingEffectTemplate = useShowStore((s) => s.cancelEditingEffectTemplate)
   const [savingTemplate, setSavingTemplate] = useState(false)
@@ -3090,6 +3194,21 @@ export function EffectEditor({ effectTabHost, effectToolsHost, movementChartHost
   const [includeFixtureOrder, setIncludeFixtureOrder] = useState(true)
   const [menuOpen, setMenuOpen] = useState(false)
   const [activeCurveComponent, setActiveCurveComponent] = useState('')
+  // Right-click menu on the editor itself (Jake, 2 Dec 2026): saving
+  // the effect being built to the palette has to be reachable while
+  // adding it, not only from the Design indicator or the palette row.
+  // Same Add/Remove pair and wording as those surfaces.
+  const [paletteMenu, setPaletteMenu] = useState<{ x: number; y: number } | null>(null)
+  const paletteMenuRef = useRef<HTMLDivElement>(null)
+  const paletteMenuPos = useClampedMenuPosition(paletteMenu?.x ?? 0, paletteMenu?.y ?? 0, paletteMenuRef)
+  useEffect(() => {
+    if (!paletteMenu) return
+    const close = (event: PointerEvent) => {
+      if (paletteMenuRef.current && !paletteMenuRef.current.contains(event.target as Node)) setPaletteMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    return () => window.removeEventListener('pointerdown', close)
+  }, [paletteMenu])
 
   useEffect(() => {
     setActiveCurveComponent(effect?.curveComponents?.[0]?.component ?? '')
@@ -3209,7 +3328,20 @@ export function EffectEditor({ effectTabHost, effectToolsHost, movementChartHost
   const hasHosts = Boolean(effectTabHost && effectToolsHost)
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 overflow-y-auto p-2" data-testid="effect-editor">
+    <div
+      className="flex h-full min-h-0 flex-col gap-2 overflow-y-auto p-2"
+      data-testid="effect-editor"
+      onContextMenu={(event) => {
+        // Right-click save (Jake, 2 Dec 2026). Text fields keep their
+        // native menu (copy/paste); everywhere else the editor offers
+        // the palette save. A template working copy saves its own flag:
+        // Cancel discards the copy (and the flag with it), Update keeps
+        // the copy as an ordinary effect, flag included.
+        if ((event.target as HTMLElement).closest('input, textarea, select, [contenteditable]')) return
+        event.preventDefault(); event.stopPropagation()
+        setPaletteMenu({ x: event.clientX, y: event.clientY })
+      }}
+    >
       {hasHosts ? (
         <>{tabNode}{toolsNode}</>
       ) : (
@@ -3274,6 +3406,18 @@ export function EffectEditor({ effectTabHost, effectToolsHost, movementChartHost
           {kind === 'movement' && <MovementParams effect={effect} update={update} />}
         </div>
       </div>
+      {paletteMenu && (
+        <div ref={paletteMenuRef} role="menu" aria-label="Effect actions" className="fixed z-[300] min-w-48 rounded border border-line bg-panel p-1 shadow-xl" style={{ left: paletteMenuPos.left, top: paletteMenuPos.top }}>
+          <button
+            type="button" role="menuitem"
+            className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2"
+            onClick={() => { setEffectInPalette(effect.id, effect.inPalette === false); setPaletteMenu(null) }}
+          >
+            {effect.inPalette === false ? 'Add to Preset Palette' : 'Remove from Preset Palette'}
+          </button>
+          <button type="button" role="menuitem" className="block w-full rounded px-3 py-2 text-left text-xs hover:bg-panel2" onClick={() => setPaletteMenu(null)}>Close</button>
+        </div>
+      )}
     </div>
   )
 }

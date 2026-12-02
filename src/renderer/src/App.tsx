@@ -38,7 +38,7 @@ import { orderedLiveControls } from './lib/cuePriority'
 import { configureAmbienceFixtures } from './lib/ndiAmbience'
 import { ensureNdiSession, getNdiSessionState, initNdiSession, setSessionActive, useNdiSession } from './lib/ndiSession'
 import { findNdiScreen } from '@shared/ndiAmbience'
-import { activeOwnedEffects, cueEffectOwnedChannels, stripEffectOwnedAttributes } from './lib/effectOwnership'
+import { activeOwnedEffects, cueEffectOwnedChannels, stripEffectOwnedAttributes, withEditingEffectPreview } from './lib/effectOwnership'
 import { resolveTimelineLayer } from './lib/timelineLayer'
 import { dimmerEffectOwnedChannels, liveBaseValues, stripOwnedDimmerChannels } from './lib/effectDimmerOwnership'
 import { ContextMenu } from './components/ContextMenu'
@@ -484,13 +484,18 @@ export default function App() {
     () => activeOwnedEffects(effects, { presets: activePresetIds, sequences: activeSequenceIds, cues: activeLiveValues, liveEffects: [...activeLiveEffectIds(show?.livePages, activeLiveValues), ...activeCueEffectIds(show?.livePages, activeLiveValues), ...(resolveActiveCue({ show, cueLists, activeCueRef })?.effectIds ?? []), ...timelineResolved.effectIds] }),
     [effects, activePresetIds, activeSequenceIds, activeLiveValues, show?.livePages, show, cueLists, activeCueRef, timelineResolved]
   )
+  const editingEffect = editingEffectId ? effects.find((e) => e.id === editingEffectId) : undefined
+  const previewEffects = useMemo(
+    () => withEditingEffectPreview(runtimeEffects, editingEffect),
+    [runtimeEffects, editingEffect]
+  )
   // The LED channels a running Dimmer effect owns on virtual-dimmer
   // fixtures (Jake, 28 Nov 2026 — the layering blank): the preset/live/
   // override patches must not write these, or their explicit zeros sit
   // above the effect layer and blank the rig.
   const ownedDimmerChannels = useMemo(
-    () => dimmerEffectOwnedChannels(show?.fixtures ?? [], runtimeEffects),
-    [show?.fixtures, runtimeEffects]
+    () => dimmerEffectOwnedChannels(show?.fixtures ?? [], previewEffects),
+    [show?.fixtures, previewEffects]
   )
 
   useEffect(() => {
@@ -499,7 +504,7 @@ export default function App() {
     // It is session-only (never in show.effects), so it can never be
     // captured into a cue or survive a reload.
     configureEffects({
-      effects: [...runtimeEffects, ...(previewEffect ? [previewEffect] : [])],
+      effects: [...previewEffects, ...(previewEffect ? [previewEffect] : [])],
       fixtures: show?.fixtures ?? [],
       movementPaths: show?.movementPaths ?? [],
       bpm,
@@ -507,7 +512,7 @@ export default function App() {
       blackout,
       baseValues: baseAttributeValues
     })
-  }, [runtimeEffects, previewEffect, show?.fixtures, bpm, master, blackout, baseAttributeValues])
+  }, [previewEffects, previewEffect, show?.fixtures, bpm, master, blackout, baseAttributeValues])
 
   useEffect(() => {
     // Sequences can be started globally or dropped onto a live cue; an active

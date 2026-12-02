@@ -1018,13 +1018,24 @@ export function GroupsPresetsPanel() {
                     // effects stop) and the effect runs until clicked off.
                     // Shift/Cmd/Ctrl-click toggles just this effect on top
                     // of what is already selected, as before.
+                    // Read the live store, not the render closure: the
+                    // two clicks of a double-click to open the editor
+                    // otherwise both read the pre-click state and both
+                    // take the same branch, so the effect ends toggled
+                    // off half the time the editor is opened (Jake,
+                    // 2 Dec 2026). With fresh state the two clicks
+                    // cancel out and the double-click leaves the stored
+                    // switch where it was.
+                    const now = useShowStore.getState()
+                    const current = now.effects.find((item) => item.id === effect.id)
+                    const enabled = current?.enabled ?? false
                     const additive = event.shiftKey || event.metaKey || event.ctrlKey
                     if (additive) {
-                      updateEffect(effect.id, { enabled: !effect.enabled })
+                      updateEffect(effect.id, { enabled: !enabled })
                       selectItem(item, true)
                       return
                     }
-                    const only = effect.enabled && !effects.some((other) => other.enabled && other.id !== effect.id) && activePresetIds.length === 0
+                    const only = enabled && !now.effects.some((other) => other.enabled && other.id !== effect.id) && now.activePresetIds.length === 0
                     if (only) {
                       setActiveEffects([])
                       setSelected([])
