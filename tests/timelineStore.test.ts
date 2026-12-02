@@ -9,6 +9,7 @@
 // mode / app-lock gating.
 import { describe, expect, it, vi } from 'vitest'
 import { collectInlineCues, useShowStore } from '../src/renderer/src/stores/showStore'
+import { resolveMarkerCue } from '../src/renderer/src/lib/timelineLayer'
 import { migrateShow } from '../src/shared/migrations'
 import { CURRENT_SCHEMA_VERSION } from '../src/shared/migrations'
 import type { ShowDef, TimelineRef } from '../src/shared/types'
@@ -589,5 +590,183 @@ describe('mode and lock gating', () => {
     expect(s().unlockApp('')).toBe(true)
     expect(s().addTimelineSong('Song', '/music/a.mp3')).toBeTruthy()
     expect(songs()).toHaveLength(1)
+  })
+})
+
+describe('one cue per marker (Jake, 2 Dec 2026)', () => {
+  const stepCuePresets = () => s().cueLists[0].steps[0].cue.presetIds
+  const buttonCuePresets = () => s().show?.livePages?.[0].controls[0].cue?.presetIds
+
+  it('a cue drop at creation keeps only the cue reference', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [cueRef(), presetRef('preset-red')])
+    expect(song().markers).toHaveLength(1)
+    expect(markerAt(0).refs).toEqual([cueRef()])
+  })
+
+  it('a second cue drop replaces the marker\'s cue; the old cue is untouched', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, stepRef())
+    const markerId = markerAt(0).id
+    s().addToTimelineMarker(id, markerId, [cueRef()])
+    expect(markerAt(0)).toMatchObject({ timeSec: 5 })
+    expect(markerAt(0).refs).toEqual([cueRef()])
+    expect(stepCuePresets()).toEqual(['preset-blue'])
+    expect(buttonCuePresets()).toEqual(['preset-red'])
+  })
+
+  it('a cue drop onto a preset-only marker replaces all its refs', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red'), presetRef('preset-blue')])
+    const markerId = markerAt(0).id
+    s().addToTimelineMarker(id, markerId, [stepRef()])
+    expect(markerAt(0).refs).toEqual([stepRef()])
+  })
+
+  it('a preset drop onto a cue marker lands in the cue; the marker refs are unchanged', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, stepRef())
+    const markerId = markerAt(0).id
+    s().addToTimelineMarker(id, markerId, [presetRef('preset-red')])
+    expect(markerAt(0).refs).toEqual([stepRef()])
+    expect(stepCuePresets()).toEqual(['preset-blue', 'preset-red'])
+  })
+
+  it('an effect drop onto a cue marker lands in the cue\'s effects', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, stepRef())
+    const markerId = markerAt(0).id
+    s().addToTimelineMarker(id, markerId, [{ kind: 'effect', effectId: 'fx1' }])
+    expect(markerAt(0).refs).toEqual([stepRef()])
+    expect(s().cueLists[0].steps[0].cue.effectIds).toEqual(['fx1'])
+  })
+
+  it('dropping an item the cue already holds changes nothing', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, stepRef())
+    const markerId = markerAt(0).id
+    const before = s().cueLists[0].steps[0].cue
+    s().addToTimelineMarker(id, markerId, [presetRef('preset-blue')])
+    expect(s().cueLists[0].steps[0].cue).toBe(before)
+  })
+
+  it('a multi-select preset drop still makes one marker holding them all', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red'), presetRef('preset-blue')])
+    expect(song().markers).toHaveLength(1)
+    expect(markerAt(0).refs).toEqual([presetRef('preset-red'), presetRef('preset-blue')])
+  })
+})
+
+describe('resolveMarkerCue (Jake, 2 Dec 2026 — the marker inspector shows the cue, not its name)', () => {
+  it('resolves a step-ref marker to the step\'s cue and its holder', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, stepRef())
+    const resolved = resolveMarkerCue(markerAt(0), s().show, s().cueLists)
+    expect(resolved?.cue.id).toBe('cue-step')
+    expect(resolved?.holder).toEqual({ kind: 'step', listId: 'list1', stepId: 's1' })
+  })
+
+  it('resolves a button-cue marker to the button\'s cue and its holder', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, cueRef())
+    const resolved = resolveMarkerCue(markerAt(0), s().show, s().cueLists)
+    expect(resolved?.cue.id).toBe('cue-btn')
+    expect(resolved?.holder).toEqual({ kind: 'button', pageId: 'page', controlId: 'b1' })
+  })
+
+  it('returns null for a preset-only marker', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    expect(resolveMarkerCue(markerAt(0), s().show, s().cueLists)).toBeNull()
+  })
+
+  it('returns null when the cue reference is dangling', () => {
+    const show = testShow()
+    show.livePages[0].controls[0].cue = undefined
+    s().setShow(show)
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, cueRef())
+    expect(resolveMarkerCue(markerAt(0), s().show, s().cueLists)).toBeNull()
+  })
+})
+
+describe('marker migration: one cue per marker (Jake, 2 Dec 2026)', () => {
+  const mixedShow = (refs: TimelineRef[]) => {
+    const show = testShow()
+    show.schemaVersion = 8
+    show.timelines = [{ id: 'song1', name: 'Song', bpm: 113, markers: [{ id: 'm1', timeSec: 5, fadeMs: 1000, refs }] }]
+    return show
+  }
+
+  it('moves standalone refs into the cue, preserving order, and keeps only the cue ref', () => {
+    const migrated = migrateShow(mixedShow([presetRef('preset-red'), stepRef(), { kind: 'effect', effectId: 'fx1' }]), [])
+    expect(migrated.timelines![0].markers[0].refs).toEqual([stepRef()])
+    const stepCue = migrated.cueLists[0].steps[0].cue
+    expect(stepCue.presetIds).toEqual(['preset-red', 'preset-blue'])
+    expect(stepCue.effectIds).toEqual(['fx1'])
+  })
+
+  it('keeps only the first cue reference when a marker holds two; both cues are untouched', () => {
+    const migrated = migrateShow(mixedShow([cueRef(), stepRef()]), [])
+    expect(migrated.timelines![0].markers[0].refs).toEqual([cueRef()])
+    expect(migrated.livePages[0].controls[0].cue?.presetIds).toEqual(['preset-red'])
+    expect(migrated.cueLists[0].steps[0].cue.presetIds).toEqual(['preset-blue'])
+  })
+
+  it('leaves a clean single-cue marker and its cue untouched', () => {
+    const migrated = migrateShow(mixedShow([stepRef()]), [])
+    expect(migrated.timelines![0].markers[0].refs).toEqual([stepRef()])
+    expect(migrated.cueLists[0].steps[0].cue.presetIds).toEqual(['preset-blue'])
+  })
+
+  it('leaves a preset-only marker untouched', () => {
+    const migrated = migrateShow(mixedShow([presetRef('preset-red'), presetRef('preset-blue')]), [])
+    expect(migrated.timelines![0].markers[0].refs).toEqual([presetRef('preset-red'), presetRef('preset-blue')])
+  })
+})
+
+describe('palette→Live drop stores the preset once (Jake, 2 Dec 2026)', () => {
+  const freshControl = () => {
+    const controls = s().show?.livePages?.[0].controls ?? []
+    return controls.find((c) => c.id !== 'b1' && c.id !== 'b2')!
+  }
+
+  it('a preset drop mints a cue and leaves the button\'s own lists empty', () => {
+    s().setShow(testShow())
+    s().dropOnLivePage({ presetIds: ['preset-red'], sequenceIds: [], effectIds: [] }, { kind: 'page', x: 0, y: 200 })
+    expect(s().show?.livePages?.[0].controls).toHaveLength(3)
+    const fresh = freshControl()
+    expect(fresh.cue?.presetIds).toEqual(['preset-red'])
+    expect(fresh.presetIds).toEqual([])
+    expect(fresh.sequenceIds).toEqual([])
+  })
+
+  it('an effect drop still lands on the button\'s own lists, with no cue minted', () => {
+    s().setShow(testShow())
+    s().dropOnLivePage({ presetIds: [], sequenceIds: [], effectIds: ['fx1'] }, { kind: 'page', x: 0, y: 200 })
+    const fresh = freshControl()
+    expect(fresh.cue).toBeUndefined()
+    expect(fresh.effectIds).toEqual(['fx1'])
+  })
+
+  it('a second preset dropped onto the button joins the cue; the button\'s own lists stay empty', () => {
+    s().setShow(testShow())
+    s().dropOnLivePage({ presetIds: ['preset-red'], sequenceIds: [], effectIds: [] }, { kind: 'page', x: 0, y: 200 })
+    const freshId = freshControl().id
+    s().dropOnLivePage({ presetIds: ['preset-blue'], sequenceIds: [], effectIds: [] }, { kind: 'cue', cueId: freshId })
+    const after = s().show?.livePages?.[0].controls.find((c) => c.id === freshId)!
+    expect(after.cue?.presetIds).toEqual(['preset-red', 'preset-blue'])
+    expect(after.presetIds).toEqual([])
   })
 })

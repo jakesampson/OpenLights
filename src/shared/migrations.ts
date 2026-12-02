@@ -550,6 +550,65 @@ export function migrateShow(raw: unknown, extraLibraryProfiles: FixtureProfile[]
       return !Array.isArray(marker.refs) || (marker.refs as unknown[]).length > 0
     })
   }
+  // One cue per marker (Jake, 2 Dec 2026 — the marker inspector
+  // shows the cue's Get Info, never a second cue): a marker that
+  // mixes a cue / step reference with standalone preset / effect /
+  // sequence references hands those references to the cue — the
+  // refs that precede the cue reference go before the cue's own
+  // contents, the refs that follow it go after, so the fired look
+  // is unchanged — and the marker keeps only the cue reference. A
+  // marker with two cue references keeps the first; the other cue
+  // is untouched. A marker with no cue reference is unchanged.
+  for (const rawSong of doc.timelines as unknown[]) {
+    const song = record(rawSong)
+    if (!Array.isArray(song.markers)) continue
+    for (const rawMarker of song.markers as unknown[]) {
+      const marker = record(rawMarker)
+      if (!Array.isArray(marker.refs)) continue
+      const refs = marker.refs as unknown[]
+      // A marker holding only its cue reference is already clean —
+      // leave it (and its cue) completely untouched.
+      if (refs.length === 1) continue
+      const cueIndex = refs.findIndex((raw) => { const ref = record(raw); return ref.kind === 'cue' || ref.kind === 'step' })
+      if (cueIndex < 0) continue
+      const cueRef = record(refs[cueIndex])
+      let cueRecord: Record<string, unknown> | null = null
+      if (cueRef.kind === 'step') {
+        for (const rawList of doc.cueLists as unknown[]) {
+          const list = record(rawList)
+          if (list.id !== cueRef.listId || !Array.isArray(list.steps)) continue
+          for (const rawStep of list.steps as unknown[]) {
+            const step = record(rawStep)
+            if (step.id === cueRef.stepId && step.cue) cueRecord = record(step.cue)
+          }
+        }
+      } else {
+        for (const rawPage of doc.livePages as unknown[]) {
+          const page = record(rawPage)
+          if (page.id !== cueRef.pageId || !Array.isArray(page.controls)) continue
+          for (const rawControl of page.controls as unknown[]) {
+            const control = record(rawControl)
+            if (control.id === cueRef.controlId && control.cue) cueRecord = record(control.cue)
+          }
+        }
+      }
+      if (!cueRecord) continue
+      const before = refs.slice(0, cueIndex)
+      const after = refs.slice(cueIndex + 1)
+      const merge = (key: string, kind: string, idKey: string) => {
+        const ids = [
+          ...before.filter((raw) => record(raw).kind === kind).map((raw) => record(raw)[idKey]),
+          ...((cueRecord as Record<string, unknown>)[key] as unknown[] ?? []),
+          ...after.filter((raw) => record(raw).kind === kind).map((raw) => record(raw)[idKey])
+        ].filter((id): id is string => typeof id === 'string')
+        ;(cueRecord as Record<string, unknown>)[key] = [...new Set(ids)]
+      }
+      merge('presetIds', 'preset', 'presetId')
+      merge('sequenceIds', 'sequence', 'sequenceId')
+      merge('effectIds', 'effect', 'effectId')
+      marker.refs = [refs[cueIndex]]
+    }
+  }
   doc.midiMappings = (doc.midiMappings as unknown[]).map((raw) => {
     const mapping = record(raw)
     return { ...mapping, trigger: mapping.trigger ?? (mapping.targetType === 'master' && mapping.midiType === 'cc' ? 'value' : 'press') }

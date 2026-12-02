@@ -58,6 +58,36 @@ export function sameTimelineRef(a: TimelineRef, b: TimelineRef): boolean {
   return timelineRefKey(a) === timelineRefKey(b)
 }
 
+/** The cue a marker references (Jake, 2 Dec 2026 — the marker
+ *  inspector shows the cue's Get Info directly, never the cue's name
+ *  as a reference row): the marker's single cue / step reference,
+ *  resolved live to the cue itself plus which holder owns it, so an
+ *  edit through the inspector lands in that one holder's copy. A
+ *  marker with no cue / step reference has no cue. A marker that
+ *  somehow holds two cue references (a pre-fix show) resolves to the
+ *  first — the store and the migration keep only one. */
+export interface ResolvedMarkerCue {
+  cue: CueDef
+  holder: { kind: 'button'; pageId: string; controlId: string } | { kind: 'step'; listId: string; stepId: string }
+}
+
+export function resolveMarkerCue(
+  marker: TimelineMarkerDef,
+  show: ShowDef | null,
+  cueLists: CueListDef[]
+): ResolvedMarkerCue | null {
+  for (const ref of marker.refs ?? []) {
+    if (ref.kind === 'cue') {
+      const control = show?.livePages?.find((p) => p.id === ref.pageId)?.controls.find((c) => c.id === ref.controlId)
+      if (control?.cue) return { cue: control.cue, holder: { kind: 'button', pageId: ref.pageId, controlId: ref.controlId } }
+    } else if (ref.kind === 'step') {
+      const step = cueLists.find((l) => l.id === ref.listId)?.steps.find((s) => s.id === ref.stepId)
+      if (step) return { cue: step.cue, holder: { kind: 'step', listId: ref.listId, stepId: ref.stepId } }
+    }
+  }
+  return null
+}
+
 /** A marker's references, resolved live to their display names.
  *  Dangling references (their source was deleted) are skipped — the
  *  delete actions clean them out of the marker, so this is only a

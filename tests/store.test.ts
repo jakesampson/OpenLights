@@ -803,7 +803,12 @@ describe('dropping presets and sequences on live pages (7.10)', () => {
     useShowStore.getState().dropOnLivePage(payload(), { kind: 'page', x: 100, y: 100 })
     expect(page().controls).toHaveLength(2)
     const cue = page().controls[1]
-    expect(cue).toMatchObject({ name: '2 presets + 1 sequence', presetIds: ['p1', 'p2'], sequenceIds: ['s1'] })
+    // The dragged ids live in the minted cue only — the button keeps no
+    // copy on its own lists (Jake, 2 Dec 2026: one drag showed the
+    // preset twice in Get Info, once inside the cue and once on the
+    // button).
+    expect(cue).toMatchObject({ name: '2 presets + 1 sequence', presetIds: [], sequenceIds: [] })
+    expect(cue.cue).toMatchObject({ presetIds: ['p1', 'p2'], sequenceIds: ['s1'] })
     expect(useShowStore.getState().selectedPageObjects).toEqual([{ type: 'cue', id: cue.id }])
     useShowStore.getState().undo()
     expect(page().controls).toHaveLength(1)

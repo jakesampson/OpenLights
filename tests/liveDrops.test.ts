@@ -80,7 +80,11 @@ describe('dropping on a page (7.10)', () => {
     const { page: next, refs } = applyLiveDrop(page, payload({ presetIds: ['p1'], sequenceIds: ['s1'] }), { kind: 'page', x: 103, y: 207 }, makeId)
     expect(next.controls).toHaveLength(page.controls.length + 1)
     const cue = next.controls.at(-1)!
-    expect(cue).toMatchObject({ id: 'new-1', name: '1 preset + 1 sequence', x: 100, y: 210, presetIds: ['p1'], sequenceIds: ['s1'] })
+    // The cue IS the button's content: the dragged ids live in the
+    // minted cue only — the button keeps no copy on its own lists
+    // (Jake, 2 Dec 2026: one drag showed the preset twice in Get Info,
+    // once inside the cue and once on the button).
+    expect(cue).toMatchObject({ id: 'new-1', name: '1 preset + 1 sequence', x: 100, y: 210, presetIds: [], sequenceIds: [] })
     expect(cue.style).toBeDefined()
     // The drop mints a cue, held inline in the new button (Jake, 27 Nov
     // 2026 — no project-wide cue store): the cue carries exactly the
@@ -93,7 +97,9 @@ describe('dropping on a page (7.10)', () => {
 
   it('keeps every id from a multi-preset + sequence drop', () => {
     const { page } = applyLiveDrop(makePage(), payload(), { kind: 'page', x: 50, y: 50 }, makeId)
-    expect(page.controls.at(-1)).toMatchObject({ presetIds: ['p1', 'p2'], sequenceIds: ['s1'], name: '2 presets + 1 sequence' })
+    const cue = page.controls.at(-1)!
+    expect(cue).toMatchObject({ presetIds: [], sequenceIds: [], name: '2 presets + 1 sequence' })
+    expect(cue.cue).toMatchObject({ presetIds: ['p1', 'p2'], sequenceIds: ['s1'] })
   })
 
   it('does not modify the page for an empty payload', () => {
@@ -105,7 +111,10 @@ describe('dropping on a page (7.10)', () => {
     const { page, refs } = applyLiveDrop(makePage(), payload(), { kind: 'page', x: 100, y: 100 }, makeId, undefined, true)
     expect(page.controls).toHaveLength(5)
     expect(page.controls.slice(2).map((cue) => cue.name)).toEqual(['Blue', 'Red', 'Chase'])
-    expect(page.controls.slice(2).map((cue) => cue.presetIds.length + (cue.sequenceIds ?? []).length)).toEqual([1, 1, 1])
+    // Each split button's single item lives in its minted cue, not on
+    // the button's own lists (Jake, 2 Dec 2026 — no double storage).
+    expect(page.controls.slice(2).map((cue) => (cue.cue?.presetIds.length ?? 0) + (cue.cue?.sequenceIds.length ?? 0))).toEqual([1, 1, 1])
+    expect(page.controls.slice(2).every((cue) => (cue.presetIds ?? []).length === 0 && (cue.sequenceIds ?? []).length === 0)).toBe(true)
     expect(refs).toEqual(page.controls.slice(2).map((cue) => ({ type: 'cue', id: cue.id })))
     expect(page.controls[3].x).toBe(230) // second item offset to the right (LIVE_CUE_STEP.x)
   })

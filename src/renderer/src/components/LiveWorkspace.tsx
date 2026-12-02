@@ -29,7 +29,7 @@ import {
 } from '../lib/livePageObjects'
 import { useShowStore, activeCueId as getActiveCueId, collectInlineCues, findInlineCue } from '../stores/showStore'
 import { inspectorFields, type InspectorTarget } from '../lib/liveInspector'
-import { markerLabel, markerRefSummaries } from '../lib/timelineLayer'
+import { markerLabel, markerRefSummaries, resolveMarkerCue } from '../lib/timelineLayer'
 import { formatTimelineDuration, formatTimelineTime } from '@shared/timeline'
 import { decodeTimelineDrop } from '../lib/timelineDrops'
 import { editAdHocTarget } from '../lib/liveOverrideTargets'
@@ -519,6 +519,10 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
   const inspectorMarkerDef = inspectorMarker
     ? show?.timelines?.find((song) => song.id === inspectorMarker.songId)?.markers.find((m) => m.id === inspectorMarker.markerId)
     : undefined
+  // The cue a marker references (Jake, 2 Dec 2026): when a marker
+  // holds a cue, its inspector shows that cue's Get Info directly —
+  // the cue's contents and timing — never the cue's name as a row.
+  const inspectorMarkerCue = inspectorMarkerDef ? resolveMarkerCue(inspectorMarkerDef, show, cueLists) : null
 
   // Selection follows interaction in both Live and Live Edit: pressing a cue
   // or cue list selects it, so the inspector follows it when Edit is open.
@@ -665,32 +669,42 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
       if (folder && !rows.some((row) => row.kind === 'folder' && row.id === folder.id)) rows.push({ key: `folder:${folder.id}`, kind: 'folder', id: folder.id, name: folder.name, source, values: {} })
     }
     const cue = control.cue
+    // A preset / sequence / effect the cue already holds is listed
+    // once, from the cue — a button made by the pre-fix palette drop
+    // (Jake, 2 Dec 2026) stores the same item on its own lists too,
+    // and listing both showed one drag as two rows. Ad-hoc values
+    // are not deduped: the cue's fixtureValues and the button's own
+    // adHocValues are different values, not copies.
+    const seen = new Set<string>()
     if (cue) {
       for (const id of cue.presetIds ?? []) {
         const preset = presets.find((p) => p.id === id)
-        if (preset) { folderHeading(id, 'cue'); rows.push({ key: `cue:preset:${id}`, kind: 'preset', id, name: preset.name, source: 'cue', values: preset.fixtureValues ?? {} }) }
+        if (preset) { folderHeading(id, 'cue'); rows.push({ key: `cue:preset:${id}`, kind: 'preset', id, name: preset.name, source: 'cue', values: preset.fixtureValues ?? {} }); seen.add(`preset:${id}`) }
       }
       for (const id of cue.sequenceIds ?? []) {
         const sequence = show?.sequences?.find((s) => s.id === id)
-        if (sequence) rows.push({ key: `cue:sequence:${id}`, kind: 'sequence', id, name: sequence.name, source: 'cue', values: sequenceContentsValues(id) })
+        if (sequence) { rows.push({ key: `cue:sequence:${id}`, kind: 'sequence', id, name: sequence.name, source: 'cue', values: sequenceContentsValues(id) }); seen.add(`sequence:${id}`) }
       }
       // A cue's effects (Jake, 2 Dec 2026 — Timeline/Cue v2): listed
       // with the rest of the cue's contents, and removable like them.
       for (const id of cue.effectIds ?? []) {
         const effect = effects.find((e) => e.id === id)
-        if (effect) rows.push({ key: `cue:effect:${id}`, kind: 'effect', id, name: effect.name, source: 'cue', values: {} })
+        if (effect) { rows.push({ key: `cue:effect:${id}`, kind: 'effect', id, name: effect.name, source: 'cue', values: {} }); seen.add(`effect:${id}`) }
       }
       if (Object.keys(cue.fixtureValues ?? {}).length) rows.push({ key: 'cue:ad-hoc', kind: 'ad-hoc', id: `cue:${cue.id}`, name: 'Ad hoc properties', source: 'cue', values: cue.fixtureValues ?? {} })
     }
     for (const id of control.presetIds ?? []) {
+      if (seen.has(`preset:${id}`)) continue
       const preset = presets.find((p) => p.id === id)
       if (preset) { folderHeading(id, 'control'); rows.push({ key: `control:preset:${id}`, kind: 'preset', id, name: preset.name, source: 'control', values: preset.fixtureValues ?? {} }) }
     }
     for (const id of control.sequenceIds ?? []) {
+      if (seen.has(`sequence:${id}`)) continue
       const sequence = show?.sequences?.find((s) => s.id === id)
       if (sequence) rows.push({ key: `control:sequence:${id}`, kind: 'sequence', id, name: sequence.name, source: 'control', values: sequenceContentsValues(id) })
     }
     for (const id of control.effectIds ?? []) {
+      if (seen.has(`effect:${id}`)) continue
       const effect = effects.find((e) => e.id === id)
       if (effect) rows.push({ key: `control:effect:${id}`, kind: 'effect', id, name: effect.name, source: 'control', values: {} })
     }
@@ -718,15 +732,29 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     setSelectedContentKey(row.key)
     setContentsPreview({ kind: row.kind, id: row.id, values: row.values })
   }
+  // Removing an item from a cue must also strip the same item from
+  // the button's own lists when it is duplicated there (Jake, 2 Dec
+  // 2026 — a pre-fix palette drop stored it twice). Otherwise the
+  // stale copy keeps driving the output and the row comes straight
+  // back. New buttons store the item once, so the guard keeps this a
+  // single store call for them. Ad-hoc values are never stripped:
+  // the cue's fixtureValues and the button's adHocValues are
+  // different values, not copies.
+  const stripDuplicateFromButton = (control: LiveControl, kind: 'preset' | 'sequence' | 'effect', id: string) => {
+    if (kind === 'preset' && (control.presetIds ?? []).includes(id)) editCueContents(control.id, { type: 'remove-preset', id })
+    else if (kind === 'sequence' && (control.sequenceIds ?? []).includes(id)) editCueContents(control.id, { type: 'remove-sequence', id })
+    else if (kind === 'effect' && (control.effectIds ?? []).includes(id)) patchControl(control.id, { effectIds: (control.effectIds ?? []).filter((item) => item !== id) })
+  }
   const removeContentRow = (control: LiveControl, row: ContentRow) => {
     if (row.kind === 'ad-hoc') {
       if (row.source === 'cue' && control.cue) editCueDefContents(control.cue.id, { type: 'clear-ad-hoc' })
       else editCueContents(control.id, { type: 'clear-ad-hoc' })
     } else if (row.kind === 'effect') {
-      if (row.source === 'cue' && control.cue) editCueDefContents(control.cue.id, { type: 'remove-effect', id: row.id })
+      if (row.source === 'cue' && control.cue) { editCueDefContents(control.cue.id, { type: 'remove-effect', id: row.id }); stripDuplicateFromButton(control, 'effect', row.id) }
       else patchControl(control.id, { effectIds: (control.effectIds ?? []).filter((id) => id !== row.id) })
     } else if (row.source === 'cue' && control.cue) {
       editCueDefContents(control.cue.id, { type: row.kind === 'preset' ? 'remove-preset' : 'remove-sequence', id: row.id })
+      stripDuplicateFromButton(control, row.kind === 'preset' ? 'preset' : 'sequence', row.id)
     } else {
       editCueContents(control.id, { type: row.kind === 'preset' ? 'remove-preset' : 'remove-sequence', id: row.id })
     }
@@ -799,6 +827,21 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     else if (row.presetId) editCueDefContents(cueId, { type: 'remove-preset', id: row.presetId })
     else if (row.sequenceId) editCueDefContents(cueId, { type: 'remove-sequence', id: row.sequenceId })
     else if (row.effectId) editCueDefContents(cueId, { type: 'remove-effect', id: row.effectId })
+  }
+  // Removing a row from a marker's cue (Jake, 2 Dec 2026): the same
+  // removal as the step inspector's, plus — when the cue lives in a
+  // Live button — the duplicate-strip for a pre-fix double-stored
+  // button, so the item is gone from the button too.
+  const removeMarkerCueContentRow = (row: StepContentRow) => {
+    if (!inspectorMarkerCue) return
+    removeStepContentRow(inspectorMarkerCue.cue.id, row)
+    const holder = inspectorMarkerCue.holder
+    if (holder.kind !== 'button') return
+    const control = page?.controls.find((c) => c.id === holder.controlId)
+    if (!control) return
+    if (row.presetId) stripDuplicateFromButton(control, 'preset', row.presetId)
+    else if (row.sequenceId) stripDuplicateFromButton(control, 'sequence', row.sequenceId)
+    else if (row.effectId) stripDuplicateFromButton(control, 'effect', row.effectId)
   }
 
   // Dragging presets / sequences into a cue step's contents (Jake's
@@ -950,8 +993,11 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     // prints the speed after its name.
     const sequenceSpeed = (() => {
       const cue = control.cue
-      const presetCount = [...(cue?.presetIds ?? []), ...(control.presetIds ?? [])].length
-      const sequenceIds = [...(cue?.sequenceIds ?? []), ...(control.sequenceIds ?? [])]
+      // Deduplicated: a pre-fix button stores the same preset /
+      // sequence in its cue and on its own lists (Jake, 2 Dec 2026),
+      // and counting both hid the sequence speed label.
+      const presetCount = new Set([...(cue?.presetIds ?? []), ...(control.presetIds ?? [])]).size
+      const sequenceIds = [...new Set([...(cue?.sequenceIds ?? []), ...(control.sequenceIds ?? [])])]
       if (presetCount > 0 || sequenceIds.length !== 1) return null
       const scale = show?.sequences?.find((s) => s.id === sequenceIds[0])?.timeScale
       return scale && scale !== 1 ? `${scale}x` : null
@@ -1843,7 +1889,6 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                   <div key={row.key} role="listitem" aria-selected={selectedContentKey === row.key} className={`flex items-center gap-1 rounded px-1 py-0.5 ${selectedContentKey === row.key ? 'bg-panel font-semibold' : 'hover:bg-panel'}`} onClick={() => selectContentRow(row)} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); selectContentRow(row); setContentsMenu({ x: event.clientX, y: event.clientY, row }) }}>
                     <span aria-hidden="true">{row.kind === 'preset' ? '●' : row.kind === 'sequence' ? '↻' : row.kind === 'effect' ? '∿' : '✎'}</span>
                     <span className={`min-w-0 flex-1 truncate ${row.kind === 'ad-hoc' ? 'italic' : ''}`}>{row.name}</span>
-                    {row.source === 'cue' && <span className="text-dim" title="Stored in the cue">cue</span>}
                     <button type="button" aria-label={`Remove ${row.name} from cue`} title={`Remove ${row.name} from cue`} onClick={(event) => { event.stopPropagation(); removeContentRow(selectedControl, row) }}>×</button>
                   </div>
                   )
@@ -2061,17 +2106,55 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
           <button type="button" className="text-red-300" onClick={() => { removeCueStep(inspectorStep.listId, inspectorStepDef.id); setInspectorStep(null); setPopupOpen(false) }}>Remove</button>
         </div>}
         {inspectorMarker && inspectorMarkerDef && !selectedControl && !inspectorStep && !selectedList && !selectedAnnotation && <div className="space-y-1">
-          {/* A timeline marker's inspector (Jake, 2 Dec 2026): Contents
-              (the references, resolved live — each with a × that
-              removes just the pointer, never the source), Timing
-              (time, length, fade). Dropping a palette preset / effect
-              / sequence, a cue button or a cuelist step onto the
-              contents adds a reference. The timeline's Edit / Playback
-              lock governs editing here too: in Playback mode the
-              contents are read-only. */}
+          {/* A timeline marker's inspector (Jake, 2 Dec 2026): when
+              the marker references a cue, this IS that cue's Get Info
+              — Contents is the cue's presets / sequences / effects
+              (the step inspector's rows, each with a × that removes
+              it FROM THE CUE, so the cuelist step / Live button shows
+              the change too) and Timing adds the cue's own fade
+              beside the marker's Time / Fade / Length. The cue itself
+              is never listed as a row, and a marker never holds two
+              cues. A marker with only preset / effect / sequence
+              references keeps the old view: one row per reference,
+              the × removing just the pointer, never the source.
+              Dropping a palette preset / effect / sequence onto the
+              contents joins the cue (when the marker has one) or
+              adds a reference; dropping a cue button or cuelist step
+              replaces the marker's cue. The timeline's Edit /
+              Playback lock governs editing here too: in Playback mode
+              the contents are read-only. */}
           <InspectorSection id="contents" title="Contents" open={openSections.contents !== false} onToggle={() => toggleSection('contents')} sectionRef={sectionRef('contents')}>
             <div role="list" aria-label="Marker contents" onDragOver={(event) => { if (timelineMode === 'edit' && hasMarkerDropData(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy' } setMarkerContentsDragOver(true) }} onDragLeave={() => setMarkerContentsDragOver(false)} onDrop={(event) => { setMarkerContentsDragOver(false); dropOnMarkerContents(event) }} className={markerContentsDragOver ? 'rounded border-2 border-white p-1' : 'rounded border-2 border-transparent p-1'}>
               {(() => {
+                if (inspectorMarkerCue) {
+                  const cue = inspectorMarkerCue.cue
+                  const rows = stepContentsRows(cue)
+                  if (!rows.length) return <div className="py-2 text-center">
+                    <p className="font-semibold">Empty Cue</p>
+                    <p className="text-dim">Drag presets, sequences and effects here</p>
+                  </div>
+                  return rows.map((row) => {
+                    if (row.kind === 'group') return <p key={row.key} className="px-1 py-0.5 text-dim">{row.label}</p>
+                    const icon = row.kind === 'dimmer' ? '☀' : row.kind === 'colour' ? '●' : row.kind === 'sequence' ? '↻' : row.kind === 'effect' ? '∿' : row.kind === 'ad-hoc' ? '✎' : '✛'
+                    const contentRow: ContentRow = row.kind === 'ad-hoc'
+                      ? { key: `marker:ad-hoc`, kind: 'ad-hoc', id: `cue:${cue.id}`, name: 'Ad hoc properties', source: 'cue', values: cue.fixtureValues ?? {} }
+                      : row.presetId
+                        ? { key: `marker:preset:${row.presetId}`, kind: 'preset', id: row.presetId, name: presets.find((p) => p.id === row.presetId)?.name ?? row.label, source: 'cue', values: presets.find((p) => p.id === row.presetId)?.fixtureValues ?? {} }
+                        : row.effectId
+                          ? { key: `marker:effect:${row.effectId}`, kind: 'effect', id: row.effectId, name: row.label, source: 'cue', values: {} }
+                          : { key: `marker:sequence:${row.sequenceId}`, kind: 'sequence', id: row.sequenceId!, name: row.label, source: 'cue', values: sequenceContentsValues(row.sequenceId!) }
+                    const dotColor = row.kind === 'colour' && row.presetId ? (() => {
+                      const values = resolveCueValues({ ...cue, presetIds: [row.presetId], sequenceIds: [], fixtureValues: {} }, presets, show?.fixtures ?? [])
+                      const patch = Object.values(values).find((p) => (p.red ?? p.green ?? p.blue ?? 0) !== 0)
+                      return patch ? `rgb(${patch.red ?? 0},${patch.green ?? 0},${patch.blue ?? 0})` : undefined
+                    })() : undefined
+                    return <div key={row.key} role="listitem" aria-selected={selectedContentKey === contentRow.key} className={`flex items-center gap-1 rounded px-1 py-0.5 ${selectedContentKey === contentRow.key ? 'bg-panel font-semibold' : 'hover:bg-panel'}`} onClick={() => selectContentRow(contentRow)}>
+                      <span aria-hidden="true" style={dotColor ? { color: dotColor } : undefined}>{icon}</span>
+                      <span className={`min-w-0 flex-1 truncate ${row.kind === 'ad-hoc' ? 'italic' : ''}`}>{row.label}</span>
+                      {timelineMode === 'edit' && <button type="button" aria-label={`Remove ${row.label} from cue`} title={`Remove ${row.label} from cue`} onClick={(event) => { event.stopPropagation(); removeMarkerCueContentRow(row) }}>×</button>}
+                    </div>
+                  })
+                }
                 const summaries = markerRefSummaries(inspectorMarkerDef, show, cueLists)
                 if (!summaries.length) return <div className="py-2 text-center">
                   <p className="font-semibold">Empty Marker</p>
@@ -2094,6 +2177,9 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
             {timelineMode === 'edit'
               ? <TimingInput label="Fade" direction="in" ms={inspectorMarkerDef.fadeMs ?? 1000} onCommit={(ms) => updateTimelineMarker(inspectorMarker.songId, inspectorMarker.markerId, { fadeMs: ms })} />
               : <FieldRow label="Fade"><span>{((inspectorMarkerDef.fadeMs ?? 1000) / 1000).toFixed(1)}s</span></FieldRow>}
+            {inspectorMarkerCue && (timelineMode === 'edit'
+              ? <TimingInput label="Cue fade" direction="in" ms={inspectorMarkerCue.cue.fadeMs ?? 1000} onCommit={(ms) => updateCue(inspectorMarkerCue.cue.id, { fadeMs: ms })} />
+              : <FieldRow label="Cue fade"><span>{((inspectorMarkerCue.cue.fadeMs ?? 1000) / 1000).toFixed(1)}s</span></FieldRow>)}
           </InspectorSection>
           <button type="button" className="text-red-300" onClick={() => { removeTimelineMarker(inspectorMarker.songId, inspectorMarker.markerId); setPopupOpen(false) }}>Remove</button>
         </div>}

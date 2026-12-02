@@ -177,7 +177,10 @@ describe('Preset Palette — LightKey combined tree', () => {
     )
     expect(next.controls).toHaveLength(1)
     expect(next.controls[0].name).toBe('Chase')
-    expect(next.controls[0].sequenceIds).toEqual(['s1'])
+    // The sequence lives in the minted cue only — the button keeps no
+    // copy on its own lists (Jake, 2 Dec 2026).
+    expect(next.controls[0].cue?.sequenceIds).toEqual(['s1'])
+    expect(next.controls[0].sequenceIds).toEqual([])
     expect(refs).toEqual([{ type: 'cue', id: 'new-cue' }])
   })
 })

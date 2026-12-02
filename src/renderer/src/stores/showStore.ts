@@ -33,7 +33,7 @@ import { nextGroupName } from '../lib/fixtureGroups'
 import { sanitizeStageObjectPatch } from '../lib/stageObjectGeometry'
 import { locateFixturePatch } from '../lib/locateFixtures'
 import { configureLocateOutput } from '../lib/output'
-import { emptyTimelineLayer, timelineRefKey, type TimelineLayerState } from '../lib/timelineLayer'
+import { emptyTimelineLayer, resolveMarkerCue, timelineRefKey, type TimelineLayerState } from '../lib/timelineLayer'
 import type {
   AutomationDef,
   CueListDef,
@@ -3287,7 +3287,14 @@ const actions: ShowState = {
     set((state) => {
       const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
       if (!song || !refs.length) return state
-      const marker: TimelineMarkerDef = { id: crypto.randomUUID(), timeSec: Math.max(0, timeSec), fadeMs, refs: [...refs] }
+      // One cue per marker (Jake, 2 Dec 2026): a drop carrying a cue
+      // / step reference makes a marker holding only that cue — any
+      // other refs in the same drop are dropped (a real drop never
+      // carries both, but the rule holds regardless). The last cue
+      // reference wins when several arrive at once.
+      const cueRefs = refs.filter((r) => r.kind === 'cue' || r.kind === 'step')
+      const cleanRefs = cueRefs.length ? [cueRefs[cueRefs.length - 1]] : [...refs]
+      const marker: TimelineMarkerDef = { id: crypto.randomUUID(), timeSec: Math.max(0, timeSec), fadeMs, refs: cleanRefs }
       markerId = marker.id
       return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: [...item.markers, marker].sort((a, b) => a.timeSec - b.timeSec) } : item) })
     })
@@ -3300,6 +3307,41 @@ const actions: ShowState = {
     const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
     const marker = song?.markers.find((item) => item.id === markerId)
     if (!song || !marker || !refs.length) return state
+    // One cue per marker (Jake, 2 Dec 2026): a cue / step reference
+    // REPLACES everything the marker held — the marker becomes the
+    // new cue; the old cue is untouched, and any preset / effect /
+    // sequence refs the marker held go with it. The last cue
+    // reference wins when several arrive at once.
+    const cueRefs = refs.filter((r) => r.kind === 'cue' || r.kind === 'step')
+    if (cueRefs.length) {
+      const next = cueRefs[cueRefs.length - 1]
+      if (marker.refs.length === 1 && timelineRefKey(marker.refs[0]) === timelineRefKey(next)) return state
+      return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.map((m) => m.id === markerId ? { ...m, refs: [next] } : m) } : item) })
+    }
+    // A preset / effect / sequence drop onto a marker that references
+    // a cue goes INTO the cue (Jake, 2 Dec 2026) — the marker's own
+    // references are unchanged, and the cuelist step / Live button
+    // shows the added content too. This is the same cue patch the
+    // Live button's drop uses, so one undo entry covers it.
+    const resolved = resolveMarkerCue(marker, state.show, state.cueLists)
+    if (resolved) {
+      const found = patchInlineCue(state, resolved.cue.id, (cue) => {
+        let next = cue
+        for (const ref of refs) {
+          if (ref.kind === 'preset') next = applyCueDefContents(next, { type: 'add-preset', id: ref.presetId })
+          else if (ref.kind === 'sequence') next = applyCueDefContents(next, { type: 'add-sequence', id: ref.sequenceId })
+          else if (ref.kind === 'effect') next = applyCueDefContents(next, { type: 'add-effect', id: ref.effectId })
+        }
+        return next
+      })
+      if (!found) return state
+      // Dropping an item the cue already holds changes nothing — no
+      // state write, no undo entry (applyCueDefContents always mints
+      // a new object, so identity never tells us).
+      const sameList = (a?: string[], b?: string[]) => (a ?? []).length === (b ?? []).length && (a ?? []).every((id, i) => id === (b ?? [])[i])
+      if (sameList(found.cue.presetIds, resolved.cue.presetIds) && sameList(found.cue.sequenceIds, resolved.cue.sequenceIds) && sameList(found.cue.effectIds, resolved.cue.effectIds)) return state
+      return persistWithCuePatch(state, found)
+    }
     const existing = new Set(marker.refs.map((r) => timelineRefKey(r)))
     const added = refs.filter((r) => !existing.has(timelineRefKey(r)))
     if (!added.length) return state

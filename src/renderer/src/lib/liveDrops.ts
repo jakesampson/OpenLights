@@ -279,8 +279,8 @@ export function applyLiveDrop(
         }
       : {
           name: dropLabel(unit),
-          presetIds: unit.presetIds,
-          sequenceIds: unit.sequenceIds,
+          presetIds: [],
+          sequenceIds: [],
           effectIds: unit.effectIds,
           // A preset / sequence drop mints a cue, held inline in the
           // new button (Jake, 27 Nov 2026 — there is no project-wide
@@ -288,11 +288,15 @@ export function applyLiveDrop(
           // items, named from them, fading over the global default
           // (1000ms — this pure function has no access to the show's
           // preferences, where the addCue factory would read it). The
-          // button keeps its own lists too, as setControlCue leaves
-          // them; the output reads the cue first. Effect-only drops
-          // stay standalone — a dropped effect makes its own button,
-          // with no cue minted for it (the cue route is a drop onto
-          // an existing cue button, step or marker).
+          // cue IS the button's content — the button keeps NO copy of
+          // the same presets / sequences on its own lists (Jake,
+          // 2 Dec 2026: one drag showed the preset twice in Get Info,
+          // once inside the cue and once on the button, so the panel
+          // listed it twice). Effects stay on the button's own lists:
+          // a dropped effect runs from the button (its effectIds feed
+          // the live effect set), and the minted cue carries no
+          // effectIds (the cue route for effects is a drop onto an
+          // existing cue button, step or marker).
           ...(unit.presetIds.length || unit.sequenceIds.length
             ? { cue: { id: makeId(), name: dropLabel(unit), presetIds: unit.presetIds, sequenceIds: unit.sequenceIds, fixtureValues: {}, fadeMs: 1000 } as CueDef }
             : {}),
