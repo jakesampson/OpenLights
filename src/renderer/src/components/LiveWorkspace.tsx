@@ -804,7 +804,7 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
       const values = resolveCueValues({ ...cue, presetIds: [presetId], sequenceIds: [], fixtureValues: {} }, presets, fixtures)
       const intensities = Object.values(values).map((patch) => patch.intensity ?? 0)
       const maxIntensity = Math.max(0, ...intensities)
-      const hasColour = Object.values(values).some((patch) => (patch.red ?? patch.green ?? patch.blue ?? patch.cyan ?? patch.magenta ?? patch.yellow ?? 0) !== 0)
+      const hasColour = Object.values(values).some((patch) => [patch.red, patch.green, patch.blue, patch.cyan, patch.magenta, patch.yellow].some((v) => (v ?? 0) !== 0))
       if (maxIntensity > 0) rows.push({ key: `preset:${presetId}:dimmer`, kind: 'dimmer', label: `${Math.round((maxIntensity / 255) * 100)}%`, presetId })
       if (hasColour) rows.push({ key: `preset:${presetId}:colour`, kind: 'colour', label: preset.name, presetId })
       if (maxIntensity <= 0 && !hasColour) rows.push({ key: `preset:${presetId}`, kind: 'preset', label: preset.name, presetId })
@@ -2045,8 +2045,14 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                         : { key: `step:sequence:${row.sequenceId}`, kind: 'sequence', id: row.sequenceId!, name: row.label, source: 'cue', values: sequenceContentsValues(row.sequenceId!) }
                   const dotColor = row.kind === 'colour' && row.presetId ? (() => {
                     const values = resolveCueValues({ ...inspectorStepCue, presetIds: [row.presetId], sequenceIds: [], fixtureValues: {} }, presets, show?.fixtures ?? [])
-                    const patch = Object.values(values).find((p) => (p.red ?? p.green ?? p.blue ?? 0) !== 0)
-                    return patch ? `rgb(${patch.red ?? 0},${patch.green ?? 0},${patch.blue ?? 0})` : undefined
+                    const patch = Object.values(values).find((p) => [p.red, p.green, p.blue, p.cyan, p.magenta, p.yellow].some((v) => (v ?? 0) !== 0))
+                    if (!patch) return undefined
+                    // RGB when the fixture has it, else CMY converted the
+                    // same way as copyProperties (red = 255 − cyan, …).
+                    const r = patch.red ?? (patch.cyan !== undefined ? 255 - patch.cyan : 0)
+                    const g = patch.green ?? (patch.magenta !== undefined ? 255 - patch.magenta : 0)
+                    const b = patch.blue ?? (patch.yellow !== undefined ? 255 - patch.yellow : 0)
+                    return `rgb(${r},${g},${b})`
                   })() : undefined
                   return <div key={row.key} role="listitem" aria-selected={selectedContentKey === contentRow.key} className={`flex items-center gap-1 rounded px-1 py-0.5 ${selectedContentKey === contentRow.key ? 'bg-panel font-semibold' : 'hover:bg-panel'}`} onClick={() => selectContentRow(contentRow)}>
                     <span aria-hidden="true" style={dotColor ? { color: dotColor } : undefined}>{icon}</span>
@@ -2145,8 +2151,14 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                           : { key: `marker:sequence:${row.sequenceId}`, kind: 'sequence', id: row.sequenceId!, name: row.label, source: 'cue', values: sequenceContentsValues(row.sequenceId!) }
                     const dotColor = row.kind === 'colour' && row.presetId ? (() => {
                       const values = resolveCueValues({ ...cue, presetIds: [row.presetId], sequenceIds: [], fixtureValues: {} }, presets, show?.fixtures ?? [])
-                      const patch = Object.values(values).find((p) => (p.red ?? p.green ?? p.blue ?? 0) !== 0)
-                      return patch ? `rgb(${patch.red ?? 0},${patch.green ?? 0},${patch.blue ?? 0})` : undefined
+                      const patch = Object.values(values).find((p) => [p.red, p.green, p.blue, p.cyan, p.magenta, p.yellow].some((v) => (v ?? 0) !== 0))
+                      if (!patch) return undefined
+                      // RGB when the fixture has it, else CMY converted the
+                      // same way as copyProperties (red = 255 − cyan, …).
+                      const r = patch.red ?? (patch.cyan !== undefined ? 255 - patch.cyan : 0)
+                      const g = patch.green ?? (patch.magenta !== undefined ? 255 - patch.magenta : 0)
+                      const b = patch.blue ?? (patch.yellow !== undefined ? 255 - patch.yellow : 0)
+                      return `rgb(${r},${g},${b})`
                     })() : undefined
                     return <div key={row.key} role="listitem" aria-selected={selectedContentKey === contentRow.key} className={`flex items-center gap-1 rounded px-1 py-0.5 ${selectedContentKey === contentRow.key ? 'bg-panel font-semibold' : 'hover:bg-panel'}`} onClick={() => selectContentRow(contentRow)}>
                       <span aria-hidden="true" style={dotColor ? { color: dotColor } : undefined}>{icon}</span>

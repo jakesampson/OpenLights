@@ -66,11 +66,11 @@ const PRESET_GROUPS = [
 const CUE_VIOLET = { id: 'cue-violet', name: '001 Violet', presetIds: ['preset-violet'], fadeMs: 500 }
 const CUE_BLUE = { id: 'cue-blue', name: '002 Blue', fixtureValues: { w1: { blue: 255, intensity: 200 } }, fadeMs: 500 }
 
-function seedShow(cueLists: unknown[] = [{ id: 'list1', name: 'Sunday Set', steps: [{ id: 's1', cue: CUE_VIOLET, fadeMs: 500, holdMs: 0 }, { id: 's2', cue: CUE_BLUE, fadeMs: 500, holdMs: 0 }] }], controls: unknown[] = []) {
+function seedShow(cueLists: unknown[] = [{ id: 'list1', name: 'Sunday Set', steps: [{ id: 's1', cue: CUE_VIOLET, fadeMs: 500, holdMs: 0 }, { id: 's2', cue: CUE_BLUE, fadeMs: 500, holdMs: 0 }] }], controls: unknown[] = [], presets: unknown[] = [VIOLET]) {
   const state = useShowStore.getState()
   state.setShow(migrateShow({
     fixtures: FIXTURES,
-    presets: [VIOLET],
+    presets,
     presetGroups: PRESET_GROUPS,
     cueLists,
     livePages: [{ id: 'page1', name: 'Page', fadeMs: 0, controls, cueListWidgets: cueLists.length ? [{ id: 'w1', cueListId: 'list1', x: 20, y: 20, width: 480, height: 300 }] : [] }],
@@ -250,6 +250,53 @@ describe('cuelist widget (LightKey walkthrough)', () => {
     act(() => { remove.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
     expect(inspectorEl().textContent).toContain('Empty Cue')
     expect(useShowStore.getState().cueLists[0].steps.find((s) => s.cue.id === 'cue-violet')?.cue.presetIds).toEqual([])
+  })
+
+  it('step inspector: a colour preset with no red shows a ● colour row, not ✛ (Jake, 2 Dec 2026)', () => {
+    const presets = [
+      { id: 'p-blue', name: 'Blue', category: 'color', fixtureValues: { w1: { blue: 255, intensity: 255 }, w2: { blue: 255, intensity: 255 } } },
+      { id: 'p-green', name: 'Green', category: 'color', fixtureValues: { w1: { green: 255, intensity: 255 }, w2: { green: 255, intensity: 255 } } },
+      { id: 'p-red', name: 'Red', category: 'color', fixtureValues: { w1: { red: 255, intensity: 255 }, w2: { red: 255, intensity: 255 } } },
+      { id: 'p-dim', name: 'Dim Only', category: 'dimmer', fixtureValues: { w1: { intensity: 200 }, w2: { intensity: 200 } } },
+      { id: 'p-bare', name: 'Bare', category: 'color', fixtureValues: { w1: {}, w2: {} } },
+    ]
+    const steps = presets.map((p, i) => ({ id: `s${i + 1}`, cue: { id: `cue-${p.id}`, name: `00${i + 1} ${p.name}`, presetIds: [p.id], fadeMs: 500 }, fadeMs: 500, holdMs: 0 }))
+    seedShow([{ id: 'list1', name: 'Sunday Set', steps }], [], presets)
+    renderInRoot(<App />)
+    switchToLive()
+    const contents = () => container!.querySelector('[aria-label="Cue contents"]') as HTMLElement
+    const iconOf = (row: HTMLElement) => row.querySelector('span[aria-hidden="true"]') as HTMLElement
+    const rowFor = (label: string) => {
+      const row = [...contents().querySelectorAll('[role="listitem"]')].find((el) => el.textContent?.includes(label))
+      expect(row, `contents row "${label}"`).toBeTruthy()
+      return row as HTMLElement
+    }
+    const openStep = (name: string) => { clickMenuItem(openWidgetMenu(name), 'Get Info'); expect(inspectorEl().textContent).toContain(name) }
+
+    // Blue: red 0, blue 255 — the old check only looked at red, so this
+    // rendered ✛. It is a colour: ● in blue.
+    openStep('001 Blue')
+    const blue = iconOf(rowFor('Blue'))
+    expect(blue.textContent).toBe('●')
+    expect(blue.style.color).toBe('rgb(0, 0, 255)')
+    // Green-only: the same shape, no red either.
+    openStep('002 Green')
+    const green = iconOf(rowFor('Green'))
+    expect(green.textContent).toBe('●')
+    expect(green.style.color).toBe('rgb(0, 255, 0)')
+    // Red: worked before, still ● in red.
+    openStep('003 Red')
+    const red = iconOf(rowFor('Red'))
+    expect(red.textContent).toBe('●')
+    expect(red.style.color).toBe('rgb(255, 0, 0)')
+    // Dimmer-only: no colour at all — a ☀ dimmer row, never ●.
+    openStep('004 Dim Only')
+    const dimRows = [...contents().querySelectorAll('[role="listitem"]')]
+    expect(dimRows).toHaveLength(1)
+    expect(iconOf(dimRows[0]).textContent).toBe('☀')
+    // No colour channels and no intensity: the plain ✛ preset row.
+    openStep('005 Bare')
+    expect(iconOf(rowFor('Bare')).textContent).toBe('✛')
   })
 
   it('button inspector: the cue’s presets sit under their root palette folder (Jake, 28 Nov 2026)', () => {
