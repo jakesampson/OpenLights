@@ -694,6 +694,21 @@ export function configureLiveOutput(patch: Record<number, number>, fadeMs = 0) {
   liveFadeTarget = null
   if (fadeMs <= 0) { live = { ...patch }; flush(); return }
   const from = { ...live }, target = { ...patch }, start = performance.now()
+  // Channels the new patch releases to a running effect hand over
+  // instantly (Jake, 2 Dec 2026 — Beat Flash ×4): the live layer sits
+  // above the effect layer, so fading one of those channels from the old
+  // patch to the effect's output replays the effect's own value through
+  // the page fade — a Beat Flash's first flash goes black and slowly
+  // fades red instead of flashing red, and only the second flash is
+  // actually red. The effect owns the channel now; its timing governs
+  // from the handover. Channels the new patch releases to the static
+  // base (no effect driving them) still fade out to the underneath as
+  // before, and channels the new patch keeps fade between their old
+  // and new live values.
+  const effAtStart = effectPatch(start)
+  const releasedToEffect = new Set(
+    Object.keys(from).map(Number).filter((ch) => target[ch] === undefined && effAtStart[ch] !== undefined)
+  )
   // What the rig is actually showing right now — the last composed frame
   // pushed out. A channel the old live patch did not drive must fade
   // from that shown value, not from the base underneath: while a Dimmer
@@ -715,6 +730,10 @@ export function configureLiveOutput(patch: Record<number, number>, fadeMs = 0) {
   preEffectStopOutput = null
   liveFadeTarget = target
   const channels = new Set([...Object.keys(from), ...Object.keys(target)].map(Number))
+  // A channel handed to a running effect leaves the fade entirely: it
+  // is absent from the live layer from the first flush, so the effect's
+  // value reaches the rig at once instead of through the page fade.
+  for (const ch of releasedToEffect) channels.delete(ch)
   // A channel the old patch did not drive fades in from what the rig was
   // showing; a channel the new patch lets go of fades out to what will
   // show through once it does (the underneath) — otherwise the rig would

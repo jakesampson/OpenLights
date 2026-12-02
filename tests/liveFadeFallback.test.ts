@@ -71,6 +71,27 @@ function flatEffect(): EffectDef {
   }
 }
 
+/** Beat Flash ×4 as Jake runs it (2 Dec 2026): a square curve, beat-synced,
+ *  four flashes per beat at 104 BPM — on-phase red at full. */
+function beatFlashEffect(): EffectDef {
+  const points = [
+    { id: 'p0', x: 0, y: 1 }, { id: 'p1', x: 0.125, y: 1 }, { id: 'p2', x: 0.25, y: 1 },
+    { id: 'p3', x: 0.375, y: 1 }, { id: 'p4', x: 0.5, y: 0 }, { id: 'p5', x: 0.625, y: 0 },
+    { id: 'p6', x: 0.75, y: 0 }, { id: 'p7', x: 0.875, y: 0 }, { id: 'p8', x: 1, y: 0 },
+  ]
+  return {
+    id: 'eff-beatflash', name: 'Beat Flash ×4', attribute: 'intensity', kind: 'curve',
+    waveform: 'square', beat: true, beatMultiplier: 4, timingMode: 'beat',
+    durationMs: 2000, offset: 128, size: 128, phaseSpread: 0,
+    fixtureIds: ['w1'],
+    curveComponents: [{
+      component: 'intensity', points,
+      curvedSegments: [true, true, true, true, true, true, true, true],
+    }],
+    enabled: true,
+  }
+}
+
 function makeHarness() {
   const engine = new DMXEngine()
   let frameId = 0
@@ -193,7 +214,7 @@ describe('live fade fallback', () => {
     }
   })
 
-  it('a live fade into a stripped patch (effect on) moves toward the effect level instead of holding and snapping', async () => {
+  it('a live fade into a stripped patch (effect on) hands the channels to the effect at once', async () => {
     const h = makeHarness()
     h.install()
     try {
@@ -214,23 +235,63 @@ describe('live fade fallback', () => {
       h.runAll(t0 + 100)
       // While the Green pad is still lit unstripped, the live layer sits
       // above the effect and still shows the pad's 255 — the effect's
-      // 128 only shows once the live patch is stripped by the fade.
+      // 128 only shows once the live patch is stripped.
       expect(h.ch(GREEN)).toBe(255)
       expect(h.ch(BLUE)).toBe(0)
       configureLiveOutput({}, 500)
       const fadeStart = performance.now()
-      // Halfway through: the green is on its way from the pad level
-      // (255) down to the effect level (128) — it must not sit at 255
-      // and snap at the end.
+      // The channels the effect owns hand over at once (Jake, 2 Dec 2026
+      // — Beat Flash ×4): the green is the effect's 128 from the first
+      // flush, not a 500ms ramp from the pad's 255 — the ramp ate the
+      // first flash. The blue stays 0: the effect writes it at 0.
+      expect(h.ch(GREEN)).toBe(128)
+      expect(h.ch(BLUE)).toBe(0)
+      // Halfway through the page fade: still the effect's level — the
+      // fade no longer drags the owned channels.
       h.runAll(fadeStart + 250)
-      const midGreen = h.ch(GREEN) ?? 0
-      expect(midGreen).toBeGreaterThan(150)
-      expect(midGreen).toBeLessThan(240)
+      expect(h.ch(GREEN)).toBe(128)
       expect(h.ch(BLUE)).toBe(0)
       // At the end: the effect carries the green at its own level.
       h.runAll(fadeStart + 501)
       expect(h.ch(GREEN)).toBe(128)
       expect(h.ch(BLUE)).toBe(0)
+    } finally {
+      await h.uninstall()
+    }
+  })
+
+  it('starting Beat Flash x4 over a zero-scaled Red pad flashes red at once', async () => {
+    const h = makeHarness()
+    h.install()
+    try {
+      // Red set first via a Live button (Jake, 2 Dec 2026 — the colour
+      // was set and settled before the effect started). The preset
+      // carries no intensity, so on the virtual-dimmer wash its colour
+      // is scaled to zero in the live patch — the rig is dark — while
+      // the effect's base look still carries the red.
+      sendImmediate(allZeroPatch())
+      configureLiveOutput({ [RED]: 0, [GREEN]: 0, [BLUE]: 0 })
+      expect(h.ch(RED)).toBe(0)
+      // Then trigger Beat Flash ×4 and strip the live patch, exactly as
+      // the app does when the effect button is pressed. The effect's
+      // on-phase is red at full.
+      configureEffects({
+        fixtures: [WASH], effects: [beatFlashEffect()],
+        baseValues: { w1: { red: 255, green: 0, blue: 0 } },
+        bpm: 104, master: 255, blackout: false,
+      })
+      const t0 = performance.now()
+      h.runAll(t0 + 50)
+      expect(h.ch(RED)).toBe(0)
+      configureLiveOutput({}, 500)
+      // The first flash is red at full from the first flush — not black
+      // slowly fading red over the page fade.
+      expect(h.ch(RED)).toBe(255)
+      const fadeStart = performance.now()
+      h.runAll(fadeStart + 250)
+      expect(h.ch(RED)).toBe(255)
+      h.runAll(fadeStart + 501)
+      expect(h.ch(RED)).toBe(255)
     } finally {
       await h.uninstall()
     }
