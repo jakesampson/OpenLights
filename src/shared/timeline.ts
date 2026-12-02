@@ -1,15 +1,38 @@
 /** Timeline (Jake, 2 Dec 2026 — his own feature, like NDI Ambience):
  *  a strip that plays an audio file and fires lighting cues from the
  *  audio playhead, so beat drops land exactly with no Go button to
- *  mistime. A song is an audio file reference plus markers; a marker is
- *  an inline cue at an exact time, the same model as a cuelist step's
- *  step.cue (the marker's cue is a full, separate copy — deleting the
- *  marker deletes its cue, the same "kaboooom" rule as the other
- *  holders). The audio itself is never stored in the show file — only
- *  its path. This module holds the pure helpers (testable without a
- *  browser) and the drag payload formats shared by the palette, the
+ *  mistime. A song is an audio file reference plus markers; a marker
+ *  holds only references to the items it was dragged from (Jake, 2 Dec
+ *  2026 — Timeline v3: the marker is just a reference, never a copy
+ *  of a cue). The audio itself is never stored in the show file —
+ *  only its path. This module holds the pure helpers (testable without
+ *  a browser) and the drag payload formats shared by the palette, the
  *  Live panel and the strip. */
-import type { TimelineMarkerDef, TimelineSongDef } from './types'
+import type { TimelineMarkerDef, TimelineRef, TimelineSongDef } from './types'
+
+/** Waveform zoom (Jake, 2 Dec 2026 — Timeline v3): Shift + scroll
+ *  zooms the waveform in/out, centred on the cursor. Session-only,
+ *  starting at fit-to-width (1). */
+export const TIMELINE_ZOOM_MIN = 1
+export const TIMELINE_ZOOM_MAX = 8
+export const TIMELINE_ZOOM_STEP = 1.25
+
+export function clampTimelineZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return TIMELINE_ZOOM_MIN
+  return Math.max(TIMELINE_ZOOM_MIN, Math.min(TIMELINE_ZOOM_MAX, zoom))
+}
+
+/** The scrollLeft that keeps the time under the cursor in place
+ *  across a zoom step: the content is viewportWidth * zoom wide, so
+ *  the time sits at time * pxPerSec from the content's left edge, and
+ *  the scroll offset is that minus where the cursor sits in the
+ *  viewport. Clamped at 0 — the content never scrolls past its start. */
+export function zoomScrollLeft(args: { timeAtCursorSec: number; newZoom: number; viewportWidthPx: number; durationSec: number; cursorXPx: number }): number {
+  const { timeAtCursorSec, newZoom, viewportWidthPx, durationSec, cursorXPx } = args
+  if (!Number.isFinite(durationSec) || durationSec <= 0 || !Number.isFinite(viewportWidthPx) || viewportWidthPx <= 0) return 0
+  const pxPerSec = (viewportWidthPx * newZoom) / durationSec
+  return Math.max(0, timeAtCursorSec * pxPerSec - cursorXPx)
+}
 
 /** Drag payload from the preset palette (or a Live button's own lists):
  *  the Live drop format, reused so the palette writes one payload for
@@ -17,20 +40,30 @@ import type { TimelineMarkerDef, TimelineSongDef } from './types'
  *  legacy single-preset MIME. */
 export const TIMELINE_DROP_MIME = 'application/x-openlights-timeline-drop'
 
-/** Drag payload from a Live cue button or a cuelist step: the id of the
- *  inline cue that marker should copy. */
-export const TIMELINE_CUE_MIME = 'application/x-openlights-timeline-cue'
+/** Drag payload from a Live cue button or a cuelist step: the
+ *  reference the marker should hold (Jake, 2 Dec 2026 — Timeline
+ *  v3: the marker is just a reference to the cue it was dragged
+ *  from, not a copy of it). */
+export const TIMELINE_REF_MIME = 'application/x-openlights-timeline-ref'
 
-export function encodeTimelineCue(cueId: string): string {
-  return JSON.stringify({ cueId })
+export function encodeTimelineRef(ref: TimelineRef): string {
+  return JSON.stringify(ref)
 }
 
-export function decodeTimelineCue(text: string): string | null {
+export function decodeTimelineRef(text: string): TimelineRef | null {
   try {
     const raw: unknown = JSON.parse(text)
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-    const cueId = (raw as Record<string, unknown>).cueId
-    return typeof cueId === 'string' && cueId.length > 0 ? cueId : null
+    const value = raw as Record<string, unknown>
+    const str = (field: string): string | null => typeof value[field] === 'string' && (value[field] as string).length > 0 ? (value[field] as string) : null
+    switch (value.kind) {
+      case 'preset': { const presetId = str('presetId'); return presetId ? { kind: 'preset', presetId } : null }
+      case 'effect': { const effectId = str('effectId'); return effectId ? { kind: 'effect', effectId } : null }
+      case 'sequence': { const sequenceId = str('sequenceId'); return sequenceId ? { kind: 'sequence', sequenceId } : null }
+      case 'cue': { const pageId = str('pageId'); const controlId = str('controlId'); return pageId && controlId ? { kind: 'cue', pageId, controlId } : null }
+      case 'step': { const listId = str('listId'); const stepId = str('stepId'); return listId && stepId ? { kind: 'step', listId, stepId } : null }
+      default: return null
+    }
   } catch {
     return null
   }
@@ -99,6 +132,47 @@ export function latestMarkerAtOrBefore(markers: TimelineMarkerDef[], timeSec: nu
     if (marker.timeSec <= timeSec && (!latest || marker.timeSec >= latest.timeSec)) latest = marker
   }
   return latest
+}
+
+/** The markers whose contents are ON at a time, in firing order
+ *  (Jake, 2 Dec 2026 — marker length): a point marker counts from
+ *  its start on (it holds until superseded), a length-marker only
+ *  while the playhead is inside its span (start <= t < end — at
+ *  exactly its end it is off). Used by the seek / resume rebuild, so
+ *  landing inside a span turns its items on and landing past its end
+ *  leaves them off. */
+export function markersActiveAt(markers: TimelineMarkerDef[], timeSec: number): TimelineMarkerDef[] {
+  return markers
+    .filter((m) => m.timeSec <= timeSec && (m.endSec === undefined || timeSec < m.endSec))
+    .sort((a, b) => a.timeSec - b.timeSec)
+}
+
+/** Sub-rows for markers that overlap in time (Jake, 2 Dec 2026 —
+ *  marker length): length-markers that overlap render in separate
+ *  rows within the strip, like calendar events, so they stay
+ *  readable. A point marker counts as a 1ms span, so two points at
+ *  the same time — or a point inside a length-marker's span — also
+ *  separate. Returns the row index per marker id (0 = the top row). */
+export function markerRowIndexes(markers: TimelineMarkerDef[]): Map<string, number> {
+  const sorted = [...markers].sort((a, b) => a.timeSec - b.timeSec || a.id.localeCompare(b.id))
+  const rowEnds: number[] = []
+  const rows = new Map<string, number>()
+  for (const marker of sorted) {
+    const end = marker.endSec ?? marker.timeSec + 0.001
+    let row = rowEnds.findIndex((rowEnd) => rowEnd <= marker.timeSec)
+    if (row === -1) { row = rowEnds.length; rowEnds.push(end) } else { rowEnds[row] = end }
+    rows.set(marker.id, row)
+  }
+  return rows
+}
+
+/** A length as a short duration ("0.5s", "12.0s") — for the marker
+ *  detail line and the inspector, where the time-of-day format
+ *  (formatTimelineTime) would read as a position, not a span. */
+export function formatTimelineDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0.0s'
+  if (seconds < 60) return `${seconds.toFixed(1)}s`
+  return formatTimelineTime(seconds)
 }
 
 /** The duration the waveform lays out against: the decoded audio

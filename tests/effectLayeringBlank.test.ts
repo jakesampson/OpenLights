@@ -153,11 +153,15 @@ describe('effect layering blank — the fix (ownership)', () => {
   const defaults = () => computeCueChannels(washes, { id: 'defaults', name: 'Defaults', fadeMs: 0, fixtureValues: {} }, 255, true)
   const effPatchAt = (t: number) => computeEffectPatch(washes, [effect], t, 120, 255, { baseValues: redValues(washes) })
 
-  it('only virtual-dimmer fixtures covered by a running Dimmer effect are owned', () => {
+  it('every fixture a running Dimmer effect covers is owned, physical or virtual', () => {
     expect([...dimmerEffectFixtureIds(washes, [effect])].sort()).toEqual(['w1', 'w2', 'w3', 'w4'])
-    // A physical-dimmer fixture is not owned: the preset patch writes
-    // no intensity channel, so the effect's intensity already survives.
-    expect(dimmerEffectFixtureIds(pars, [bellDimmer(pars.map((f) => f.id))]).size).toBe(0)
+    // A physical-dimmer fixture IS owned too (corrected 2 Dec 2026 —
+    // Timeline v3): the 28 Nov rule left it alone because a colour
+    // preset carries no intensity — but an intensity preset (Full, a
+    // dimmer preset) DOES write the intensity channel, and it sits
+    // above the effect in composeOutput and freezes it at full. A
+    // timeline chase starting while Full is active hit exactly that.
+    expect([...dimmerEffectFixtureIds(pars, [bellDimmer(pars.map((f) => f.id))])].sort()).toEqual(['p1', 'p2', 'p3', 'p4'])
     // Disabled effects and colour effects own nothing.
     expect(dimmerEffectFixtureIds(washes, [{ ...effect, enabled: false }]).size).toBe(0)
     expect(dimmerEffectFixtureIds(washes, [{ ...effect, attribute: 'red' }]).size).toBe(0)
@@ -165,11 +169,14 @@ describe('effect layering blank — the fix (ownership)', () => {
     expect([...dimmerEffectFixtureIds(washes, [{ ...effect, fixtureIds: ['w2'] }])]).toEqual(['w2'])
   })
 
-  it('owned channels are exactly the LED channels the effect scales', () => {
+  it('owned channels are exactly the channels the effect drives', () => {
     // rgba-4ch: red 0, green 1, blue 2, amber 3 — all four LED channels.
     expect([...dimmerEffectOwnedChannels(washes, [effect])].sort((a, b) => a - b))
       .toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
     expect(dimmerEffectOwnedChannels(washes, []).size).toBe(0)
+    // par (physical dimmer): just the intensity channel on each fixture.
+    expect([...dimmerEffectOwnedChannels(pars, [bellDimmer(pars.map((f) => f.id))])].sort((a, b) => a - b))
+      .toEqual([1, 5, 9, 13])
   })
 
   it('stripping the owned channels from the preset patch restores the effect', () => {

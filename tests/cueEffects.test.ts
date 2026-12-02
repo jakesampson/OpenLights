@@ -1,8 +1,8 @@
 // Timeline/Cue v2 (Jake, 2 Dec 2026): a cue can hold effects — a
 // dimmer strobe effect plus a static red colour in one cue item.
 // Firing the cue starts the effects; deactivating it stops them.
-// The three holders are Live cue buttons, cuelist steps and timeline
-// markers, all of which hold an inline CueDef.
+// Timeline markers hold references to cues (Jake, 2 Dec 2026 —
+// Timeline v3: the marker is just a reference, never a copy).
 import { describe, expect, it, vi } from 'vitest'
 import { activeCueEffectIds, activeLiveEffectIds, applyLiveDrop, type LiveDropPayload } from '../src/renderer/src/lib/liveDrops'
 import { activeOwnedEffects, cueEffectOwnedChannels, effectOwnedAttributes, effectOwnedChannels } from '../src/renderer/src/lib/effectOwnership'
@@ -54,7 +54,7 @@ function testShow(): ShowDef {
       { id: 'b2', name: 'Colour', type: 'push', cue: { id: 'cue-btn2', name: 'Colour', presetIds: [], sequenceIds: [], effectIds: ['fx-colour'], fixtureValues: {}, fadeMs: 500 }, presetIds: [], x: 0, y: 100 }
     ] }],
     cueLists: [{ id: 'list1', name: 'List', steps: [{ id: 's1', cue: { id: 'cue-step', name: '001 New Cue', presetIds: [], sequenceIds: [], effectIds: ['fx-strobe'], fixtureValues: {}, fadeMs: 500 }, fadeMs: 500, holdMs: 0 }] }],
-    timelines: [{ id: 'song1', name: 'Song', bpm: 113, markers: [{ id: 'm1', timeSec: 5, cue: { id: 'cue-marker', name: 'Marker', presetIds: [], sequenceIds: [], effectIds: ['fx-strobe', 'fx-colour'], fixtureValues: {}, fadeMs: 500 } }] }],
+    timelines: [{ id: 'song1', name: 'Song', bpm: 113, markers: [{ id: 'm1', timeSec: 5, fadeMs: 500, refs: [{ kind: 'effect', effectId: 'fx-strobe' }, { kind: 'effect', effectId: 'fx-colour' }] }] }],
     automations: []
   }
 }
@@ -93,14 +93,16 @@ describe('getting an effect into a cue', () => {
     expect(next).toBe(page)
   })
 
-  it('copying a cue onto the timeline carries its effects into the marker', () => {
+  it('a marker referencing a cue with effects resolves those effects (Jake, 2 Dec 2026 — Timeline v3: the marker is just a reference to the button)', () => {
     s().setShow(testShow())
     const songId = s().show!.timelines![0].id
-    const markerId = s().addTimelineMarkerFromCue(songId, 8, 'cue-btn')
+    const markerId = s().addTimelineMarkerFromRef(songId, 8, { kind: 'cue', pageId: 'page', controlId: 'b1' }, 800)
     expect(markerId).toBeTruthy()
     const marker = s().show!.timelines![0].markers.find((m) => m.id === markerId)!
-    expect(marker.cue.effectIds).toEqual(['fx-strobe'])
-    expect(marker.cue.id).not.toBe('cue-btn')
+    expect(marker.refs).toEqual([{ kind: 'cue', pageId: 'page', controlId: 'b1' }])
+    // The referenced cue still holds the strobe — the marker never
+    // copied it, so the effect resolves live from the button.
+    expect(s().show!.livePages![0].controls[0].cue?.effectIds).toEqual(['fx-strobe'])
   })
 
   it('the inspector add/remove-effect commands edit the cue (and the button lists)', () => {
@@ -201,14 +203,14 @@ describe('layering: inside one cue the effect owns the channels it animates', ()
 })
 
 describe('deleting an effect strips it from every cue', () => {
-  it('removeEffect strips the id from button cues, step cues and marker cues', () => {
+  it('removeEffect strips the id from button cues, step cues and marker references', () => {
     s().setShow(testShow())
     s().removeEffect('fx-strobe')
     expect(s().effects.map((e) => e.id)).toEqual(['fx-colour'])
     expect(s().show!.livePages![0].controls[0].cue?.effectIds).toEqual([])
     expect(s().show!.livePages![0].controls[1].cue?.effectIds).toEqual(['fx-colour'])
     expect(s().cueLists[0].steps[0].cue.effectIds).toEqual([])
-    expect(s().show!.timelines![0].markers[0].cue.effectIds).toEqual(['fx-colour'])
+    expect(s().show!.timelines![0].markers[0].refs).toEqual([{ kind: 'effect', effectId: 'fx-colour' }])
     // The other contents survive: the button keeps its preset.
     expect(s().show!.livePages![0].controls[0].cue?.presetIds).toEqual(['preset-red'])
   })
@@ -219,10 +221,10 @@ describe('migration heals dangling cue effect references', () => {
     const show = testShow()
     show.livePages![0].controls[0].cue!.effectIds = ['fx-strobe', 'gone']
     show.cueLists[0].steps[0].cue.effectIds = ['gone']
-    show.timelines![0].markers[0].cue.effectIds = ['fx-colour', 'gone']
+    show.timelines![0].markers[0].refs = [{ kind: 'effect', effectId: 'fx-colour' }, { kind: 'effect', effectId: 'gone' }]
     const migrated = migrateShow(show, [])
     expect(migrated.livePages![0].controls[0].cue?.effectIds).toEqual(['fx-strobe'])
     expect(migrated.cueLists[0].steps[0].cue.effectIds).toEqual([])
-    expect(migrated.timelines![0].markers[0].cue.effectIds).toEqual(['fx-colour'])
+    expect(migrated.timelines![0].markers[0].refs).toEqual([{ kind: 'effect', effectId: 'fx-colour' }])
   })
 })

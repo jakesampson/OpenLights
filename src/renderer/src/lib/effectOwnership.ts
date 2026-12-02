@@ -129,3 +129,76 @@ export function cueEffectOwnedChannels(cue: CueDef, effects: EffectDef[], fixtur
   }
   return channels
 }
+
+/**
+ * The same ownership strip in attribute space (Jake, 2 Dec 2026 —
+ * Timeline v3): the attributes a marker's own effects own are dropped
+ * from the marker's resolved static values before they merge into the
+ * timeline layer, so the effect wins on the channels it animates. A
+ * dimmer effect drops the intensity attribute on a fixture that has
+ * one, and the LED attributes on a virtual-dimmer fixture (where the
+ * effect scales the LEDs — the same set effectOwnedChannels reports
+ * in channel space). A colour effect drops the base-colour attributes
+ * only, never white / amber / UV / lime. Only effects in the given
+ * list count, and only on the fixtures each effect covers.
+ */
+export function stripEffectOwnedAttributes(
+  values: Record<string, Record<string, number>>,
+  effectIds: string[],
+  effects: EffectDef[],
+  fixtures: FixtureDef[]
+): Record<string, Record<string, number>> {
+  const ids = new Set(effectIds)
+  if (!ids.size) return values
+  const byId = new Map(fixtures.map((f) => [f.id, f]))
+  const drop = new Map<string, Set<string>>()
+  const dropAttr = (fixtureId: string, attr: string) => {
+    const set = drop.get(fixtureId) ?? new Set<string>()
+    set.add(attr)
+    drop.set(fixtureId, set)
+  }
+  for (const effect of effects) {
+    if (!ids.has(effect.id)) continue
+    for (const owned of effectOwnedAttributes(effect)) {
+      for (const fixtureId of effect.fixtureIds) {
+        const fixture = byId.get(fixtureId)
+        if (!fixture) continue
+        const map = fixtureChannelMap(fixture)
+        if (owned === 'colour') {
+          for (const key of Object.keys(map)) {
+            if (COLOUR_BASES.some((base) => matchesBase(key, base))) dropAttr(fixtureId, key)
+          }
+        } else if (owned === 'dimmer') {
+          if (map.intensity !== undefined) {
+            dropAttr(fixtureId, 'intensity')
+          } else {
+            // No intensity channel: the effect scales the LEDs, so it
+            // owns the LED attributes — and the virtual 'intensity'
+            // attribute too, which is not a channel-map key but still
+            // scales those LEDs when the values are computed. Without
+            // this, a static Full on a virtual-dimmer fixture would
+            // write full-brightness LEDs over the effect.
+            dropAttr(fixtureId, 'intensity')
+            for (const key of Object.keys(map)) {
+              if (isDimmerAttribute(key)) dropAttr(fixtureId, key)
+            }
+          }
+        } else {
+          for (const key of Object.keys(map)) {
+            if (matchesBase(key, owned)) dropAttr(fixtureId, key)
+          }
+        }
+      }
+    }
+  }
+  if (!drop.size) return values
+  const result: Record<string, Record<string, number>> = {}
+  for (const [fixtureId, patch] of Object.entries(values)) {
+    const dropped = drop.get(fixtureId)
+    if (!dropped) { result[fixtureId] = patch; continue }
+    const next: Record<string, number> = {}
+    for (const [attr, value] of Object.entries(patch)) if (!dropped.has(attr)) next[attr] = value
+    if (Object.keys(next).length) result[fixtureId] = next
+  }
+  return result
+}

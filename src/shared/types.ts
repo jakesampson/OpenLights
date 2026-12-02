@@ -279,17 +279,46 @@ export interface TimelineSongDef {
   markers: TimelineMarkerDef[]
 }
 
-/** One cue on the Timeline, at an exact time in the song (Jake,
- *  2 Dec 2026): the same model as a cuelist step's step.cue — the
- *  marker's cue is a full, separate copy, and deleting the marker
- *  deletes its cue with it. The cue's own fadeMs is the transition
- *  into it when the playhead reaches it (there is no list-transition
- *  fade on a timeline — the playhead IS the transition). */
+/** One thing a Timeline marker triggers (Jake, 2 Dec 2026 — Timeline
+ *  v3: the marker is JUST a reference, "just triggering those
+ *  referenced items on or off"). A marker holds no cue of its own —
+ *  only references to the original items, so there is exactly one copy
+ *  of each cue / preset / effect / sequence, and editing the source is
+ *  automatically what the marker fires. Deleting a referenced item
+ *  removes that reference from the marker; a marker left with no
+ *  references is removed (it is only a pointer — nothing to trigger).
+ *  A 'cue' ref is a Live button's inline cue; a 'step' ref is a
+ *  cuelist step's inline cue. */
+export type TimelineRef =
+  | { kind: 'preset'; presetId: string }
+  | { kind: 'effect'; effectId: string }
+  | { kind: 'sequence'; sequenceId: string }
+  | { kind: 'cue'; pageId: string; controlId: string }
+  | { kind: 'step'; listId: string; stepId: string }
+
+/** One reference on the Timeline, at an exact time in the song (Jake,
+ *  2 Dec 2026): a marker is a list of references to the items it
+ *  triggers — palette presets / effects / sequences, a Live button's
+ *  cue, or a cuelist step's cue. `fadeMs` is the marker's OWN fade
+ *  (the transition into it when the playhead reaches it); it stays
+ *  marker-level and never writes back to any cue (v1 rule, kept).
+ *  Firing resolves each reference live from the source, then applies
+ *  the contents as a priority layer on top of the running look (v3
+ *  layering) — the marker never replaces the look. Dropping more
+ *  items onto a marker adds references to its list. */
 export interface TimelineMarkerDef {
   id: string
   /** Seconds from the start of the song. */
   timeSec: number
-  cue: CueDef
+  /** The marker's own fade, in ms (see above). */
+  fadeMs: number
+  /** Optional end time, in seconds (Jake, 2 Dec 2026 — marker
+   *  length): a marker with a length turns its referenced items off
+   *  when the playhead reaches its end, and draws as a block spanning
+   *  start to end. Absent = a point marker, whose items hold until a
+   *  later marker supersedes them or the timeline stops. */
+  endSec?: number
+  refs: TimelineRef[]
 }
 
 export interface CueListDef {

@@ -120,8 +120,10 @@ describe('Live / Live Edit parity', () => {
       '{editing && !locked && <>',
       // The properties popup is NOT edit-gated: the guide's first Edit
       // Ad Hoc Properties route is "Control-click a button in the Live
-      // view", with no edit-mode qualifier (Jake, 27 Nov 2026).
-      '{!locked && popupOpen && selection &&',
+      // view", with no edit-mode qualifier (Jake, 27 Nov 2026). The
+      // gate also admits a marker inspector, which has no page-object
+      // selection (Jake, 2 Dec 2026).
+      '{!locked && popupOpen && (selection || inspectorMarker) &&',
       'if (!editing || locked) return'
     ]) expect(workspace).toContain(text)
   })

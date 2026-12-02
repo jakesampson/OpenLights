@@ -23,8 +23,8 @@ import { DmxAutoConnect } from './components/DmxConnection'
 import { SettingsDialog, type SettingsTabId } from './components/SettingsDialog'
 import { ViewSwitch } from './components/ViewSwitch'
 import { BottomPlayback } from './components/BottomPlayback'
-import { configureSequences, configureEffects, configurePresetOutput, configureLiveOutput, configureOverrideOutput } from './lib/output'
-import { computeCueChannels } from './lib/automationRuntime'
+import { configureSequences, configureEffects, configurePresetOutput, configureLiveOutput, configureOverrideOutput, configureTimelineOutput } from './lib/output'
+import { computeCueChannels, isDimmerAttribute } from './lib/automationRuntime'
 import { resolveCue, resolveCueValues, fanPresetFixtureValues } from '@shared/cueResolution'
 import { effectiveIntensityLevels, liveIntensityLevels, withEffectiveIntensity, type FixtureValuePatch } from './lib/effectiveIntensity'
 import { completePresetBaseColour } from './lib/presetColor'
@@ -38,7 +38,8 @@ import { orderedLiveControls } from './lib/cuePriority'
 import { configureAmbienceFixtures } from './lib/ndiAmbience'
 import { ensureNdiSession, getNdiSessionState, initNdiSession, setSessionActive, useNdiSession } from './lib/ndiSession'
 import { findNdiScreen } from '@shared/ndiAmbience'
-import { activeOwnedEffects, cueEffectOwnedChannels } from './lib/effectOwnership'
+import { activeOwnedEffects, cueEffectOwnedChannels, stripEffectOwnedAttributes } from './lib/effectOwnership'
+import { resolveTimelineLayer } from './lib/timelineLayer'
 import { dimmerEffectOwnedChannels, liveBaseValues, stripOwnedDimmerChannels } from './lib/effectDimmerOwnership'
 import { ContextMenu } from './components/ContextMenu'
 import { OverridesField } from './components/OverridesField'
@@ -100,7 +101,8 @@ export default function App() {
     refreshBaseOutput,
     cueNext,
     cuePrev,
-    stopCue
+    stopCue,
+    timelineLayer
   } = useShowStore()
   // The dimmer is a property of the fixture, not of one layer (Jake,
   // 20 Nov 2026): the colour a look carries resolves against the
@@ -423,6 +425,12 @@ export default function App() {
   // on the same page can fade over the page fade (Bug 3, Jake 20 Nov 2026)
   // while fader drags and flash presses stay immediate.
   const previousOutputLevels = useRef<Record<string, number>>({})
+  // The Timeline layer's fired markers the last patch effect saw —
+  // so the marker's fade only applies when the fired set actually
+  // changes (a marker firing, the layer clearing, a fired marker
+  // being deleted). An underlying look change re-merges the layer
+  // immediately instead of re-fading it over the last marker's fade.
+  const previousTimelineFired = useRef<string[]>([])
   useEffect(() => {
     localStorage.setItem('openlights.adaptiveBackground', String(adaptiveBackground))
     const root = document.documentElement
@@ -448,6 +456,16 @@ export default function App() {
     return () => { alive = false; window.clearInterval(timer); root.style.removeProperty('--adaptive-hue'); root.removeAttribute('data-adaptive') }
   }, [adaptiveBackground])
 
+  // The Timeline layer's contents, resolved live from the fired
+  // markers' references (Jake, 2 Dec 2026 — Timeline v3): editing a
+  // preset, a step's cue or a button's cue is automatically what a
+  // fired marker shows, because the marker is just a reference to
+  // those items, never a copy.
+  const timelineResolved = useMemo(() => {
+    const markers = show?.timelines?.find((s) => s.id === timelineLayer.songId)?.markers ?? []
+    return resolveTimelineLayer(markers, timelineLayer.firedMarkerIds, show ?? null, cueLists, show?.fixtures ?? [], effects)
+  }, [show, cueLists, timelineLayer, effects])
+
   // The effects actually running this frame (Jake, 28 Nov 2026): the
   // stored list with ownership applied — a Live button's effects forced
   // on, an owned effect only while its owner is active. Computed once
@@ -456,13 +474,15 @@ export default function App() {
   // A cue's effects join the same set (Jake, 2 Dec 2026 —
   // Timeline/Cue v2: firing a cue starts its effects): the effects a
   // lit button's inline cue holds, plus the active cue's effects —
-  // the active cue covers cuelist steps and timeline markers, which
-  // light no button. Deduplicated, so an effect shared by two active
-  // cues keeps running while either holder is active and stops only
-  // when the last one deactivates.
+  // the active cue covers cuelist steps, which light no button.
+  // Timeline markers join it too (Jake, 2 Dec 2026 — Timeline v3):
+  // the fired markers' effects run while the layer holds them.
+  // Deduplicated, so an effect shared by two active cues keeps
+  // running while either holder is active and stops only when the
+  // last one deactivates.
   const runtimeEffects = useMemo(
-    () => activeOwnedEffects(effects, { presets: activePresetIds, sequences: activeSequenceIds, cues: activeLiveValues, liveEffects: [...activeLiveEffectIds(show?.livePages, activeLiveValues), ...activeCueEffectIds(show?.livePages, activeLiveValues), ...(resolveActiveCue({ show, cueLists, activeCueRef })?.effectIds ?? [])] }),
-    [effects, activePresetIds, activeSequenceIds, activeLiveValues, show?.livePages, show, cueLists, activeCueRef]
+    () => activeOwnedEffects(effects, { presets: activePresetIds, sequences: activeSequenceIds, cues: activeLiveValues, liveEffects: [...activeLiveEffectIds(show?.livePages, activeLiveValues), ...activeCueEffectIds(show?.livePages, activeLiveValues), ...(resolveActiveCue({ show, cueLists, activeCueRef })?.effectIds ?? []), ...timelineResolved.effectIds] }),
+    [effects, activePresetIds, activeSequenceIds, activeLiveValues, show?.livePages, show, cueLists, activeCueRef, timelineResolved]
   )
   // The LED channels a running Dimmer effect owns on virtual-dimmer
   // fixtures (Jake, 28 Nov 2026 — the layering blank): the preset/live/
@@ -493,11 +513,13 @@ export default function App() {
     // Sequences can be started globally or dropped onto a live cue; an active
     // cue's sequences run for as long as that cue is lit. A stored cue's
     // sequences (Piece 8) run the same way while it is the active cue —
-    // in Design, or as the current step of a cuelist.
+    // in Design, or as the current step of a cuelist. A Timeline
+    // marker's sequences run while the layer holds the marker (Jake,
+    // 2 Dec 2026 — Timeline v3).
     const activeCue = resolveActiveCue({ show, cueLists, activeCueRef })
-    const ids = new Set([...activeSequenceIds, ...activeCueSequenceIds(show?.livePages, activeLiveValues, collectInlineCues(show, cueLists)), ...(activeCue?.sequenceIds ?? [])])
+    const ids = new Set([...activeSequenceIds, ...activeCueSequenceIds(show?.livePages, activeLiveValues, collectInlineCues(show, cueLists)), ...(activeCue?.sequenceIds ?? []), ...timelineResolved.sequenceIds])
     configureSequences([...ids].flatMap((id) => (show?.sequences ?? []).filter((s) => s.id === id)), presets)
-  }, [show?.sequences, show?.livePages, show, cueLists, activeCueRef, activeSequenceIds, activeLiveValues, presets])
+  }, [show?.sequences, show?.livePages, show, cueLists, activeCueRef, activeSequenceIds, activeLiveValues, presets, timelineResolved])
 
   // A run-once sequence auto-deactivates when it finishes (Video 2,
   // Jake 27 Nov 2026): the output layer only stops animating, so poll
@@ -623,6 +645,49 @@ export default function App() {
     // the button's colour from the base look.
     configureLiveOutput(stripOwnedDimmerChannels(patch, ownedDimmerChannels), changed || liveChanged ? pageFade : 0)
   }, [show?.livePages, show?.fixtures, presets, activeLiveValues, liveActivationOrder, activeLivePageId, master, effectiveLevels, ownedDimmerChannels, runtimeEffects])
+
+  useEffect(() => {
+    // The Timeline layer (Jake, 2 Dec 2026 — Timeline v3): markers
+    // that have fired layer on top of the running look, scoped to
+    // exactly the properties they carry — a later marker overwrites
+    // the same fixture + attribute, anything it does not carry keeps
+    // running underneath, and stopping the timeline clears the whole
+    // layer so the rig returns to the underlying look. The layer's
+    // values merge over the underlying LED attributes only: a
+    // marker's colour rides on the running dimmer, a marker's dimmer
+    // scales the running colour (a dimmer-only marker on a
+    // virtual-dimmer fixture still works, because the merged base
+    // colour is written scaled by the layer intensity — the same way
+    // a dimmer preset lifts a colour). Only LED attributes are taken
+    // from the base, so a timeline colour marker cannot freeze a
+    // running movement sequence's pan/tilt.
+    const fixtures = show?.fixtures ?? []
+    const merged: Record<string, Record<string, number>> = {}
+    for (const fixture of fixtures) {
+      const layer = timelineResolved.values[fixture.id]
+      if (!layer) continue
+      const attrs: Record<string, number> = {}
+      for (const [attr, value] of Object.entries(baseAttributeValues[fixture.id] ?? {})) if (isDimmerAttribute(attr)) attrs[attr] = value
+      merged[fixture.id] = { ...attrs, ...layer }
+    }
+    // The layer's effects own their channels across the merged patch
+    // too: the underlying look's intensity (merged in above from the
+    // base) would otherwise sit above a chase the layer started and
+    // freeze it at full — the same ownership strip as the layer
+    // resolution, applied to the base as well as the layer values, so
+    // the effect is the only intensity source while it runs.
+    const stripped = stripEffectOwnedAttributes(merged, timelineResolved.effectIds, effects, fixtures)
+    const patch = Object.keys(stripped).length
+      ? computeCueChannels(fixtures, { id: 'timeline', name: 'Timeline', fadeMs: 0, fixtureValues: stripped }, master)
+      : {}
+    const firedChanged = previousTimelineFired.current.join(',') !== timelineLayer.firedMarkerIds.join(',')
+    previousTimelineFired.current = timelineLayer.firedMarkerIds
+    // The marker's fade applies only when the fired set changes (a
+    // marker firing, the layer clearing, a fired marker deleted —
+    // which fades back over that marker's fadeMs); an underlying look
+    // change re-merges the layer immediately.
+    configureTimelineOutput(stripOwnedDimmerChannels(patch, ownedDimmerChannels), firedChanged ? timelineLayer.fadeMs : 0)
+  }, [show?.fixtures, baseAttributeValues, timelineResolved, master, ownedDimmerChannels, timelineLayer, effects])
 
   useEffect(() => {
     // Same ownership strip as the preset/live patches (Jake, 28 Nov

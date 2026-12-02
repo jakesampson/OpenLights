@@ -1,12 +1,17 @@
-// Timeline v1 (Jake, 2 Dec 2026): song/marker store actions, the schema
-// migration, marker firing through the same activation path a Live
-// button press uses, and the Playback-mode / app-lock gating of the
-// timeline actions.
+// Timeline v3 (Jake, 2 Dec 2026): a marker holds only references to
+// the items it was dragged from — a palette preset / effect /
+// sequence, a Live button's cue or a cuelist step's cue — never a cue
+// of its own. Firing a marker layers its references on top of the
+// running look (the session-only timeline layer); deleting a
+// referenced item drops that reference from the marker, and a marker
+// left with no references is removed. These tests cover the store
+// actions, the v7→v8 migration, the layer actions and the Playback-
+// mode / app-lock gating.
 import { describe, expect, it, vi } from 'vitest'
-import { activeCueId, collectInlineCues, useShowStore } from '../src/renderer/src/stores/showStore'
+import { collectInlineCues, useShowStore } from '../src/renderer/src/stores/showStore'
 import { migrateShow } from '../src/shared/migrations'
 import { CURRENT_SCHEMA_VERSION } from '../src/shared/migrations'
-import type { ShowDef, TimelineMarkerDef } from '../src/shared/types'
+import type { ShowDef, TimelineRef } from '../src/shared/types'
 vi.stubGlobal('window', { electronAPI: { setChannels: vi.fn() } }); vi.stubGlobal('cancelAnimationFrame', vi.fn()); vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1))
 
 const s = () => useShowStore.getState()
@@ -25,7 +30,8 @@ function testShow(): ShowDef {
     effects: [{ id: 'fx1', name: 'Strobe', fixtureIds: ['w1'], attribute: 'intensity', waveform: 'square', speed: 1, syncToBpm: false, size: 255, offset: 0, enabled: true, phaseSpread: 0 }],
     livePages: [{
       id: 'page', name: 'Page', controls: [
-        { id: 'b1', name: 'Warm Welcome', type: 'push', cue: buttonCue, presetIds: [], x: 0, y: 0 }
+        { id: 'b1', name: 'Warm Welcome', type: 'push', cue: buttonCue, presetIds: [], x: 0, y: 0 },
+        { id: 'b2', name: 'Blue', type: 'push', presetIds: ['preset-blue'], x: 0, y: 100 }
       ]
     }],
     cueLists: [
@@ -38,9 +44,12 @@ function testShow(): ShowDef {
 const songs = () => s().show?.timelines ?? []
 const song = () => songs()[0]
 const markerAt = (index: number) => song().markers[index]
+const presetRef = (presetId: string): TimelineRef => ({ kind: 'preset', presetId })
+const cueRef = (): TimelineRef => ({ kind: 'cue', pageId: 'page', controlId: 'b1' })
+const stepRef = (): TimelineRef => ({ kind: 'step', listId: 'list1', stepId: 's1' })
 
 describe('schema migration', () => {
-  it('migrates a show without timelines to schema v7 with an empty list', () => {
+  it('migrates a show without timelines to schema v8 with an empty list', () => {
     const old = testShow() as unknown as Record<string, unknown>
     delete old.timelines
     old.schemaVersion = 6
@@ -49,11 +58,64 @@ describe('schema migration', () => {
     expect(migrated.timelines).toEqual([])
   })
 
-  it('keeps an existing timeline list untouched', () => {
+  it('converts a v7 marker cue into references (v7→v8)', () => {
     const show = testShow()
     show.schemaVersion = 7
-    show.timelines = [{ id: 'song1', name: 'O Come', bpm: 113, markers: [] }]
-    expect(migrateShow(show, []).timelines).toHaveLength(1)
+    show.timelines = [{
+      id: 'song1', name: 'O Come', bpm: 113, markers: [{
+        id: 'm1', timeSec: 5,
+        cue: { id: 'cue-old', name: 'Old', presetIds: ['preset-red'], sequenceIds: ['seq1'], effectIds: ['fx1'], fixtureValues: {}, fadeMs: 700 }
+      }]
+    }]
+    const migrated = migrateShow(show, [])
+    expect(migrated.schemaVersion).toBe(8)
+    expect(migrated.timelines![0].markers).toEqual([{
+      id: 'm1', timeSec: 5, fadeMs: 700,
+      refs: [presetRef('preset-red'), { kind: 'sequence', sequenceId: 'seq1' }, { kind: 'effect', effectId: 'fx1' }]
+    }])
+  })
+
+  it('mints a preset for a v7 marker cue ad-hoc values, so the look survives as a reference', () => {
+    const show = testShow()
+    show.schemaVersion = 7
+    show.timelines = [{
+      id: 'song1', name: 'O Come', bpm: 113, markers: [{
+        id: 'm1', timeSec: 5,
+        cue: { id: 'cue-old', name: 'Warm', presetIds: [], sequenceIds: [], effectIds: [], fixtureValues: { w1: { red: 255 } }, fadeMs: 500 }
+      }]
+    }]
+    const migrated = migrateShow(show, [])
+    const marker = migrated.timelines![0].markers[0]
+    expect(marker.refs).toEqual([presetRef('marker-preset-m1')])
+    const minted = migrated.presets!.find((p) => p.id === 'marker-preset-m1')
+    expect(minted).toMatchObject({ name: 'Marker: Warm', fixtureValues: { w1: { red: 255 } } })
+  })
+
+  it('drops a v7 marker whose cue held nothing', () => {
+    const show = testShow()
+    show.schemaVersion = 7
+    show.timelines = [{
+      id: 'song1', name: 'O Come', bpm: 113, markers: [{
+        id: 'm1', timeSec: 5,
+        cue: { id: 'cue-old', name: 'Empty', presetIds: [], sequenceIds: [], effectIds: [], fixtureValues: {}, fadeMs: 500 }
+      }]
+    }]
+    expect(migrateShow(show, []).timelines![0].markers).toEqual([])
+  })
+
+  it('heals a v8 marker whose reference target is gone, and removes a marker left with none', () => {
+    const show = testShow()
+    show.schemaVersion = 8
+    show.timelines = [{
+      id: 'song1', name: 'O Come', bpm: 113, markers: [
+        { id: 'm1', timeSec: 5, refs: [presetRef('preset-red'), presetRef('preset-gone')] },
+        { id: 'm2', timeSec: 9, refs: [presetRef('preset-gone')] }
+      ]
+    }]
+    const migrated = migrateShow(show, [])
+    expect(migrated.timelines![0].markers).toEqual([
+      { id: 'm1', timeSec: 5, refs: [presetRef('preset-red')] }
+    ])
   })
 
   it('setShow migrates on load, so an old file opens with timelines: []', () => {
@@ -88,16 +150,16 @@ describe('addTimelineSong / updateTimelineSong / removeTimelineSong', () => {
     expect(song()).toMatchObject({ durationSec: 259, audioPath: '/music/b.mp3' })
   })
 
-  it('removing a song removes its markers and clears a timeline active cue', () => {
+  it('removing a song removes its markers and clears that song layer', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: [] })
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
     const markerId = markerAt(0).id
-    s().activateCue(markerAt(0).cue.id)
-    expect(s().activeCueRef).toEqual({ kind: 'timeline', songId: id, markerId })
+    s().applyTimelineMarker(id, markerId, 800)
+    expect(s().timelineLayer.firedMarkerIds).toEqual([markerId])
     s().removeTimelineSong(id)
     expect(songs()).toEqual([])
-    expect(s().activeCueRef).toBeNull()
+    expect(s().timelineLayer).toEqual({ songId: null, firedMarkerIds: [], fadeMs: 0, lastFiredMarkerId: null })
   })
 
   it('ignores unknown songs', () => {
@@ -108,156 +170,394 @@ describe('addTimelineSong / updateTimelineSong / removeTimelineSong', () => {
   })
 })
 
-describe('addTimelineMarkerFromDrop', () => {
-  it('makes one marker holding all the dropped presets, named after them', () => {
+describe('addTimelineMarkerFromDrop / addTimelineMarkerFromRef', () => {
+  it('makes one marker holding all the dropped references, with the 1000ms default fade', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    const markerId = s().addTimelineMarkerFromDrop(id, 10.5, {
-      presetIds: ['preset-red', 'preset-blue'], sequenceIds: [], effectIds: [],
-      presetNames: { 'preset-red': 'Red', 'preset-blue': 'Blue' }
-    })
+    const markerId = s().addTimelineMarkerFromDrop(id, 10.5, [presetRef('preset-red'), presetRef('preset-blue'), { kind: 'effect', effectId: 'fx1' }])
     expect(markerId).toBeTruthy()
     expect(song().markers).toHaveLength(1)
-    expect(markerAt(0)).toMatchObject({ id: markerId, timeSec: 10.5 })
-    expect(markerAt(0).cue.presetIds).toEqual(['preset-red', 'preset-blue'])
-    expect(markerAt(0).cue.name).toBe('2 presets')
+    expect(markerAt(0)).toMatchObject({ id: markerId, timeSec: 10.5, fadeMs: 1000 })
+    expect(markerAt(0).refs).toEqual([presetRef('preset-red'), presetRef('preset-blue'), { kind: 'effect', effectId: 'fx1' }])
   })
 
-  it('names a single-preset drop after the preset', () => {
+  it('keeps a caller-supplied fadeMs', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    s().addTimelineMarkerFromDrop(id, 3, {
-      presetIds: ['preset-red'], sequenceIds: [], effectIds: [],
-      presetNames: { 'preset-red': 'Red' }
-    })
-    expect(markerAt(0).cue.name).toBe('Red')
+    s().addTimelineMarkerFromDrop(id, 3, [presetRef('preset-red')], 800)
+    expect(markerAt(0).fadeMs).toBe(800)
+  })
+
+  it('returns null for an empty refs list', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    expect(s().addTimelineMarkerFromDrop(id, 5, [])).toBeNull()
+    expect(song().markers).toEqual([])
   })
 
   it('keeps markers sorted by time', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    s().addTimelineMarkerFromDrop(id, 20, { presetIds: ['preset-red'], sequenceIds: [], effectIds: [] })
-    s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-blue'], sequenceIds: [], effectIds: [] })
+    s().addTimelineMarkerFromDrop(id, 20, [presetRef('preset-red')])
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-blue')])
     expect(song().markers.map((m) => m.timeSec)).toEqual([5, 20])
   })
 
-  it('drops nothing for an NDI-only payload, but an effects-only payload makes a marker holding the effect (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue can hold effects)', () => {
+  it('places a marker referencing a Live button cue', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    expect(s().addTimelineMarkerFromDrop(id, 5, { presetIds: [], sequenceIds: [], effectIds: [], ndiAmbience: true })).toBeNull()
-    expect(song().markers).toEqual([])
-    const markerId = s().addTimelineMarkerFromDrop(id, 5, { presetIds: [], sequenceIds: [], effectIds: ['fx1'] })
+    const markerId = s().addTimelineMarkerFromRef(id, 8, cueRef(), 800)
     expect(markerId).toBeTruthy()
-    expect(markerAt(0).cue.effectIds).toEqual(['fx1'])
-    expect(markerAt(0).cue.presetIds).toEqual([])
+    expect(markerAt(0)).toMatchObject({ timeSec: 8, fadeMs: 800 })
+    expect(markerAt(0).refs).toEqual([cueRef()])
+    // The marker holds no copy: the button's cue is the only one.
+    expect(collectInlineCues(s().show, s().cueLists).map((c) => c.id)).toEqual(['cue-btn', 'cue-step'])
   })
 
-  it('carries the effect too when a mixed payload holds one (Jake, 2 Dec 2026 — Timeline/Cue v2)', () => {
+  it('places a marker referencing a cuelist step cue', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    const markerId = s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: ['fx1'] })
-    expect(markerId).toBeTruthy()
-    expect(markerAt(0).cue.presetIds).toEqual(['preset-red'])
-    expect(markerAt(0).cue.effectIds).toEqual(['fx1'])
+    expect(s().addTimelineMarkerFromRef(id, 8, stepRef(), 500)).toBeTruthy()
+    expect(markerAt(0).refs).toEqual([stepRef()])
   })
 })
 
-describe('addTimelineMarkerFromCue', () => {
-  it('copies a Live button cue into a marker, with a fresh id', () => {
+describe('addToTimelineMarker / removeTimelineMarkerRef / removeTimelineMarker', () => {
+  it('adds references to an existing marker, deduped', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    const markerId = s().addTimelineMarkerFromCue(id, 8, 'cue-btn')
-    expect(markerId).toBeTruthy()
-    const cue = markerAt(0).cue
-    expect(cue.name).toBe('Warm Welcome')
-    expect(cue.presetIds).toEqual(['preset-red'])
-    expect(cue.fadeMs).toBe(800)
-    expect(cue.id).not.toBe('cue-btn')
-    // The copy is deep: editing it must not touch the button's cue.
-    cue.presetIds.push('preset-blue')
-    expect(s().show?.livePages?.[0].controls[0].cue?.presetIds).toEqual(['preset-red'])
-  })
-
-  it('copies a cuelist step cue the same way', () => {
-    s().setShow(testShow())
-    const id = s().addTimelineSong('Song', '/music/a.mp3')
-    expect(s().addTimelineMarkerFromCue(id, 8, 'cue-step')).toBeTruthy()
-    expect(markerAt(0).cue.name).toBe('001 New Cue')
-  })
-
-  it('returns null for an unknown cue id', () => {
-    s().setShow(testShow())
-    const id = s().addTimelineSong('Song', '/music/a.mp3')
-    expect(s().addTimelineMarkerFromCue(id, 8, 'nope')).toBeNull()
-    expect(song().markers).toEqual([])
-  })
-})
-
-describe('addToTimelineMarker / updateTimelineMarker / removeTimelineMarker', () => {
-  it('adds presets to an existing marker, deduped', () => {
-    s().setShow(testShow())
-    const id = s().addTimelineSong('Song', '/music/a.mp3')
-    s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: [] })
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
     const markerId = markerAt(0).id
-    s().addToTimelineMarker(id, markerId, { presetIds: ['preset-blue', 'preset-red'], sequenceIds: ['seq1'], effectIds: [] })
-    expect(markerAt(0).cue.presetIds).toEqual(['preset-red', 'preset-blue'])
-    expect(markerAt(0).cue.sequenceIds).toEqual(['seq1'])
+    s().addToTimelineMarker(id, markerId, [presetRef('preset-blue'), presetRef('preset-red'), { kind: 'sequence', sequenceId: 'seq1' }])
+    expect(markerAt(0).refs).toEqual([presetRef('preset-red'), presetRef('preset-blue'), { kind: 'sequence', sequenceId: 'seq1' }])
   })
 
-  it('adds the effect to an existing marker for an effects-only payload (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue can hold effects)', () => {
+  it('removes one reference and keeps the rest', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: [] })
-    s().addToTimelineMarker(id, markerAt(0).id, { presetIds: [], sequenceIds: [], effectIds: ['fx1'] })
-    expect(markerAt(0).cue.presetIds).toEqual(['preset-red'])
-    expect(markerAt(0).cue.effectIds).toEqual(['fx1'])
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red'), presetRef('preset-blue')])
+    const markerId = markerAt(0).id
+    s().removeTimelineMarkerRef(id, markerId, presetRef('preset-red'))
+    expect(markerAt(0).refs).toEqual([presetRef('preset-blue')])
+  })
+
+  it('removing the last reference removes the marker with it (it is only a pointer)', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    const markerId = markerAt(0).id
+    s().removeTimelineMarkerRef(id, markerId, presetRef('preset-red'))
+    expect(song().markers).toEqual([])
   })
 
   it('moving a marker re-sorts the list', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: [] })
-    s().addTimelineMarkerFromDrop(id, 20, { presetIds: ['preset-blue'], sequenceIds: [], effectIds: [] })
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    s().addTimelineMarkerFromDrop(id, 20, [presetRef('preset-blue')])
     const firstId = markerAt(0).id
     s().updateTimelineMarker(id, firstId, { timeSec: 30 })
     expect(song().markers.map((m) => m.timeSec)).toEqual([20, 30])
   })
 
-  it('deleting a marker deletes its cue (kaboooom) and clears the active ref', () => {
+  it('deleting a marker does not touch the items it references', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: [] })
-    const marker = markerAt(0)
-    s().activateCue(marker.cue.id)
-    expect(collectInlineCues(s().show, s().cueLists).some((c) => c.id === marker.cue.id)).toBe(true)
-    s().removeTimelineMarker(id, marker.id)
+    s().addTimelineMarkerFromDrop(id, 5, [cueRef(), presetRef('preset-red')])
+    const markerId = markerAt(0).id
+    s().removeTimelineMarker(id, markerId)
     expect(song().markers).toEqual([])
-    expect(collectInlineCues(s().show, s().cueLists).some((c) => c.id === marker.cue.id)).toBe(false)
-    expect(s().activeCueRef).toBeNull()
+    expect(s().show?.livePages?.[0].controls[0].cue?.id).toBe('cue-btn')
+    expect(s().presets.some((p) => p.id === 'preset-red')).toBe(true)
   })
 })
 
-describe('firing a timeline marker', () => {
-  it('activates through the same path as a Live button press', () => {
+describe('marker length (Jake, 2 Dec 2026 — endSec)', () => {
+  it('stores a length, and clears it when the end is at or before the start', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: [] })
-    const marker = markerAt(0)
-    s().activateCue(marker.cue.id)
-    expect(s().activeCueRef).toEqual({ kind: 'timeline', songId: id, markerId: marker.id })
-    expect(activeCueId(s())).toBe(marker.cue.id)
-    // The cue's own fadeMs is the transition (not the list fade).
-    expect(marker.cue.fadeMs).toBe(1000)
-    s().deactivateCue()
-    expect(s().activeCueRef).toBeNull()
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    const markerId = markerAt(0).id
+    expect(markerAt(0).endSec).toBeUndefined()
+    s().updateTimelineMarker(id, markerId, { endSec: 10 })
+    expect(markerAt(0).endSec).toBe(10)
+    // Dragging the right edge back to the start clears the length
+    // (back to a point marker), never a zero-length span.
+    s().updateTimelineMarker(id, markerId, { endSec: 5 })
+    expect(markerAt(0).endSec).toBeUndefined()
+    s().updateTimelineMarker(id, markerId, { endSec: 12 })
+    expect(markerAt(0).endSec).toBe(12)
+    s().updateTimelineMarker(id, markerId, { endSec: undefined })
+    expect(markerAt(0).endSec).toBeUndefined()
+    // A snapped end a hair past the start (snapToBeat's
+    // floating-point residue — 60.00000000000001 for a 60s start)
+    // still clears: a length under 1ms is not a length.
+    s().updateTimelineMarker(id, markerId, { endSec: 10 })
+    expect(markerAt(0).endSec).toBe(10)
+    s().updateTimelineMarker(id, markerId, { endSec: 5.000000000000001 })
+    expect(markerAt(0).endSec).toBeUndefined()
   })
 
-  it('the marker cue resolves through findInlineCue, like buttons and steps', () => {
+  it('moving a length-marker keeps its end (the store guard uses the new start)', () => {
     s().setShow(testShow())
     const id = s().addTimelineSong('Song', '/music/a.mp3')
-    s().addTimelineMarkerFromDrop(id, 5, { presetIds: ['preset-red'], sequenceIds: [], effectIds: [] })
-    const cue = markerAt(0).cue
-    expect(collectInlineCues(s().show, s().cueLists).map((c) => c.id)).toContain(cue.id)
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    const markerId = markerAt(0).id
+    s().updateTimelineMarker(id, markerId, { endSec: 10 })
+    s().updateTimelineMarker(id, markerId, { timeSec: 6 })
+    expect(markerAt(0).timeSec).toBe(6)
+    expect(markerAt(0).endSec).toBe(10)
+  })
+})
+
+describe('the marker inspector (Jake, 2 Dec 2026 — setInspectorMarker)', () => {
+  it('opens for a marker and closes when the marker is deleted', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    const markerId = markerAt(0).id
+    expect(s().inspectorMarker).toBeNull()
+    s().setInspectorMarker({ songId: id, markerId })
+    expect(s().inspectorMarker).toEqual({ songId: id, markerId })
+    s().removeTimelineMarker(id, markerId)
+    expect(s().inspectorMarker).toBeNull()
+  })
+
+  it('closes when the last reference is removed (the marker goes with it)', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    const markerId = markerAt(0).id
+    s().setInspectorMarker({ songId: id, markerId })
+    s().removeTimelineMarkerRef(id, markerId, presetRef('preset-red'))
+    expect(song().markers).toEqual([])
+    expect(s().inspectorMarker).toBeNull()
+  })
+
+  it('closes when the song is removed, and resets on setShow', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    s().setInspectorMarker({ songId: id, markerId: markerAt(0).id })
+    s().removeTimelineSong(id)
+    expect(s().inspectorMarker).toBeNull()
+    const id2 = s().addTimelineSong('Two', '/music/b.mp3')
+    s().addTimelineMarkerFromDrop(id2, 5, [presetRef('preset-blue')])
+    s().setInspectorMarker({ songId: id2, markerId: markerAt(0).id })
+    s().setShow(testShow())
+    expect(s().inspectorMarker).toBeNull()
+  })
+
+  it('is session-only, not an undoable editing command', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    const markerId = markerAt(0).id
+    s().setInspectorMarker({ songId: id, markerId })
+    s().undo()
+    // The undo reverts the marker placement (the last editing
+    // command); the inspector target is session-only, so it survives
+    // — the workspace closes the panel for a marker that is gone.
+    expect(song().markers).toEqual([])
+    expect(s().inspectorMarker).toEqual({ songId: id, markerId })
+  })
+})
+
+describe('the timeline layer (session-only, playback actions)', () => {
+  it('applyTimelineMarker records the fired marker and its fade', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    const markerId = markerAt(0).id
+    s().applyTimelineMarker(id, markerId, 800)
+    expect(s().timelineLayer).toEqual({ songId: id, firedMarkerIds: [markerId], fadeMs: 800, lastFiredMarkerId: markerId })
+  })
+
+  it('re-firing a marker moves it to the end, so it wins again', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    s().addTimelineMarkerFromDrop(id, 9, [presetRef('preset-blue')])
+    const [a, b] = song().markers.map((m) => m.id)
+    s().applyTimelineMarker(id, a, 800)
+    s().applyTimelineMarker(id, b, 500)
+    s().applyTimelineMarker(id, a, 800)
+    expect(s().timelineLayer.firedMarkerIds).toEqual([b, a])
+    expect(s().timelineLayer.lastFiredMarkerId).toBe(a)
+    expect(s().timelineLayer.fadeMs).toBe(800)
+  })
+
+  it('firing a marker for another song resets the layer to that song', () => {
+    s().setShow(testShow())
+    const id1 = s().addTimelineSong('One', '/music/a.mp3')
+    const id2 = s().addTimelineSong('Two', '/music/b.mp3')
+    s().addTimelineMarkerFromDrop(id1, 5, [presetRef('preset-red')])
+    s().addTimelineMarkerFromDrop(id2, 5, [presetRef('preset-blue')])
+    s().applyTimelineMarker(id1, songs()[0].markers[0].id, 800)
+    s().applyTimelineMarker(id2, songs()[1].markers[0].id, 500)
+    expect(s().timelineLayer).toEqual({ songId: id2, firedMarkerIds: [songs()[1].markers[0].id], fadeMs: 500, lastFiredMarkerId: songs()[1].markers[0].id })
+  })
+
+  it('clearTimelineLayer empties the layer', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    s().applyTimelineMarker(id, markerAt(0).id, 800)
+    s().clearTimelineLayer()
+    expect(s().timelineLayer).toEqual({ songId: null, firedMarkerIds: [], fadeMs: 0, lastFiredMarkerId: null })
+  })
+
+  it('rebuildTimelineLayer sets the fired set exactly (a seek backwards)', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    s().addTimelineMarkerFromDrop(id, 9, [presetRef('preset-blue')])
+    const [a, b] = song().markers.map((m) => m.id)
+    s().applyTimelineMarker(id, a, 800)
+    s().applyTimelineMarker(id, b, 500)
+    s().rebuildTimelineLayer(id, [a], 800)
+    expect(s().timelineLayer).toEqual({ songId: id, firedMarkerIds: [a], fadeMs: 800, lastFiredMarkerId: a })
+  })
+
+  it('deleting a fired marker drops it from the layer and fades back over its fadeMs', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')], 800)
+    s().addTimelineMarkerFromDrop(id, 9, [presetRef('preset-blue')], 500)
+    const [a, b] = song().markers.map((m) => m.id)
+    s().applyTimelineMarker(id, a, 800)
+    s().applyTimelineMarker(id, b, 500)
+    s().removeTimelineMarker(id, b)
+    expect(s().timelineLayer.firedMarkerIds).toEqual([a])
+    expect(s().timelineLayer.fadeMs).toBe(500)
+    expect(s().timelineLayer.lastFiredMarkerId).toBe(a)
+  })
+
+  it('expireTimelineMarker drops a fired length-marker from the layer and fades back over its fadeMs', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')], 800)
+    s().addTimelineMarkerFromDrop(id, 9, [presetRef('preset-blue')], 500)
+    const [a, b] = song().markers.map((m) => m.id)
+    s().applyTimelineMarker(id, a, 800)
+    s().applyTimelineMarker(id, b, 500)
+    s().expireTimelineMarker(id, a)
+    expect(s().timelineLayer.firedMarkerIds).toEqual([b])
+    expect(s().timelineLayer.fadeMs).toBe(800)
+    expect(s().timelineLayer.lastFiredMarkerId).toBe(b)
+  })
+
+  it('expireTimelineMarker is a no-op for a marker that never fired', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')], 800)
+    s().addTimelineMarkerFromDrop(id, 9, [presetRef('preset-blue')], 500)
+    const [a, b] = song().markers.map((m) => m.id)
+    s().applyTimelineMarker(id, a, 800)
+    s().expireTimelineMarker(id, b)
+    expect(s().timelineLayer.firedMarkerIds).toEqual([a])
+    expect(s().timelineLayer.fadeMs).toBe(800)
+  })
+
+  it('setShow resets the layer', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    s().applyTimelineMarker(id, markerAt(0).id, 800)
+    s().setShow(testShow())
+    expect(s().timelineLayer.firedMarkerIds).toEqual([])
+  })
+
+  it('layer actions are playback actions, not undoable editing commands', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')])
+    const markerId = markerAt(0).id
+    s().applyTimelineMarker(id, markerId, 800)
+    s().undo()
+    // The undo reverts the marker placement (the last editing
+    // command), not the layer — the layer is session-only.
+    expect(song().markers).toEqual([])
+    expect(s().timelineLayer.firedMarkerIds).toEqual([markerId])
+  })
+})
+
+describe('deleting a referenced item drops its reference (Jake, 2 Dec 2026)', () => {
+  it('deletePreset drops the preset ref, and removes a marker left with none', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red'), presetRef('preset-blue')])
+    s().addTimelineMarkerFromDrop(id, 9, [presetRef('preset-red')])
+    s().deletePreset('preset-red')
+    expect(song().markers).toHaveLength(1)
+    expect(markerAt(0).refs).toEqual([presetRef('preset-blue')])
+  })
+
+  it('deleteSequence drops the sequence ref', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red'), { kind: 'sequence', sequenceId: 'seq1' }])
+    s().deleteSequence('seq1')
+    expect(markerAt(0).refs).toEqual([presetRef('preset-red')])
+  })
+
+  it('removeEffect drops the effect ref', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red'), { kind: 'effect', effectId: 'fx1' }])
+    s().removeEffect('fx1')
+    expect(markerAt(0).refs).toEqual([presetRef('preset-red')])
+  })
+
+  it('removeCueStep drops the step ref (if a cue is deleted from the cuelist, its marker drops away too)', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, stepRef(), 500)
+    s().removeCueStep('list1', 's1')
+    expect(song().markers).toEqual([])
+  })
+
+  it('removeCueList drops the step refs for its steps', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, stepRef(), 500)
+    s().addTimelineMarkerFromDrop(id, 9, [presetRef('preset-blue')])
+    s().removeCueList('list1')
+    expect(song().markers).toHaveLength(1)
+    expect(markerAt(0).refs).toEqual([presetRef('preset-blue')])
+  })
+
+  it('deleting a Live button drops its cue ref', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, cueRef(), 800)
+    s().addTimelineMarkerFromDrop(id, 9, [presetRef('preset-blue')])
+    s().setPageObjectSelection([{ type: 'cue', id: 'b1' }])
+    s().deleteSelectedPageObjects()
+    expect(song().markers).toHaveLength(1)
+    expect(markerAt(0).refs).toEqual([presetRef('preset-blue')])
+  })
+
+  it('a fired marker removed by a source deletion drops out of the layer', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromDrop(id, 5, [presetRef('preset-red')], 800)
+    const markerId = markerAt(0).id
+    s().applyTimelineMarker(id, markerId, 800)
+    s().deletePreset('preset-red')
+    expect(song().markers).toEqual([])
+    expect(s().timelineLayer.firedMarkerIds).toEqual([])
+    expect(s().timelineLayer.fadeMs).toBe(800)
+  })
+})
+
+describe('markers are not cues', () => {
+  it('a marker contributes nothing to collectInlineCues', () => {
+    s().setShow(testShow())
+    const id = s().addTimelineSong('Song', '/music/a.mp3')
+    s().addTimelineMarkerFromRef(id, 5, cueRef(), 800)
+    s().addTimelineMarkerFromDrop(id, 9, [presetRef('preset-red')])
+    expect(collectInlineCues(s().show, s().cueLists).map((c) => c.id)).toEqual(['cue-btn', 'cue-step'])
   })
 })
 

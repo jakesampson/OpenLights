@@ -186,8 +186,12 @@ describe('cue-list transport on the canvas widget', () => {
     switchToLive()
     clickStep('Wash Blue')
     expect(activeCueId(useShowStore.getState())).toBeNull()
-    expect(stepRow('Wash Blue').className).toContain('bg-panel')
-    expect(stepRow('Full On').className).not.toContain('bg-panel')
+    // FIX 3 (Jake, 2 Dec 2026): the selected step row has a clear
+    // highlight — the app's selection blue background + outline —
+    // visibly different from the playing step's ▶ indicator.
+    expect(stepRow('Wash Blue').className).toContain('bg-[#0A84FF]/30')
+    expect(stepRow('Wash Blue').className).toContain('outline-[#0A84FF]')
+    expect(stepRow('Full On').className).not.toContain('bg-[#0A84FF]/30')
     doubleClickStep('Wash Blue')
     expect(activeCueId(useShowStore.getState())).toBe('cue-blue')
     expect(useShowStore.getState().cuePlaying).toBe(true)

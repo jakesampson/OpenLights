@@ -64,6 +64,12 @@ let presets: Record<number, number> = {}
 let live: Record<number, number> = {}
 let liveFadeFrame: number | null = null
 let liveFadeTarget: Record<number, number> | null = null
+// The Timeline layer (Jake, 2 Dec 2026 — Timeline v3): the current
+// values of the timeline markers that have fired, applied on top of
+// the running look. Session-only, owned by the timeline.
+let timeline: Record<number, number> = {}
+let timelineFadeFrame: number | null = null
+let timelineFadeTarget: Record<number, number> | null = null
 let overrides: Record<number, number> = {}
 let locate: Record<number, number> = {}
 let locateTimer: ReturnType<typeof setTimeout> | null = null
@@ -278,7 +284,7 @@ function fixtureForChannel(channel: number, fixtures: FixtureDef[]): FixtureDef 
  * base look (cuePatch/defaultsPatch apply the effective intensity),
  * so the base level is their level.
  */
-function updateDisplayLevels(output: Record<number, number>, sequence: Record<number, number>, effects: Record<number, number>, thawProgress: number | null) {
+function updateDisplayLevels(output: Record<number, number>, sequence: Record<number, number>, effects: Record<number, number>, thawProgress: number | null, timelinePatch: Record<number, number> = {}) {
   if (runtime.blackout) {
     for (const fixture of runtime.fixtures) displayLevels[fixture.id] = 0
     return
@@ -300,6 +306,7 @@ function updateDisplayLevels(output: Record<number, number>, sequence: Record<nu
   markPatch(effects, touched)
   markPatch(locate, touched)
   markPatch(calibration, touched)
+  markPatch(timelinePatch, touched)
   markPatch(ambience, ambienceCovered)
   if (highlight.active) {
     for (const fixture of fixtures) if (!highlight.fixtureIds.has(fixture.id)) touched.add(fixture.id)
@@ -344,18 +351,27 @@ export function interpolateOutputFrame(from: Record<number, number>, to: Record<
   }))
 }
 
-function flush(now = performance.now()) {
+/** The full composed frame without the timeline layer — the
+ *  underneath the timeline patch fades to and from, and the frame
+ *  the rig returns to when the layer clears (Jake, 2 Dec 2026 —
+ *  Timeline v3). Extracted from flush() so the timeline fade's
+ *  tick can build it too. */
+function composeBaseOutput(seqPatch: Record<number, number>, effPatch: Record<number, number>): Record<number, number> {
   const suppressed = runtime.blackout || presetSuppressed
+  return composeOutput({ defaults: computeCueChannels(runtime.fixtures, { id: 'defaults', name: 'Defaults', fadeMs: 0, fixtureValues: {} }, runtime.master, true), base, sequences: seqPatch, effects: effPatch, live: suppressed ? {} : live, presets: suppressed ? {} : presets, overrides: suppressed ? {} : overrides, locate: suppressed ? {} : locate, blackout: runtime.blackout, blind, freeze, heldFrame: blindFrame ?? freezeFrame ?? undefined, disabledChannels: runtime.fixtures.filter((f) => f.disabled).flatMap((f) => Array.from({ length: f.channels }, (_, i) => f.channelStart + i)), previousChannels: [...previousPresetChannels] })
+}
+
+function flush(now = performance.now()) {
   const seqPatch = sequencePatch(now)
   const effPatch = effectPatch(now)
-  let output = composeOutput({ defaults: computeCueChannels(runtime.fixtures, { id: 'defaults', name: 'Defaults', fadeMs: 0, fixtureValues: {} }, runtime.master, true), base, sequences: seqPatch, effects: effPatch, live: suppressed ? {} : live, presets: suppressed ? {} : presets, overrides: suppressed ? {} : overrides, locate: suppressed ? {} : locate, blackout: runtime.blackout, blind, freeze, heldFrame: blindFrame ?? freezeFrame ?? undefined, disabledChannels: runtime.fixtures.filter((f) => f.disabled).flatMap((f) => Array.from({ length: f.channels }, (_, i) => f.channelStart + i)), previousChannels: [...previousPresetChannels] })
+  let output = composeBaseOutput(seqPatch, effPatch)
   let thawProgress: number | null = null
   if (!runtime.blackout && thawFrom && thawDuration > 0) {
     thawProgress = (now - thawStartedAt) / thawDuration
     output = interpolateOutputFrame(thawFrom, output, thawProgress)
     if (thawProgress >= 1) { thawFrom = null; thawProgress = null }
   }
-  previousPresetChannels = new Set([...Object.keys(live), ...Object.keys(presets), ...Object.keys(overrides), ...Object.keys(locate), ...Object.keys(seqPatch), ...Object.keys(ambience)].map(Number))
+  previousPresetChannels = new Set([...Object.keys(live), ...Object.keys(presets), ...Object.keys(overrides), ...Object.keys(locate), ...Object.keys(seqPatch), ...Object.keys(timeline), ...Object.keys(ambience)].map(Number))
   // Ambience channels are tracked here too (Jake, 23 Nov 2026): when
   // Ambience stops — or its mapping changes — a channel it drove that
   // the underlying look does not drive must be sent an explicit zero on
@@ -382,12 +398,18 @@ function flush(now = performance.now()) {
   // overriding the composed look — like Highlight, never under blackout,
   // blind or freeze, and applied last so it wins for its channels.
   if (Object.keys(calibration).length && !runtime.blackout && !blind && !freeze) output = { ...output, ...calibration }
+  // Timeline layer (Jake, 2 Dec 2026 — Timeline v3): markers layer on
+  // top of the running look — applied here, before Ambience, so
+  // Ambience stays last as the manual live override. Never under
+  // blackout, blind or freeze, and blackout cues suppress it like
+  // the live / preset layers (presetSuppressed).
+  if (Object.keys(timeline).length && !runtime.blackout && !presetSuppressed && !blind && !freeze) output = { ...output, ...timeline }
   // NDI Ambience (Jake, 23 Nov 2026): when active, the sampled screen-edge
   // colours take over the fixtures they map to — applied last, like
   // calibration, so ambience wins for its channels, but never under
   // blackout, blind or freeze. Turning it off re-sends the unmodified look.
   if (Object.keys(ambience).length && !runtime.blackout && !blind && !freeze) output = { ...output, ...ambience }
-  updateDisplayLevels(output, seqPatch, effPatch, thawProgress)
+  updateDisplayLevels(output, seqPatch, effPatch, thawProgress, timeline)
   push(output)
 }
 
@@ -726,6 +748,48 @@ export function configureLiveOutput(patch: Record<number, number>, fadeMs = 0) {
     if (t >= 1) liveFadeTarget = null
   }
   liveFadeFrame = requestAnimationFrame(tick)
+}
+/** The Timeline layer (Jake, 2 Dec 2026 — Timeline v3): the fired
+ *  markers' values, applied on top of the running look. Mirrors
+ *  configureLiveOutput — a fade starts from what the rig is showing
+ *  for channels the old patch did not drive, and a channel the new
+ *  patch lets go of fades to the underneath (the full composed frame
+ *  without the timeline layer), never to the blue base. One
+ *  difference: preEffectStopOutput is only READ here, never
+ *  consumed — the live fade owns that snapshot, and a live fade
+ *  starting later in the same commit must still find it. */
+export function configureTimelineOutput(patch: Record<number, number>, fadeMs = 0) {
+  if (timelineFadeFrame !== null && timelineFadeTarget && Object.keys(patch).length === Object.keys(timelineFadeTarget).length && Object.entries(patch).every(([channel, value]) => timelineFadeTarget?.[Number(channel)] === value)) return
+  if (timelineFadeFrame !== null) { cancelAnimationFrame(timelineFadeFrame); timelineFadeFrame = null }
+  timelineFadeTarget = null
+  if (fadeMs <= 0) { timeline = { ...patch }; flush(); return }
+  const from = { ...timeline }, target = { ...patch }, start = performance.now()
+  const shown = preEffectStopOutput ?? { ...lastOutput }
+  timelineFadeTarget = target
+  const channels = new Set([...Object.keys(from), ...Object.keys(target)].map(Number))
+  const fallbackFor = (channel: number, underneath: Record<number, number>) =>
+    from[channel] === undefined
+      ? (shown[channel] ?? underneath[channel] ?? 0)
+      : (underneath[channel] ?? 0)
+  const startUnderneath = composeBaseOutput(sequencePatch(performance.now()), effectPatch(performance.now()))
+  const startPatch: Record<number, number> = {}
+  for (const channel of channels) startPatch[channel] = from[channel] ?? fallbackFor(channel, startUnderneath)
+  timeline = startPatch
+  flush()
+  const tick = (now: number) => {
+    const t = smoothstep(Math.max(0, Math.min(1, (now - start) / fadeMs)))
+    const underneath = composeBaseOutput(sequencePatch(now), effectPatch(now))
+    const next: Record<number, number> = {}
+    for (const channel of channels) {
+      const fallback = fallbackFor(channel, underneath)
+      next[channel] = Math.round((from[channel] ?? fallback) * (1 - t) + (target[channel] ?? fallback) * t)
+    }
+    timeline = t >= 1 ? target : next
+    flush(now)
+    timelineFadeFrame = t < 1 ? requestAnimationFrame(tick) : null
+    if (t >= 1) timelineFadeTarget = null
+  }
+  timelineFadeFrame = requestAnimationFrame(tick)
 }
 export function configureOverrideOutput(patch: Record<number, number>) { overrides = { ...patch }; flush() }
 export function configureLocateOutput(patch: Record<number, number>, durationMs = 2000) {

@@ -1,5 +1,5 @@
 /** Missing versions are legacy version 0. */
-export const CURRENT_SCHEMA_VERSION = 7
+export const CURRENT_SCHEMA_VERSION = 8
 import { BUILTIN_PROFILES } from './fixtureProfiles'
 import { proposeShortName } from './shortNames'
 import { frameConfigFor, LIVE_CUE_SIZE, LIVE_LABEL_SIZE, LIVE_LIST_SIZE, styleFor, validLiveSize } from './liveObjectDefaults'
@@ -265,6 +265,49 @@ const steps: Record<number, (source: Document) => Document> = {
     const doc: Document = { ...source, schemaVersion: 7 }
     if (!Array.isArray(doc.timelines)) doc.timelines = []
     return doc
+  },
+  // 2 Dec 2026 (Jake): markers become pure references (Timeline v3).
+  // A v1/v2 marker held its own inline cue copy; the marker now holds
+  // only references to the original items, so the copy is converted:
+  // preset / sequence / effect ids become refs of the same kind, and
+  // ad-hoc fixture values — which have no source item to reference —
+  // are minted into a new preset named after the marker (the look is
+  // preserved, and the marker references that preset instead). The
+  // marker's fade is its own cue fade, kept as fadeMs. A marker whose
+  // cue held nothing at all triggers nothing, so it is dropped.
+  7: (source) => {
+    const doc: Document = { ...source, schemaVersion: 8 }
+    if (!Array.isArray(doc.presets)) doc.presets = []
+    const presets = doc.presets as Record<string, unknown>[]
+    for (const rawSong of Array.isArray(doc.timelines) ? doc.timelines : []) {
+      const song = record(rawSong)
+      if (!Array.isArray(song.markers)) { song.markers = []; continue }
+      const next: Record<string, unknown>[] = []
+      for (const rawMarker of song.markers as unknown[]) {
+        const marker = record(rawMarker)
+        const cue = record(marker.cue)
+        if (!marker.cue || typeof marker.cue !== 'object') {
+          // Already a reference marker (or malformed): keep it if it
+          // has refs, drop it if it has nothing to trigger.
+          if (Array.isArray(marker.refs) && marker.refs.length) next.push(marker)
+          continue
+        }
+        const refs: Record<string, unknown>[] = []
+        for (const id of Array.isArray(cue.presetIds) ? cue.presetIds : []) if (typeof id === 'string' && id) refs.push({ kind: 'preset', presetId: id })
+        for (const id of Array.isArray(cue.sequenceIds) ? cue.sequenceIds : []) if (typeof id === 'string' && id) refs.push({ kind: 'sequence', sequenceId: id })
+        for (const id of Array.isArray(cue.effectIds) ? cue.effectIds : []) if (typeof id === 'string' && id) refs.push({ kind: 'effect', effectId: id })
+        const adHoc = record(cue.fixtureValues)
+        if (Object.keys(adHoc).length) {
+          const preset = { id: `marker-preset-${String(marker.id ?? 'x')}`, name: `Marker: ${typeof cue.name === 'string' && cue.name ? cue.name : 'cue'}`, category: 'other', fixtureValues: adHoc }
+          presets.push(preset)
+          refs.push({ kind: 'preset', presetId: preset.id })
+        }
+        if (!refs.length) continue
+        next.push({ id: marker.id, timeSec: typeof marker.timeSec === 'number' ? marker.timeSec : 0, fadeMs: typeof cue.fadeMs === 'number' ? cue.fadeMs : 1000, refs })
+      }
+      song.markers = next
+    }
+    return doc
   }
 }
 
@@ -462,12 +505,50 @@ export function migrateShow(raw: unknown, extraLibraryProfiles: FixtureProfile[]
       if (step.cue) healCueEffects(record(step.cue))
     }
   }
-  for (const rawSong of doc.timelines as unknown[]) {
-    const markers = record(rawSong).markers
-    for (const rawMarker of Array.isArray(markers) ? markers : []) {
-      const marker = record(rawMarker)
-      if (marker.cue) healCueEffects(record(marker.cue))
+  // Marker references heal like cue references (Jake, 2 Dec 2026 —
+  // Timeline v3: a marker is just references): a reference whose
+  // target no longer exists is dropped, and a marker left with no
+  // references is removed — it is only a pointer, nothing to trigger.
+  const presetIds = new Set((doc.presets as unknown[]).map((raw) => record(raw).id).filter((id): id is string => typeof id === 'string'))
+  // Sequences are normalised later in this function, so guard here.
+  const sequenceIds = new Set((Array.isArray(doc.sequences) ? doc.sequences : [] as unknown[]).map((raw) => record(raw).id).filter((id): id is string => typeof id === 'string'))
+  const buttonCues = new Set<string>()
+  for (const rawPage of doc.livePages as unknown[]) {
+    const controls = record(rawPage).controls
+    for (const rawControl of Array.isArray(controls) ? controls : []) {
+      const control = record(rawControl)
+      if (control.cue) buttonCues.add(`${String(control.id ?? '')}@${String(record(rawPage).id ?? '')}`)
     }
+  }
+  const stepCues = new Set<string>()
+  for (const rawList of doc.cueLists as unknown[]) {
+    const steps = record(rawList).steps
+    for (const rawStep of Array.isArray(steps) ? steps : []) {
+      const step = record(rawStep)
+      if (step.cue) stepCues.add(`${String(step.id ?? '')}@${String(record(rawList).id ?? '')}`)
+    }
+  }
+  const refAlive = (ref: Record<string, unknown>): boolean => {
+    switch (ref.kind) {
+      case 'preset': return typeof ref.presetId === 'string' && presetIds.has(ref.presetId)
+      case 'effect': return typeof ref.effectId === 'string' && effectIds.has(ref.effectId)
+      case 'sequence': return typeof ref.sequenceId === 'string' && sequenceIds.has(ref.sequenceId)
+      case 'cue': return typeof ref.controlId === 'string' && typeof ref.pageId === 'string' && buttonCues.has(`${ref.controlId}@${ref.pageId}`)
+      case 'step': return typeof ref.stepId === 'string' && typeof ref.listId === 'string' && stepCues.has(`${ref.stepId}@${ref.listId}`)
+      default: return false
+    }
+  }
+  for (const rawSong of doc.timelines as unknown[]) {
+    const song = record(rawSong)
+    if (!Array.isArray(song.markers)) continue
+    song.markers = (song.markers as unknown[]).map((rawMarker) => {
+      const marker = record(rawMarker)
+      if (!Array.isArray(marker.refs)) return marker
+      return { ...marker, refs: (marker.refs as unknown[]).filter((raw) => refAlive(record(raw))) }
+    }).filter((rawMarker) => {
+      const marker = record(rawMarker)
+      return !Array.isArray(marker.refs) || (marker.refs as unknown[]).length > 0
+    })
   }
   doc.midiMappings = (doc.midiMappings as unknown[]).map((raw) => {
     const mapping = record(raw)

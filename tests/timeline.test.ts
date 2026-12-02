@@ -2,16 +2,18 @@
 // fires cues from the audio playhead, so beat drops land exactly. These
 // tests cover the pure helpers — snap, seek math, the firing window,
 // the waveform peaks and the drag payload formats — without a browser.
+// Timeline v3 (Jake, 2 Dec 2026): a marker holds only references to
+// the items it was dragged from, never a cue of its own.
 import { describe, expect, it } from 'vitest'
 import {
-  computePeaks, decodeTimelineCue, encodeTimelineCue, formatTimelineTime,
-  latestMarkerAtOrBefore, markersToFire, snapToBeat, timeFromX, timelineDuration,
-  xFromTime
+  clampTimelineZoom, computePeaks, decodeTimelineRef, encodeTimelineRef, formatTimelineDuration, formatTimelineTime,
+  latestMarkerAtOrBefore, markersActiveAt, markersToFire, markerRowIndexes, snapToBeat, timeFromX, timelineDuration,
+  xFromTime, zoomScrollLeft, TIMELINE_ZOOM_MAX, TIMELINE_ZOOM_MIN, TIMELINE_ZOOM_STEP
 } from '../src/shared/timeline'
 import type { TimelineMarkerDef, TimelineSongDef } from '../src/shared/types'
 
-const marker = (id: string, timeSec: number): TimelineMarkerDef => ({
-  id, timeSec, cue: { id: `cue-${id}`, name: id, presetIds: [], sequenceIds: [], fixtureValues: {}, fadeMs: 500 }
+const marker = (id: string, timeSec: number, endSec?: number): TimelineMarkerDef => ({
+  id, timeSec, fadeMs: 1000, endSec, refs: [{ kind: 'preset', presetId: `preset-${id}` }]
 })
 
 const song = (over: Partial<TimelineSongDef> = {}): TimelineSongDef => ({
@@ -106,6 +108,13 @@ describe('markersToFire', () => {
     const shuffled = [marker('c', 15), marker('a', 5), marker('b', 10)]
     expect(markersToFire(shuffled, 0, 20).map((m) => m.id)).toEqual(['a', 'b', 'c'])
   })
+
+  it('fires a marker at exactly 0:00 when the window starts just before 0 (Jake, 2 Dec 2026 — FIX 1: a fresh pass starts the last-checked time at -0.001, so the crossing check catches the 0:00 marker)', () => {
+    const markers = [marker('a', 0), marker('b', 5)]
+    expect(markersToFire(markers, -0.001, 0.1).map((m) => m.id)).toEqual(['a'])
+    // The old start (last-checked = 0) never crossed it.
+    expect(markersToFire(markers, 0, 0.1).map((m) => m.id)).toEqual([])
+  })
 })
 
 describe('latestMarkerAtOrBefore', () => {
@@ -116,6 +125,73 @@ describe('latestMarkerAtOrBefore', () => {
     expect(latestMarkerAtOrBefore(markers, 10)?.id).toBe('b')
     expect(latestMarkerAtOrBefore(markers, 4)).toBeUndefined()
     expect(latestMarkerAtOrBefore(markers, 99)?.id).toBe('c')
+  })
+})
+
+describe('markersActiveAt', () => {
+  // A point marker (a), a length-marker (b: 10–15s) and a later point
+  // marker (c): the seek / resume rebuild must turn b on only while
+  // the playhead is inside its span.
+  const markers = [marker('a', 5), marker('b', 10, 15), marker('c', 20)]
+  it('counts point markers from their start on', () => {
+    expect(markersActiveAt(markers, 7).map((m) => m.id)).toEqual(['a'])
+    expect(markersActiveAt(markers, 22).map((m) => m.id)).toEqual(['a', 'c'])
+  })
+  it('counts a length-marker only inside its span (start <= t < end)', () => {
+    expect(markersActiveAt(markers, 10).map((m) => m.id)).toEqual(['a', 'b'])
+    expect(markersActiveAt(markers, 12).map((m) => m.id)).toEqual(['a', 'b'])
+    expect(markersActiveAt(markers, 15).map((m) => m.id)).toEqual(['a'])
+    expect(markersActiveAt(markers, 17).map((m) => m.id)).toEqual(['a'])
+  })
+  it('returns them in firing order', () => {
+    const shuffled = [markers[2], markers[0], markers[1]]
+    expect(markersActiveAt(shuffled, 12).map((m) => m.id)).toEqual(['a', 'b'])
+  })
+})
+
+describe('formatTimelineDuration', () => {
+  it('formats a short length as seconds with one decimal', () => {
+    expect(formatTimelineDuration(0.5)).toBe('0.5s')
+    expect(formatTimelineDuration(12)).toBe('12.0s')
+  })
+  it('formats a long length as m:ss', () => {
+    expect(formatTimelineDuration(65)).toBe('1:05')
+  })
+  it('tolerates a bad value', () => {
+    expect(formatTimelineDuration(-1)).toBe('0.0s')
+    expect(formatTimelineDuration(NaN)).toBe('0.0s')
+  })
+})
+
+describe('markerRowIndexes', () => {
+  it('puts overlapping length-markers in separate sub-rows', () => {
+    const rows = markerRowIndexes([marker('a', 5, 15), marker('b', 10, 20)])
+    expect(rows.get('a')).toBe(0)
+    expect(rows.get('b')).toBe(1)
+  })
+  it('keeps non-overlapping markers on the top row', () => {
+    const rows = markerRowIndexes([marker('a', 5, 10), marker('b', 10, 20), marker('c', 25)])
+    expect(rows.get('a')).toBe(0)
+    expect(rows.get('b')).toBe(0)
+    expect(rows.get('c')).toBe(0)
+  })
+  it('separates two point markers at the same time, and a point inside a length span', () => {
+    const rows = markerRowIndexes([marker('a', 5), marker('b', 5), marker('c', 10, 20), marker('d', 12)])
+    expect(rows.get('a')).toBe(0)
+    expect(rows.get('b')).toBe(1)
+    expect(rows.get('c')).toBe(0)
+    expect(rows.get('d')).toBe(1)
+  })
+  it('lets a point at exactly a length-marker\'s end share the row', () => {
+    const rows = markerRowIndexes([marker('a', 5, 10), marker('b', 10)])
+    expect(rows.get('a')).toBe(0)
+    expect(rows.get('b')).toBe(0)
+  })
+  it('reuses a freed row for a later marker', () => {
+    const rows = markerRowIndexes([marker('a', 5, 10), marker('b', 6, 12), marker('c', 11, 15)])
+    expect(rows.get('a')).toBe(0)
+    expect(rows.get('b')).toBe(1)
+    expect(rows.get('c')).toBe(0)
   })
 })
 
@@ -131,15 +207,46 @@ describe('timelineDuration', () => {
   })
 })
 
-describe('encodeTimelineCue / decodeTimelineCue', () => {
-  it('round-trips a cue id for a Live button or cuelist step drag', () => {
-    expect(decodeTimelineCue(encodeTimelineCue('cue-123'))).toBe('cue-123')
+describe('encodeTimelineRef / decodeTimelineRef', () => {
+  it('round-trips every reference kind for a Live button, cuelist step or palette drag', () => {
+    const refs = [
+      { kind: 'preset', presetId: 'preset-1' },
+      { kind: 'effect', effectId: 'fx-1' },
+      { kind: 'sequence', sequenceId: 'seq-1' },
+      { kind: 'cue', pageId: 'page', controlId: 'b1' },
+      { kind: 'step', listId: 'list', stepId: 's1' }
+    ] as const
+    for (const ref of refs) expect(decodeTimelineRef(encodeTimelineRef(ref))).toEqual(ref)
   })
 
   it('rejects garbage instead of throwing', () => {
-    expect(decodeTimelineCue('not json')).toBeNull()
-    expect(decodeTimelineCue('{"cueId":123}')).toBeNull()
-    expect(decodeTimelineCue('{"cueId":""}')).toBeNull()
-    expect(decodeTimelineCue('[]')).toBeNull()
+    expect(decodeTimelineRef('not json')).toBeNull()
+    expect(decodeTimelineRef('{"kind":"cue","pageId":123,"controlId":"b1"}')).toBeNull()
+    expect(decodeTimelineRef('{"kind":"cue","pageId":"page"}')).toBeNull()
+    expect(decodeTimelineRef('{"kind":"cue","pageId":"","controlId":"b1"}')).toBeNull()
+    expect(decodeTimelineRef('{"kind":"nope"}')).toBeNull()
+    expect(decodeTimelineRef('[]')).toBeNull()
+  })
+})
+
+describe('zoom (Jake, 2 Dec 2026 — Shift + scroll zooms the waveform, centred on the cursor)', () => {
+  it('clamps the zoom to fit-to-width (1) through 8x', () => {
+    expect(clampTimelineZoom(1)).toBe(1)
+    expect(clampTimelineZoom(0.5)).toBe(TIMELINE_ZOOM_MIN)
+    expect(clampTimelineZoom(100)).toBe(TIMELINE_ZOOM_MAX)
+    expect(clampTimelineZoom(NaN)).toBe(TIMELINE_ZOOM_MIN)
+    expect(clampTimelineZoom(2 * TIMELINE_ZOOM_STEP)).toBeCloseTo(2.5, 9)
+  })
+
+  it('keeps the time under the cursor in place across a zoom step', () => {
+    // A 60s song in a 1000px viewport, cursor at 400px, zooming 1 → 2:
+    // the time under the cursor is 24s; at 2x it sits at 800px from the
+    // content's left edge, so scrollLeft is 800 − 400 = 400.
+    expect(zoomScrollLeft({ timeAtCursorSec: 24, newZoom: 2, viewportWidthPx: 1000, durationSec: 60, cursorXPx: 400 })).toBe(400)
+    // Zooming out to fit puts the scroll back at the start.
+    expect(zoomScrollLeft({ timeAtCursorSec: 24, newZoom: 1, viewportWidthPx: 1000, durationSec: 60, cursorXPx: 400 })).toBe(0)
+    // The content never scrolls past its start.
+    expect(zoomScrollLeft({ timeAtCursorSec: 1, newZoom: 8, viewportWidthPx: 1000, durationSec: 60, cursorXPx: 900 })).toBe(0)
+    expect(zoomScrollLeft({ timeAtCursorSec: 0, newZoom: 2, viewportWidthPx: 0, durationSec: 60, cursorXPx: 0 })).toBe(0)
   })
 })

@@ -21,48 +21,58 @@ import { liveOutputLevels } from './liveFrames'
  *
  * The fix is ownership, not a level: for a fixture whose dimmer a
  * running Dimmer effect owns, the preset/live/override patches must not
- * write the LED channels the effect scales — the effect layer is the
+ * write the channels the effect drives — the effect layer is the
  * only writer of those channels, and it already takes its colour from
  * the base look (cue + active presets + overrides + lit Live pads).
  * The level is never baked into a patch (the effect animates; a sampled
  * level would freeze it), and the layer order is unchanged — presets
  * still win over effects on every channel the effect does not own.
- * Physical-dimmer fixtures are untouched: their preset patch writes no
- * intensity channel, so the effect's intensity already survives.
+ * On a virtual-dimmer fixture that is the LED channels the effect
+ * scales. On a physical-dimmer fixture it is the intensity channel:
+ * a colour preset carries no intensity, so the 28 Nov fix left
+ * physical fixtures alone — but an intensity preset (Full, a dimmer
+ * preset) DOES write the intensity channel, and it sits above the
+ * effect in composeOutput and freezes it at full. A timeline marker
+ * starting a chase while Full is active hit exactly that (Jake,
+ * 2 Dec 2026 — Timeline v3): the chase ran, but the rig stayed at
+ * full. The intensity channel is owned too, so the effect is the
+ * only intensity source while it runs, and the static intensity
+ * returns when it stops.
  */
 
-/** Fixture ids whose dimmer a running Dimmer effect owns. Only
- *  virtual-dimmer fixtures qualify — an effect on a physical-dimmer
- *  fixture writes the intensity channel itself, which no preset patch
- *  overwrites. Disabled effects and non-dimmer effects own nothing. */
+/** Fixture ids whose dimmer a running Dimmer effect owns — every
+ *  fixture a running Dimmer effect covers, physical or virtual.
+ *  Disabled effects and non-dimmer effects own nothing. */
 export function dimmerEffectFixtureIds(fixtures: FixtureDef[], effects: EffectDef[]): Set<string> {
   const byId = new Map(fixtures.map((f) => [f.id, f]))
   const owned = new Set<string>()
   for (const effect of effects) {
     if (!effect.enabled || effect.attribute !== 'intensity') continue
     for (const id of effect.fixtureIds) {
-      const fixture = byId.get(id)
-      if (!fixture) continue
-      if (fixtureChannelMap(fixture)['intensity'] !== undefined) continue
-      owned.add(id)
+      if (byId.has(id)) owned.add(id)
     }
   }
   return owned
 }
 
-/** The DMX channels a running Dimmer effect drives on virtual-dimmer
- *  fixtures — exactly the LED channels writeVirtualDimmer scales, so
- *  stripping these from a higher layer leaves the effect as the sole
- *  writer and changes nothing else (pan/tilt/strobe channels from the
- *  same preset still land). */
+/** The DMX channels a running Dimmer effect drives: the intensity
+ *  channel on a physical-dimmer fixture, the LED channels the effect
+ *  scales on a virtual-dimmer fixture. Stripping these from a higher
+ *  layer leaves the effect as the sole writer and changes nothing
+ *  else (pan/tilt/strobe channels from the same preset still land). */
 export function dimmerEffectOwnedChannels(fixtures: FixtureDef[], effects: EffectDef[]): Set<number> {
   const owned = dimmerEffectFixtureIds(fixtures, effects)
   const channels = new Set<number>()
   for (const fixture of fixtures) {
     if (!owned.has(fixture.id)) continue
-    for (const [attr, offset] of Object.entries(fixtureChannelMap(fixture))) {
-      if (!isDimmerAttribute(attr)) continue
-      channels.add(fixture.channelStart + offset)
+    const map = fixtureChannelMap(fixture)
+    if (map['intensity'] !== undefined) {
+      channels.add(fixture.channelStart + map['intensity'])
+    } else {
+      for (const [attr, offset] of Object.entries(map)) {
+        if (!isDimmerAttribute(attr)) continue
+        channels.add(fixture.channelStart + offset)
+      }
     }
   }
   return channels

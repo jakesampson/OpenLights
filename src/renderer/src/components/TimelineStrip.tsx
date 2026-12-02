@@ -12,58 +12,84 @@
  *
  *  Drop sources: preset palette rows (one preset, or several
  *  multi-selected at once), Live cue buttons, and cuelist steps. A
- *  drop on empty waveform makes a marker; a drop on an existing marker
- *  adds to that marker's cue. There is no cue list in the palette.
+ *  marker holds NO cue of its own — only references to the items it
+ *  was dragged from (Jake, 2 Dec 2026 — Timeline v3: the marker is
+ *  just a reference). Firing a marker layers its references on top
+ *  of the running look, scoped to the properties they carry, until a
+ *  later marker overwrites the same properties or the timeline stops.
+ *  A drop on empty waveform makes a marker; a drop on an existing
+ *  marker adds references to that marker.
+ *
+ *  Zoom (Jake, 2 Dec 2026): Shift + scroll over the waveform zooms
+ *  in/out centred on the cursor; double-click the time ruler resets
+ *  to fit-to-width. Zoom is session-only. Del deletes the selected
+ *  marker (Edit mode only). Clicking a marker selects it and moves
+ *  the playhead to its time.
+ *
+ *  Marker length (Jake, 2 Dec 2026): a marker may carry an optional
+ *  end time — it draws as a block spanning start to end, its right
+ *  edge drags to set the length (snap-to-beat applies; dragging back
+ *  to the start clears it), and the playhead crossing its end turns
+ *  its items off. Overlapping length-markers render in separate
+ *  sub-rows. A marker with no length holds until superseded, as
+ *  before.
+ *
+ *  Get Info inspector (Jake, 2 Dec 2026): selecting a marker opens
+ *  its inspector beside the Live canvas (the same panel the
+ *  cue-button / cuelist-step inspector uses) — the editing surface
+ *  for the marker's references, time, length and fade.
+ *
+ *  Master BPM (Jake, 2 Dec 2026): playing a song sets the Live
+ *  panel's master BPM to the song's BPM — the same state the master
+ *  BPM control edits — so beat-synced effects run at the song's
+ *  tempo. Editing the BPM while playing follows; pausing or stopping
+ *  leaves it where it is until another song plays.
  *
  *  Edit / Playback mode (session-only, default Edit): Playback locks
  *  the strip — markers cannot move, drops are rejected, and the
  *  palette / Live drag sources are disabled — so nothing can be
  *  accidentally edited while playing live. Transport still works. */
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { useShowStore, activeCueId } from '../stores/showStore'
-import { computePeaks, decodeTimelineCue, formatTimelineTime, latestMarkerAtOrBefore, markersToFire, snapToBeat, timeFromX, timelineDuration, TIMELINE_CUE_MIME, TIMELINE_DROP_MIME } from '@shared/timeline'
-import { decodeLiveDrop, LEGACY_PRESET_MIME, LIVE_DROP_MIME } from '../lib/liveDrops'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useShowStore } from '../stores/showStore'
+import { computePeaks, formatTimelineDuration, formatTimelineTime, markersActiveAt, markersToFire, markerRowIndexes, snapToBeat, timeFromX, timelineDuration, clampTimelineZoom, zoomScrollLeft, TIMELINE_REF_MIME, TIMELINE_DROP_MIME, TIMELINE_ZOOM_STEP } from '@shared/timeline'
+import { decodeTimelineDrop } from '../lib/timelineDrops'
+import { LEGACY_PRESET_MIME, LIVE_DROP_MIME } from '../lib/liveDrops'
 import { contrastingTextColor, liveControlButtonColor } from '../lib/liveButtonColor'
-import { resolveCueValues } from '@shared/cueResolution'
-import type { CueDef, LiveControl, TimelineMarkerDef, TimelineSongDef } from '@shared/types'
+import { markerLabel, markerRefSummaries } from '../lib/timelineLayer'
+import type { LiveControl, TimelineMarkerDef, TimelineSongDef } from '@shared/types'
 
 const WAVEFORM_BUCKETS = 800
 const NEAR_MARKER_PX = 8
 
-function cueSummary(cue: CueDef, presets: { id: string; name: string }[], sequences: { id: string; name: string }[], effects: { id: string; name: string }[] = []): string {
-  const parts: string[] = []
-  for (const id of cue.presetIds ?? []) {
-    const preset = presets.find((p) => p.id === id)
-    if (preset) parts.push(preset.name)
-  }
-  for (const id of cue.sequenceIds ?? []) {
-    const sequence = sequences.find((s) => s.id === id)
-    if (sequence) parts.push(sequence.name)
-  }
-  // A marker's effects (Jake, 2 Dec 2026 — Timeline/Cue v2): named
-  // in the detail line with the rest of the cue's contents.
-  for (const id of cue.effectIds ?? []) {
-    const effect = effects.find((e) => e.id === id)
-    if (effect) parts.push(effect.name)
-  }
-  const adHocCount = Object.keys(cue.fixtureValues ?? {}).length
-  if (adHocCount) parts.push(`${adHocCount} fixture${adHocCount === 1 ? '' : 's'} ad-hoc`)
-  return parts.join(' + ') || 'Empty cue'
-}
-
-function markerColor(marker: TimelineMarkerDef, presets: Parameters<typeof liveControlButtonColor>[1]): string {
-  const control = { id: marker.id, name: marker.cue.name, type: 'push', presetIds: [], cue: marker.cue } as LiveControl
+/** A marker's flag colour, the way a Live button takes its colour:
+ *  a synthetic control built from the marker's resolved references —
+ *  its preset refs and the first cue / step ref's cue — so the flag
+ *  follows the button / step it points at. */
+function markerColor(marker: TimelineMarkerDef, show: Parameters<typeof markerLabel>[1], cueLists: Parameters<typeof markerLabel>[2], presets: Parameters<typeof liveControlButtonColor>[1]): string {
+  const cueRef = marker.refs.find((r) => r.kind === 'cue' || r.kind === 'step')
+  const cue = cueRef?.kind === 'cue'
+    ? show?.livePages?.find((p) => p.id === cueRef.pageId)?.controls.find((c) => c.id === cueRef.controlId)?.cue
+    : cueRef?.kind === 'step'
+      ? cueLists.find((l) => l.id === cueRef.listId)?.steps.find((s) => s.id === cueRef.stepId)?.cue
+      : undefined
+  const control = {
+    id: marker.id,
+    name: markerLabel(marker, show, cueLists),
+    type: 'push',
+    presetIds: marker.refs.filter((r) => r.kind === 'preset').map((r) => (r as { presetId: string }).presetId),
+    cue
+  } as LiveControl
   return liveControlButtonColor(control, presets) ?? '#8b9bb4'
 }
 
 export function TimelineStrip() {
   const show = useShowStore((s) => s.show)
   const presets = useShowStore((s) => s.presets)
-  const effects = useShowStore((s) => s.effects)
+  const cueLists = useShowStore((s) => s.cueLists)
   const songs = show?.timelines ?? []
   const timelineMode = useShowStore((s) => s.timelineMode)
   const setTimelineMode = useShowStore((s) => s.setTimelineMode)
-  const activeCueRef = useShowStore((s) => s.activeCueRef)
+  const timelineLayer = useShowStore((s) => s.timelineLayer)
   const fixtures = show?.fixtures ?? []
 
   const [selectedSongId, setSelectedSongId] = useState<string | null>(null)
@@ -77,8 +103,13 @@ export function TimelineStrip() {
   const [peaks, setPeaks] = useState<number[]>([])
   const [decodedDuration, setDecodedDuration] = useState(0)
   const [dragMarker, setDragMarker] = useState<{ id: string; timeSec: number } | null>(null)
+  // Zoom (Jake, 2 Dec 2026): session-only, 1 = fit-to-width. The
+  // inner waveform div is viewport × zoom wide and scrolls inside
+  // the outer container when zoomed.
+  const [zoom, setZoom] = useState(1)
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const lastTimeRef = useRef(0)
@@ -86,6 +117,17 @@ export function TimelineStrip() {
   const markersRef = useRef<TimelineMarkerDef[]>([])
   const playingRef = useRef(false)
   const markerDragRef = useRef<{ id: string; startX: number; startTime: number; moved: boolean } | null>(null)
+  // A marker drag ends in a click on the marker — that click must
+  // select only, not seek (see selectMarker): the drag sets this,
+  // the click consumes it.
+  const markerDragMovedRef = useRef(false)
+  // The right-edge resize drag (Jake, 2 Dec 2026 — marker length):
+  // dragMarker is the move; resizeMarker is the length being set —
+  // endSec null means the edge was dragged back to the start, which
+  // clears the length (back to a point marker) on release.
+  const [resizeMarker, setResizeMarker] = useState<{ id: string; endSec: number | null } | null>(null)
+  const resizeDragRef = useRef<{ id: string; startX: number; startEnd: number; startTime: number; moved: boolean } | null>(null)
+  const markerResizeMovedRef = useRef(false)
 
   const song: TimelineSongDef | null = useMemo(() => {
     if (!songs.length) return null
@@ -97,11 +139,53 @@ export function TimelineStrip() {
   const editMode = timelineMode === 'edit'
   markersRef.current = markers
 
-  // The look the timeline is currently driving, if any — used to
-  // release it on Stop and to show what is playing.
-  const activeTimelineMarker = activeCueRef?.kind === 'timeline' && activeCueRef.songId === songId
-    ? markers.find((m) => m.id === activeCueRef.markerId)
-    : undefined
+  // --- zoom ----------------------------------------------------------------
+  // Shift + wheel over the waveform zooms centred on the cursor (Jake,
+  // 2 Dec 2026): the time under the mouse stays put. Plain wheel is
+  // untouched — it scrolls the page / panel as today. React attaches
+  // wheel listeners as passive, so preventDefault would fail there;
+  // this is a native non-passive listener on the scroll container.
+  const resetZoom = useCallback(() => {
+    setZoom(1)
+    if (scrollRef.current) scrollRef.current.scrollLeft = 0
+  }, [])
+  const handleWheel = useCallback((event: WheelEvent) => {
+    if (!event.shiftKey) return
+    event.preventDefault()
+    const scroll = scrollRef.current
+    if (!scroll || !duration) return
+    const rect = scroll.getBoundingClientRect()
+    const cursorX = event.clientX - rect.left
+    const nextZoom = clampTimelineZoom(zoom * (event.deltaY < 0 ? TIMELINE_ZOOM_STEP : 1 / TIMELINE_ZOOM_STEP))
+    if (nextZoom === zoom) return
+    // The time under the cursor before the zoom: the inner content is
+    // viewport × zoom wide, and time maps linearly across it.
+    const timeAtCursorSec = ((scroll.scrollLeft + cursorX) / (rect.width * zoom)) * duration
+    setZoom(nextZoom)
+    // The new width is laid out on the next render — set the scroll
+    // after it, so the point under the cursor stays put.
+    requestAnimationFrame(() => {
+      const s = scrollRef.current
+      if (!s) return
+      s.scrollLeft = zoomScrollLeft({ timeAtCursorSec, newZoom: nextZoom, viewportWidthPx: s.clientWidth, durationSec: duration, cursorXPx: cursorX })
+    })
+  }, [zoom, duration])
+  useEffect(() => {
+    const scroll = scrollRef.current
+    if (!scroll) return
+    scroll.addEventListener('wheel', handleWheel, { passive: false })
+    return () => scroll.removeEventListener('wheel', handleWheel)
+  }, [handleWheel])
+
+  // Double-click the time ruler (the top 16px of the waveform) resets
+  // the zoom to fit-to-width. A ruler click does not seek (see
+  // handleWaveClick) — the ruler is a control strip, not waveform.
+  const handleRulerDoubleClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    const wrap = wrapRef.current
+    if (!wrap) return
+    if (event.clientY - wrap.getBoundingClientRect().top > 16) return
+    resetZoom()
+  }
 
   // --- audio loading -------------------------------------------------------
   // Restore the selected song's file (the Automation panel's pattern:
@@ -218,10 +302,10 @@ export function TimelineStrip() {
     const observer = new ResizeObserver(draw)
     observer.observe(wrap)
     return () => observer.disconnect()
-  }, [peaks, duration, song?.bpm, song?.audioPath, audioMissing])
+  }, [peaks, duration, song?.bpm, song?.audioPath, audioMissing, zoom])
 
   // --- transport -----------------------------------------------------------
-  const stopPlayback = (releaseCue: boolean) => {
+  const stopPlayback = () => {
     const audio = audioRef.current
     if (audio) { audio.pause(); audio.currentTime = 0 }
     setPlaying(false)
@@ -229,39 +313,59 @@ export function TimelineStrip() {
     setPlayheadSec(0)
     lastTimeRef.current = 0
     firedRef.current = new Set()
-    if (releaseCue) {
-      const state = useShowStore.getState()
-      if (state.activeCueRef?.kind === 'timeline') state.deactivateCue()
-    }
+    // Stopping clears the whole timeline layer, so the rig returns
+    // to the underlying look (Jake, 2 Dec 2026 — Timeline v3).
+    useShowStore.getState().clearTimelineLayer()
   }
 
   const selectSong = (id: string) => {
     if (id === songId) return
-    if (playingRef.current || playheadSec > 0) stopPlayback(true)
+    if (playingRef.current || playheadSec > 0) stopPlayback()
+    resetZoom()
     setSelectedSongId(id)
     setSelectedMarkerId(null)
+    useShowStore.getState().setInspectorMarker(null)
     setDragMarker(null)
   }
 
   const playSong = (id: string) => {
     const target = songs.find((item) => item.id === id)
     if (!target || !audioUrl || audioMissing) return
+    // Playing a song sets the Live panel's master BPM to the song's
+    // BPM (Jake, 2 Dec 2026) — the same state the master BPM control
+    // edits, so the control's display follows and beat-synced
+    // effects (chases, strobes) run at the song's tempo. Pausing or
+    // stopping never reverts it; another song's play switches it.
+    useShowStore.getState().setBpm(target.bpm)
     if (id !== songId) {
-      stopPlayback(true)
+      stopPlayback()
+      resetZoom()
       setSelectedSongId(id)
       setSelectedMarkerId(null)
     }
     const audio = audioRef.current
     if (!audio) return
-    if (playheadSec >= duration - 0.05) {
+    if (playheadSec <= 0 || playheadSec >= duration - 0.05) {
+      // A fresh pass (Jake, 2 Dec 2026 — FIX 1): play pressed while
+      // the playhead is at 0, or after reaching the end. The
+      // last-checked time starts just before 0, so the crossing
+      // check catches a marker sitting exactly on 0:00 on the first
+      // frames — the playhead is already at 0, so it would otherwise
+      // never be crossed.
       audio.currentTime = 0
       setPlayheadSec(0)
-      lastTimeRef.current = 0
+      lastTimeRef.current = -0.001
       firedRef.current = new Set()
+      useShowStore.getState().clearTimelineLayer()
     } else {
+      // Pause / resume mid-track: the last-checked time stays where
+      // it was, and markers at or before it count as fired — so
+      // resuming never re-fires a marker already passed. A
+      // length-marker that already ended stays off (its span no
+      // longer covers the playhead).
       audio.currentTime = playheadSec
       lastTimeRef.current = playheadSec
-      firedRef.current = new Set(markersRef.current.filter((m) => m.timeSec <= playheadSec).map((m) => m.id))
+      firedRef.current = new Set(markersActiveAt(markersRef.current, playheadSec).map((m) => m.id))
     }
     void audio.play().then(() => { setPlaying(true); playingRef.current = true }).catch((e) => { console.error('Timeline playback failed', e) })
   }
@@ -284,19 +388,43 @@ export function TimelineStrip() {
       if (!audio) return
       const now = audio.currentTime
       const prev = lastTimeRef.current
-      if (now < prev) {
-        // Seeked backwards while playing: markers behind the new
-        // position count as already fired, so they do not re-fire.
-        firedRef.current = new Set(markersRef.current.filter((m) => m.timeSec <= now).map((m) => m.id))
-      }
       const state = useShowStore.getState()
+      if (now < prev) {
+        // Seeked backwards while playing: the layer rebuilds from
+        // the markers whose span covers the new position — a
+        // length-marker that already ended stays off, and landing
+        // inside a span turns its items on — so they do not re-fire,
+        // and the markers behind the playhead stay applied.
+        const active = markersActiveAt(markersRef.current, now)
+        firedRef.current = new Set(active.map((m) => m.id))
+        if (songId) state.rebuildTimelineLayer(songId, active.map((m) => m.id), active[active.length - 1]?.fadeMs ?? 0)
+      }
       for (const marker of markersToFire(markersRef.current, prev, now)) {
         if (firedRef.current.has(marker.id)) continue
+        // A length-marker whose end was crossed in this same window
+        // already ended — it never joins the layer (a seek that jumps
+        // over its whole span does not flash it on).
+        if (marker.endSec !== undefined && marker.endSec <= now) continue
         firedRef.current.add(marker.id)
-        // The SAME activation path a Live button press uses: the cue's
-        // own fadeMs is the transition, and the look holds until the
-        // next marker.
-        state.activateCue(marker.cue.id)
+        // The marker layers on top of the running look (Jake, 2 Dec
+        // 2026 — Timeline v3): its references join the timeline
+        // layer over the marker's own fade, and hold until a later
+        // marker overwrites the same properties or the timeline stops.
+        if (songId) state.applyTimelineMarker(songId, marker.id, marker.fadeMs ?? 1000)
+      }
+      // A length-marker that was already fired leaves the layer when
+      // the playhead crosses its end — its properties fall back to
+      // the underlying look (the flat layer model: no stack to reveal
+      // an earlier marker beneath; that belongs to the later v4 clip
+      // model). If a later marker already superseded those
+      // properties, the end does nothing — the later marker's values
+      // are still in the layer.
+      for (const marker of markersRef.current) {
+        if (marker.endSec === undefined || !firedRef.current.has(marker.id)) continue
+        if (prev < marker.endSec && marker.endSec <= now) {
+          firedRef.current.delete(marker.id)
+          if (songId) state.expireTimelineMarker(songId, marker.id)
+        }
       }
       lastTimeRef.current = now
       setPlayheadSec(now)
@@ -304,25 +432,28 @@ export function TimelineStrip() {
     }
     raf = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(raf)
-  }, [playing])
+  }, [playing, songId])
 
   // Leaving the strip unmounts the <audio> element; don't leave the
-  // transport stuck in a "playing" state or the cue latched when it
+  // transport stuck in a "playing" state or the layer latched when it
   // does (the Automation panel's pattern).
   useEffect(() => () => {
     playingRef.current = false
-    const state = useShowStore.getState()
-    if (state.activeCueRef?.kind === 'timeline') state.deactivateCue()
+    useShowStore.getState().clearTimelineLayer()
   }, [])
 
   const applyLookAt = (timeSec: number) => {
     const state = useShowStore.getState()
-    const marker = latestMarkerAtOrBefore(markersRef.current, timeSec)
-    if (marker) {
-      if (activeCueId(state) !== marker.cue.id) state.activateCue(marker.cue.id)
-    } else if (state.activeCueRef?.kind === 'timeline') {
-      state.deactivateCue()
-    }
+    if (!songId) return
+    const active = markersActiveAt(markersRef.current, timeSec)
+    // A seek applies the look at the new position — the layer
+    // rebuilds from the markers whose span covers the playhead, so a
+    // dimmer-only marker behind a colour marker keeps its colour
+    // underneath (and a forward seek while playing, which skips the
+    // markers in between, still lands on the right look). Landing
+    // inside a length-marker's span turns its items on; landing past
+    // its end leaves them off.
+    state.rebuildTimelineLayer(songId, active.map((m) => m.id), active[active.length - 1]?.fadeMs ?? 0)
   }
 
   const seekTo = (timeSec: number) => {
@@ -331,8 +462,29 @@ export function TimelineStrip() {
     if (audio) audio.currentTime = t
     setPlayheadSec(t)
     lastTimeRef.current = t
-    firedRef.current = new Set(markersRef.current.filter((m) => m.timeSec <= t).map((m) => m.id))
-    if (!playingRef.current) applyLookAt(t)
+    firedRef.current = new Set(markersActiveAt(markersRef.current, t).map((m) => m.id))
+    applyLookAt(t)
+  }
+
+  // Selecting a marker opens its Get Info inspector beside the Live
+  // canvas (Jake, 2 Dec 2026) — the editing surface for the marker.
+  // The page-object selection is cleared first, so the inspector
+  // follows the marker instead of a cue button.
+  const openMarkerInspector = (markerId: string) => {
+    if (!songId) return
+    const state = useShowStore.getState()
+    state.clearPageObjectSelection()
+    state.setInspectorMarker({ songId, markerId })
+  }
+
+  // Selecting a marker moves the playhead to it (Jake, 2 Dec 2026):
+  // the same as clicking the waveform at that point — a paused seek
+  // applies the latest marker's look, and a playing song continues
+  // from there.
+  const selectMarker = (marker: TimelineMarkerDef) => {
+    setSelectedMarkerId(marker.id)
+    openMarkerInspector(marker.id)
+    seekTo(marker.timeSec)
   }
 
   const handleWaveClick = (event: React.MouseEvent<HTMLDivElement>) => {
@@ -341,6 +493,9 @@ export function TimelineStrip() {
     const wrap = wrapRef.current
     if (!wrap) return
     const rect = wrap.getBoundingClientRect()
+    // The time ruler (top 16px) is a control strip, not waveform:
+    // a click there does not seek — double-click resets the zoom.
+    if (event.clientY - rect.top <= 16) return
     let t = timeFromX(event.clientX - rect.left, rect.width, duration)
     if (snap) t = snapToBeat(t, song?.bpm ?? 120)
     seekTo(t)
@@ -348,11 +503,14 @@ export function TimelineStrip() {
 
   // --- marker dragging -----------------------------------------------------
   const beginMarkerDrag = (event: React.PointerEvent, marker: TimelineMarkerDef) => {
-    if (!editMode) { setSelectedMarkerId(marker.id); return }
+    if (!editMode) { setSelectedMarkerId(marker.id); openMarkerInspector(marker.id); return }
     event.stopPropagation()
     event.preventDefault()
     markerDragRef.current = { id: marker.id, startX: event.clientX, startTime: marker.timeSec, moved: false }
     setSelectedMarkerId(marker.id)
+    // A drag start is a selection too, so the inspector follows the
+    // marker being moved (see selectMarker).
+    openMarkerInspector(marker.id)
     try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId) } catch { /* synthetic events may not own the pointer */ }
   }
 
@@ -374,13 +532,63 @@ export function TimelineStrip() {
     const drag = markerDragRef.current
     markerDragRef.current = null
     if (!drag || !drag.moved || !dragMarker) { setDragMarker(null); return }
+    // A drag ends in a click on the marker: that click selects only
+    // and must not seek (see selectMarker), so the click consumes
+    // this flag.
+    markerDragMovedRef.current = true
     if (songId) useShowStore.getState().updateTimelineMarker(songId, drag.id, { timeSec: dragMarker.timeSec })
     setDragMarker(null)
   }
 
+  // --- marker length (right-edge resize) ---------------------------------
+  // Dragging a marker's right edge sets its length (Jake, 2 Dec
+  // 2026): the end snaps to the beat when snap is on, and dragging
+  // the edge back to the marker's start clears the length (back to a
+  // point marker). A point marker's edge starts at its own time, so
+  // dragging right from there creates the length.
+  const beginMarkerResize = (event: React.PointerEvent, marker: TimelineMarkerDef) => {
+    if (!editMode) return
+    event.stopPropagation()
+    event.preventDefault()
+    resizeDragRef.current = { id: marker.id, startX: event.clientX, startEnd: marker.endSec ?? marker.timeSec, startTime: marker.timeSec, moved: false }
+    setSelectedMarkerId(marker.id)
+    openMarkerInspector(marker.id)
+    try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId) } catch { /* synthetic events may not own the pointer */ }
+  }
+
+  const moveMarkerResize = (event: React.PointerEvent) => {
+    const drag = resizeDragRef.current
+    const wrap = wrapRef.current
+    if (!drag || !wrap) return
+    const rect = wrap.getBoundingClientRect()
+    const dx = event.clientX - drag.startX
+    if (Math.abs(dx) > 2) drag.moved = true
+    if (!drag.moved) return
+    let end = drag.startEnd + (dx / rect.width) * duration
+    end = Math.max(drag.startTime, Math.min(duration, end))
+    if (snap) end = snapToBeat(end, song?.bpm ?? 120)
+    end = Math.max(drag.startTime, Math.min(duration, end))
+    // An end at the start is a cleared length, not a zero-length
+    // span — the store's updateTimelineMarker guards this too. The
+    // 1ms epsilon covers snapToBeat's floating-point residue (a
+    // snapped end can land at 60.00000000000001 for a 60s start).
+    setResizeMarker({ id: drag.id, endSec: end <= drag.startTime + 0.001 ? null : end })
+  }
+
+  const endMarkerResize = () => {
+    const drag = resizeDragRef.current
+    resizeDragRef.current = null
+    if (!drag || !drag.moved || !resizeMarker) { setResizeMarker(null); return }
+    // A resize ends in a click on the marker: that click selects
+    // only and must not seek (the move drag's flag, same pattern).
+    markerResizeMovedRef.current = true
+    if (songId) useShowStore.getState().updateTimelineMarker(songId, drag.id, { endSec: resizeMarker.endSec ?? undefined })
+    setResizeMarker(null)
+  }
+
   // --- drops ---------------------------------------------------------------
   const hasTimelineDrop = (event: React.DragEvent) =>
-    event.dataTransfer.types.includes(TIMELINE_CUE_MIME) ||
+    event.dataTransfer.types.includes(TIMELINE_REF_MIME) ||
     event.dataTransfer.types.includes(TIMELINE_DROP_MIME) ||
     event.dataTransfer.types.includes(LIVE_DROP_MIME) ||
     event.dataTransfer.types.includes(LEGACY_PRESET_MIME)
@@ -414,31 +622,36 @@ export function TimelineStrip() {
     if (!editMode || !songId) return
     const state = useShowStore.getState()
     const t = timeFromDropEvent(event)
-    // A cue button or cuelist step: place a copy of that cue.
-    const cueText = event.dataTransfer.getData(TIMELINE_CUE_MIME)
-    if (cueText) {
-      const cueId = decodeTimelineCue(cueText)
-      if (cueId) {
-        const markerId = state.addTimelineMarkerFromCue(songId, t, cueId)
-        if (markerId) setSelectedMarkerId(markerId)
-      }
-      return
-    }
-    // A palette payload (multi-select included) or the legacy single
-    // preset: on an existing marker it joins that marker's cue, on
-    // empty waveform it makes a new marker holding all of them.
-    const encoded = event.dataTransfer.getData(TIMELINE_DROP_MIME) || event.dataTransfer.getData(LIVE_DROP_MIME)
-    const legacy = !encoded ? event.dataTransfer.getData(LEGACY_PRESET_MIME) : ''
-    const payload = encoded ? decodeLiveDrop(encoded) : legacy ? { presetIds: [legacy], sequenceIds: [], effectIds: [] } : null
-    if (!payload) return
+    // A Live cue button's cue, a cuelist step's cue, a palette
+    // payload, a preset-only button's own lists, or a legacy single
+    // preset — decoded by the shared helper (the marker inspector's
+    // contents drop uses the same one). Only NDI Ambience is still
+    // not a marker content — a payload of only that drops nothing.
+    const drop = decodeTimelineDrop(event)
+    if (!drop) return
     const near = markerNearDrop(event)
     if (near) {
-      state.addToTimelineMarker(songId, near.id, payload)
+      // A drop on an existing marker adds references to its list
+      // (preserves the v1 "drop onto a marker adds" behaviour).
+      state.addToTimelineMarker(songId, near.id, drop.refs)
       setSelectedMarkerId(near.id)
+      openMarkerInspector(near.id)
       return
     }
-    const markerId = state.addTimelineMarkerFromDrop(songId, t, payload)
-    if (markerId) setSelectedMarkerId(markerId)
+    // A new marker: a Live button / cuelist step reference starts
+    // with the source cue's fade — the marker's own fade stays
+    // separate from the cue's, as in v1. A palette drop defaults
+    // to 1000ms.
+    const ref = drop.sourceRef
+    const fadeMs = ref?.kind === 'cue'
+      ? show?.livePages?.find((p) => p.id === ref.pageId)?.controls.find((c) => c.id === ref.controlId)?.cue?.fadeMs ?? 1000
+      : ref?.kind === 'step'
+        ? cueLists.find((l) => l.id === ref.listId)?.steps.find((s) => s.id === ref.stepId)?.cue.fadeMs ?? 1000
+        : 1000
+    const markerId = ref
+      ? state.addTimelineMarkerFromRef(songId, t, ref, fadeMs)
+      : state.addTimelineMarkerFromDrop(songId, t, drop.refs, fadeMs)
+    if (markerId) { setSelectedMarkerId(markerId); openMarkerInspector(markerId) }
   }
 
   // --- add / locate / remove ----------------------------------------------
@@ -449,6 +662,7 @@ export function TimelineStrip() {
       const id = useShowStore.getState().addTimelineSong(result.name ?? 'Untitled song', result.path, 120)
       setSelectedSongId(id)
       setSelectedMarkerId(null)
+      useShowStore.getState().setInspectorMarker(null)
     })
   }
 
@@ -462,11 +676,12 @@ export function TimelineStrip() {
 
   const deleteSelectedMarker = () => {
     if (!songId || !selectedMarkerId) return
-    const state = useShowStore.getState()
-    const marker = markers.find((m) => m.id === selectedMarkerId)
-    if (marker && activeCueId(state) === marker.cue.id) state.deactivateCue()
-    state.removeTimelineMarker(songId, selectedMarkerId)
+    // Deleting a marker that has already fired removes its layer
+    // entries, and the values fall back to the underlying look for
+    // its properties (the store handles the layer part).
+    useShowStore.getState().removeTimelineMarker(songId, selectedMarkerId)
     setSelectedMarkerId(null)
+    useShowStore.getState().setInspectorMarker(null)
   }
 
   const handleStripKeyDown = (event: React.KeyboardEvent) => {
@@ -484,6 +699,12 @@ export function TimelineStrip() {
       return
     }
     if ((event.key === 'Delete' || event.key === 'Backspace') && selectedMarkerId) {
+      // Del deletes the selected marker (Jake, 2 Dec 2026) — Edit
+      // mode only: in Playback mode the strip is locked, so Del does
+      // nothing there. No confirmation — a marker is cheap to
+      // recreate by dragging again. The input guard above already
+      // keeps Del from firing while a text field is focused.
+      if (!editMode) return
       event.preventDefault()
       event.stopPropagation()
       deleteSelectedMarker()
@@ -491,9 +712,19 @@ export function TimelineStrip() {
   }
 
   const selectedMarker = markers.find((m) => m.id === selectedMarkerId)
-  const visibleMarkers = dragMarker
-    ? markers.map((m) => (m.id === dragMarker.id ? { ...m, timeSec: dragMarker.timeSec } : m))
-    : markers
+  // The in-flight drag positions (move and length-resize) apply on
+  // top of the stored markers, so the marker, its row and its block
+  // preview live while dragging.
+  const visibleMarkers = markers.map((m) => {
+    let out = m
+    if (dragMarker?.id === m.id) out = { ...out, timeSec: dragMarker.timeSec }
+    if (resizeMarker?.id === m.id) out = { ...out, endSec: resizeMarker.endSec ?? undefined }
+    return out
+  })
+  // Overlapping length-markers render in separate sub-rows (Jake, 2
+  // Dec 2026): one row per overlapping span, like calendar events.
+  // A row is 24px — the flag / block (18px) plus a short stem tick.
+  const markerRows = useMemo(() => markerRowIndexes(visibleMarkers), [visibleMarkers])
 
   return (
     <section
@@ -532,9 +763,9 @@ export function TimelineStrip() {
                     onClick={(event) => {
                       event.stopPropagation()
                       if (confirm(`Remove song “${item.name}” and its ${item.markers.length} marker${item.markers.length === 1 ? '' : 's'}?`)) {
-                        if (playingRef.current && isSelected) stopPlayback(true)
+                        if (playingRef.current && isSelected) stopPlayback()
                         useShowStore.getState().removeTimelineSong(item.id)
-                        if (isSelected) { setSelectedSongId(null); setSelectedMarkerId(null) }
+                        if (isSelected) { setSelectedSongId(null); setSelectedMarkerId(null); useShowStore.getState().setInspectorMarker(null) }
                       }
                     }}
                     className="rounded px-1 text-xs text-dim hover:bg-panel hover:text-text"
@@ -556,7 +787,7 @@ export function TimelineStrip() {
                     type="button"
                     aria-label={`Stop ${item.name}`}
                     title="Stop"
-                    onClick={(event) => { event.stopPropagation(); if (isSelected) stopPlayback(true) }}
+                    onClick={(event) => { event.stopPropagation(); if (isSelected) stopPlayback() }}
                     className="rounded bg-panel2 px-2 py-0.5 text-xs hover:bg-panel"
                   >■</button>
                 </div>
@@ -587,6 +818,13 @@ export function TimelineStrip() {
                   if (!song) return
                   const bpm = Math.max(30, Math.min(300, Math.round(Number(event.target.value)) || 120))
                   useShowStore.getState().updateTimelineSong(song.id, { bpm })
+                  // While the song is playing, the Live panel's master
+                  // BPM follows the edit (Jake, 2 Dec 2026) — the
+                  // song's own BPM and the master stay in step, so a
+                  // mid-song tempo change reaches the beat-synced
+                  // effects. Paused or stopped, the master stays
+                  // where it is.
+                  if (playingRef.current) useShowStore.getState().setBpm(bpm)
                 }}
                 className="w-14 rounded bg-panel2 px-1 py-0.5 text-center text-xs"
               />
@@ -614,48 +852,96 @@ export function TimelineStrip() {
             <div className="mb-1 rounded bg-amber-400/15 px-2 py-0.5 text-[11px] text-amber-300">Playback mode — timeline locked. Markers cannot move and nothing can be dropped while live.</div>
           )}
           <div className="relative h-6 text-[10px] text-dim">
-            {song && <span>{song.markers.length} cue{song.markers.length === 1 ? '' : 's'} · click the waveform to seek · drag a marker to move it</span>}
+            {song && <span>{song.markers.length} cue{song.markers.length === 1 ? '' : 's'} · click the waveform to seek · click a marker to jump to it · drag a marker to move it · Shift + scroll to zoom · double-click the ruler to reset the zoom</span>}
           </div>
+          <div
+            ref={scrollRef}
+            className="relative min-h-0 flex-1 overflow-x-auto overflow-y-hidden rounded border border-line bg-bg"
+          >
           <div
             ref={wrapRef}
             data-testid="timeline-waveform"
             role="application"
             aria-label="Song waveform"
             onClick={handleWaveClick}
+            onDoubleClick={handleRulerDoubleClick}
             onDragOver={(event) => { if (editMode && hasTimelineDrop(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy' } }}
             onDrop={handleDrop}
-            className="relative min-h-0 flex-1 cursor-crosshair overflow-hidden rounded border border-line bg-bg"
+            className="relative h-full cursor-crosshair"
+            style={{ width: `${zoom * 100}%`, minWidth: '100%' }}
           >
             <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
             {visibleMarkers.map((marker) => {
-              const color = markerColor(marker, presets)
+              const color = markerColor(marker, show, cueLists, presets)
               const left = `${(marker.timeSec / duration) * 100}%`
+              const label = markerLabel(marker, show, cueLists)
+              const row = markerRows.get(marker.id) ?? 0
+              const isLength = marker.endSec !== undefined
+              // A length-marker spans start to end; a point marker is
+              // a 12px-wide container centred on its time, so its
+              // right edge sits just past the flag for the resize
+              // handle to grab.
+              const width = marker.endSec !== undefined ? `${((marker.endSec - marker.timeSec) / duration) * 100}%` : 12
               return (
                 <div
                   key={marker.id}
                   data-marker={marker.id}
                   role="button"
                   tabIndex={0}
-                  aria-label={`Marker ${marker.cue.name} at ${formatTimelineTime(marker.timeSec)}`}
-                  onClick={(event) => { event.stopPropagation(); setSelectedMarkerId(marker.id) }}
-                  onKeyDown={(event) => { if (event.key === 'Enter') setSelectedMarkerId(marker.id) }}
+                  aria-label={`Marker ${label} at ${formatTimelineTime(marker.timeSec)}${marker.endSec !== undefined ? `, ${formatTimelineDuration(marker.endSec - marker.timeSec)} long` : ''}`}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    // A drag ends in a click: select only, do not seek.
+                    if (markerDragMovedRef.current) { markerDragMovedRef.current = false; setSelectedMarkerId(marker.id); return }
+                    if (markerResizeMovedRef.current) { markerResizeMovedRef.current = false; setSelectedMarkerId(marker.id); return }
+                    selectMarker(marker)
+                  }}
+                  onKeyDown={(event) => { if (event.key === 'Enter') selectMarker(marker) }}
                   onPointerDown={(event) => beginMarkerDrag(event, marker)}
                   onPointerMove={moveMarkerDrag}
                   onPointerUp={endMarkerDrag}
                   onPointerCancel={endMarkerDrag}
-                  className={`absolute top-0 bottom-0 z-10 ${editMode ? 'cursor-grab' : 'cursor-pointer'}`}
-                  style={{ left }}
+                  className={`absolute z-10 ${editMode ? 'cursor-grab' : 'cursor-pointer'}`}
+                  style={{ left, width, top: 1 + row * 24, height: 24, marginLeft: isLength ? 0 : -6 }}
                 >
-                  {/* The flag and stem are only a few pixels wide, so the
-                      marker carries an invisible 12px hit strip down its
-                      full height — otherwise the stem is nearly
-                      ungrabbable and a drag attempt just seeks instead. */}
+                  {/* The flag / block is only a few pixels wide, so the
+                      marker carries an invisible 12px hit strip down
+                      its full height — otherwise it is nearly
+                      ungrabbable and a drag attempt just seeks
+                      instead. */}
                   <span className="absolute top-0 bottom-0 -left-1.5 w-3" aria-hidden="true" />
-                  <span
-                    className={`absolute top-1 max-w-36 -translate-x-1/2 truncate whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
-                    style={{ backgroundColor: color, color: contrastingTextColor(color) }}
-                  >{marker.cue.name}</span>
-                  <span className="absolute top-6 bottom-0 left-[-1px] w-0.5" style={{ backgroundColor: color }} />
+                  {isLength ? (
+                    // A length-marker draws as a block spanning start
+                    // to end, the label inside it — not just a flag.
+                    <span
+                      className={`absolute left-0 top-0 h-[18px] w-full truncate rounded px-1 text-[10px] font-semibold leading-[18px] ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
+                      style={{ backgroundColor: color, color: contrastingTextColor(color) }}
+                    >{label}</span>
+                  ) : (
+                    <>
+                      <span
+                        className={`absolute left-1/2 top-0 max-w-36 -translate-x-1/2 truncate whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
+                        style={{ backgroundColor: color, color: contrastingTextColor(color) }}
+                      >{label}</span>
+                      <span className="absolute left-1/2 top-[18px] h-[6px] w-0.5 -translate-x-1/2" style={{ backgroundColor: color }} />
+                    </>
+                  )}
+                  {/* Right-edge grab handle (Edit mode only): drag it
+                      to set the length. A point marker needs one too,
+                      so the length can be set at all — it sits just
+                      past the flag, at the container's right edge. */}
+                  {editMode && (
+                    <span
+                      aria-label={`Set length for marker ${label}`}
+                      title="Drag to set a length"
+                      onPointerDown={(event) => beginMarkerResize(event, marker)}
+                      onPointerMove={moveMarkerResize}
+                      onPointerUp={endMarkerResize}
+                      onPointerCancel={endMarkerResize}
+                      className="absolute top-0 bottom-0 z-20 w-1.5 cursor-ew-resize rounded"
+                      style={{ right: -3, backgroundColor: color, border: '1px solid rgba(255,255,255,0.6)' }}
+                    />
+                  )}
                 </div>
               )
             })}
@@ -679,22 +965,38 @@ export function TimelineStrip() {
               </div>
             )}
           </div>
-          <div className="mt-1 flex min-h-6 items-center gap-2 rounded border border-line bg-bg px-2 py-1 text-xs text-dim" aria-live="polite">
+          </div>
+          <div className="mt-1 flex min-h-6 flex-wrap items-center gap-2 rounded border border-line bg-bg px-2 py-1 text-xs text-dim" aria-live="polite">
             {selectedMarker ? (
               <>
                 <span className="min-w-0 flex-1 truncate">
-                  <b className="text-text">{selectedMarker.cue.name}</b> at {formatTimelineTime(selectedMarker.timeSec)} — {cueSummary(selectedMarker.cue, presets, show?.sequences ?? [], effects)} · fade {(selectedMarker.cue.fadeMs / 1000).toFixed(1)}s
-                  {activeTimelineMarker?.id === selectedMarker.id ? ' · now playing' : ''}
+                  <b className="text-text">{markerLabel(selectedMarker, show, cueLists)}</b> at {formatTimelineTime(selectedMarker.timeSec)}{selectedMarker.endSec !== undefined ? ` · ${formatTimelineDuration(selectedMarker.endSec - selectedMarker.timeSec)}` : ''} · fade {((selectedMarker.fadeMs ?? 1000) / 1000).toFixed(1)}s
+                  {timelineLayer.songId === songId && timelineLayer.firedMarkerIds.includes(selectedMarker.id) ? ' · now playing' : ''}
                 </span>
-                <button type="button" aria-label={`Delete marker ${selectedMarker.cue.name}`} title="Delete marker" onClick={deleteSelectedMarker} className="rounded px-1.5 text-dim hover:bg-panel hover:text-text">×</button>
+                {/* The marker's references, resolved live — each chip
+                    removes just that reference; a marker left with
+                    none is removed with it. */}
+                {markerRefSummaries(selectedMarker, show, cueLists).map((summary) => (
+                  <span key={summary.key} className="inline-flex shrink-0 items-center gap-0.5 rounded bg-panel2 px-1.5 py-0.5 text-[11px] text-text">
+                    {summary.label}
+                    <button
+                      type="button"
+                      aria-label={`Remove ${summary.label} from marker`}
+                      title={`Remove ${summary.label}`}
+                      onClick={() => { if (songId) useShowStore.getState().removeTimelineMarkerRef(songId, selectedMarker.id, summary.ref) }}
+                      className="rounded px-0.5 text-dim hover:bg-panel hover:text-text"
+                    >×</button>
+                  </span>
+                ))}
+                <button type="button" aria-label={`Delete marker ${markerLabel(selectedMarker, show, cueLists)}`} title="Delete marker" onClick={deleteSelectedMarker} className="shrink-0 rounded px-1.5 text-dim hover:bg-panel hover:text-text">×</button>
               </>
             ) : (
-              <span>Click a marker to see its cue. Drag a preset from the palette, a cue button or a cuelist step onto the waveform to place it — drop onto a marker to add to its cue.</span>
+              <span>Click a marker to see what it references. Drag a preset from the palette, a cue button or a cuelist step onto the waveform to place it — drop onto a marker to add to it.</span>
             )}
           </div>
         </div>
       </div>
-      <audio ref={audioRef} src={audioUrl} className="hidden" onEnded={() => stopPlayback(true)} onError={() => { if (audioUrl) setAudioMissing(true) }} />
+      <audio ref={audioRef} src={audioUrl} className="hidden" onEnded={() => stopPlayback()} onError={() => { if (audioUrl) setAudioMissing(true) }} />
     </section>
   )
 }

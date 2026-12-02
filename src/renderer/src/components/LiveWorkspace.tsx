@@ -4,9 +4,9 @@ import type { CueDef, FaderControlProperty, FrameConfig, LiveControl, LiveObject
 import { clampModifier, clampLiveSize, clampCuelistSize, snapCanvasValue, canvasSizeFor, DEFAULT_OBJECT_STYLES, frameConfigFor, LIVE_CUE_SIZE, LIVE_CUE_STEP, LIVE_LIST_DEFAULT_SIZE, LIVE_LIST_SIZE, type LiveCanvasBounds } from '@shared/liveObjectDefaults'
 import { isLiveWindow } from '../lib/liveWindowBridge'
 import {
-  decodeLiveDrop, dropLabel, LIVE_DROP_MIME, LEGACY_PRESET_MIME, type LiveDropPayload
+  decodeLiveDrop, dropLabel, encodeLiveDrop, LIVE_DROP_MIME, LEGACY_PRESET_MIME, type LiveDropPayload
 } from '../lib/liveDrops'
-import { encodeTimelineCue, TIMELINE_CUE_MIME } from '@shared/timeline'
+import { encodeTimelineRef, TIMELINE_DROP_MIME, TIMELINE_REF_MIME } from '@shared/timeline'
 import { formatTimingMs, parseTimingMs } from '../lib/liveTiming'
 import { resolveCueValues } from '@shared/cueResolution'
 import { manualCrossfadeProgress } from '../lib/cueListPlayback'
@@ -29,6 +29,9 @@ import {
 } from '../lib/livePageObjects'
 import { useShowStore, activeCueId as getActiveCueId, collectInlineCues, findInlineCue } from '../stores/showStore'
 import { inspectorFields, type InspectorTarget } from '../lib/liveInspector'
+import { markerLabel, markerRefSummaries } from '../lib/timelineLayer'
+import { formatTimelineDuration, formatTimelineTime } from '@shared/timeline'
+import { decodeTimelineDrop } from '../lib/timelineDrops'
 import { editAdHocTarget } from '../lib/liveOverrideTargets'
 import { CueButtonMenu } from './CueButtonMenu'
 import { CueListWidgetMenu } from './CueListWidgetMenu'
@@ -224,7 +227,8 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     selectedPageObjects, pageClipboard, setPageObjectSelection, togglePageObjectSelection,
     selectPageObjectsInRect, clearPageObjectSelection, moveSelectedPageObjects, deleteSelectedPageObjects,
     duplicateSelectedPageObjects, copySelectedPageObjects, pastePageObjects, resizePageObject, resizePageObjectTo, renamePageObject,
-    setPageObjectStyle, configureFrame, dropOnLivePage, liveAlignmentOff, setLiveAlignmentOff, timelineMode
+    setPageObjectStyle, configureFrame, dropOnLivePage, liveAlignmentOff, setLiveAlignmentOff, timelineMode,
+    inspectorMarker, setInspectorMarker, removeTimelineMarkerRef, updateTimelineMarker, removeTimelineMarker, addToTimelineMarker
   } = useShowStore()
   // Inline cues (Jake, 27 Nov 2026): there is no project-wide cue
   // list any more — `cues` here is the collected view over the Live
@@ -382,6 +386,10 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
   // While a palette drag hovers the step inspector's contents, LightKey
   // draws a white box around the drop zone (Jake's screenshot 5.20.43).
   const [stepContentsDragOver, setStepContentsDragOver] = useState(false)
+  // The same white box for the marker inspector's contents (Jake, 2
+  // Dec 2026 — a palette / button / step drag onto the marker's
+  // inspector adds a reference to the marker).
+  const [markerContentsDragOver, setMarkerContentsDragOver] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   // Jake, 26 Nov 2026 — the canvas menu used to open at the raw click
   // point and run off the window near the bottom/right edge; it is
@@ -504,6 +512,14 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
   const selection: Selection | null = selectedPageObjects.length === 1 ? selectedPageObjects[0] : null
   const isSelected = (ref: Selection) => selectedPageObjects.some((item) => item.type === ref.type && item.id === ref.id)
 
+  // The marker whose Get Info inspector is open (Jake, 2 Dec 2026):
+  // the strip sets the store's inspectorMarker when a marker is
+  // selected; the inspector below renders it. A marker is not a page
+  // object, so it does not go through the selection above.
+  const inspectorMarkerDef = inspectorMarker
+    ? show?.timelines?.find((song) => song.id === inspectorMarker.songId)?.markers.find((m) => m.id === inspectorMarker.markerId)
+    : undefined
+
   // Selection follows interaction in both Live and Live Edit: pressing a cue
   // or cue list selects it, so the inspector follows it when Edit is open.
   const selectRef = (ref: Selection) => { if (!isSelected(ref)) setPageObjectSelection([ref]) }
@@ -589,7 +605,36 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
   // Closing the popup always clears the step branch, whichever close
   // path ran (×, Escape, blank canvas, Done) — the next open sets it
   // again explicitly.
-  useEffect(() => { if (!popupOpen) setInspectorStep(null) }, [popupOpen])
+  // The marker inspector (Jake, 2 Dec 2026): selecting a marker in
+  // the strip opens the panel for it — the panel follows the store's
+  // inspectorMarker, not the page-object selection. A page-object
+  // selection takes the inspector back. The marker branch clears on
+  // a real open→closed transition only: the strip sets
+  // inspectorMarker while the popup is still closed (the open effect
+  // below opens it in the same commit), so a plain `!popupOpen`
+  // check would clear the marker before the panel ever opens.
+  const prevPopupOpenRef = useRef(popupOpen)
+  useEffect(() => {
+    if (!popupOpen) setInspectorStep(null)
+    if (prevPopupOpenRef.current && !popupOpen && inspectorMarker) setInspectorMarker(null)
+    prevPopupOpenRef.current = popupOpen
+  }, [popupOpen, inspectorMarker])
+  useEffect(() => {
+    if (!inspectorMarker) return
+    openSection('contents')
+    setScrollSection('contents')
+    setPopupOpen(true)
+  }, [inspectorMarker])
+  useEffect(() => {
+    if (selection && inspectorMarker) setInspectorMarker(null)
+  }, [selection, inspectorMarker])
+  // Belt and braces: if the inspected marker disappears (deleted
+  // from the strip, or its song removed) the panel closes instead of
+  // showing an empty inspector — the store clears inspectorMarker on
+  // those deletions too, so this only catches a path they missed.
+  useEffect(() => {
+    if (inspectorMarker && !inspectorMarkerDef && popupOpen) setPopupOpen(false)
+  }, [inspectorMarker, inspectorMarkerDef, popupOpen])
 
   const workspaceSectionRef = useRef<HTMLElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
@@ -775,6 +820,23 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     // Timeline/Cue v2: a cue can hold effects); only Ambience is
     // still refused, by the store.
     dropOnLivePage(payload, { kind: 'cue', cueId })
+  }
+
+  // Dropping onto a marker's inspector contents (Jake, 2 Dec 2026):
+  // a palette preset / effect / sequence, a cue button or a cuelist
+  // step — the reference joins the marker's list (the same decode as
+  // the strip's waveform drop). The timeline's Edit / Playback lock
+  // governs it: in Playback mode the inspector is read-only.
+  const hasMarkerDropData = (event: React.DragEvent) =>
+    event.dataTransfer.types.includes(TIMELINE_REF_MIME) ||
+    event.dataTransfer.types.includes(TIMELINE_DROP_MIME) ||
+    hasDropData(event)
+  const dropOnMarkerContents = (event: React.DragEvent) => {
+    if (timelineMode !== 'edit' || !inspectorMarker) return
+    const drop = decodeTimelineDrop(event)
+    if (!drop) return
+    event.preventDefault(); event.stopPropagation()
+    addToTimelineMarker(inspectorMarker.songId, inspectorMarker.markerId, drop.refs)
   }
 
   const beginResize = (event: React.PointerEvent, ref: PageObjectRef, x: number, y: number, width: number, height: number, handle: ResizeHandle) => {
@@ -1340,9 +1402,13 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
   // select, Presets, Sequences) are irrelevant for it (Jake, 23 Nov
   // 2026) and stay hidden; name, timing, colour and Remove stay.
   const isAmbienceControl = selectedControl?.ndiAmbience === true
-  const inspectorFieldList = isAmbienceControl
-    ? inspectorFields(inspectorTarget).filter((field) => !['controlType', 'cue', 'presets', 'sequences'].includes(field))
-    : inspectorFields(inspectorTarget)
+  // A marker's inspector is custom JSX (Contents + Timing below), not
+  // one of the schema'd field lists — so it reports no fields.
+  const inspectorFieldList = inspectorMarker && !selectedControl && !inspectorStep
+    ? []
+    : isAmbienceControl
+      ? inspectorFields(inspectorTarget).filter((field) => !['controlType', 'cue', 'presets', 'sequences'].includes(field))
+      : inspectorFields(inspectorTarget)
   const overrideCount = Object.values(manualOverrides).reduce((sum, attrs) => sum + Object.keys(attrs).length, 0)
   const cueTiming = selectedControl ? { fadeInMs: 0, fadeOutMs: 0, delayMs: 0, ...selectedControl.timing } : null
   // Scroll the requested section into view once when the inspector
@@ -1443,7 +1509,7 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
     ? cueLists.find((l) => l.id === inspectorStep.listId)?.steps.find((s) => s.id === inspectorStep.stepId)
     : undefined
   const inspectorStepCue = inspectorStepDef ? inspectorStepDef.cue : undefined
-  const panelTitle = inspectorStepCue?.name ?? selectedControl?.name ?? (selectedList ? cueLists.find((l) => l.id === selectedList.cueListId)?.name ?? 'Cue List' : selectedAnnotation?.text ?? 'Properties')
+  const panelTitle = inspectorStepCue?.name ?? selectedControl?.name ?? (inspectorMarkerDef ? markerLabel(inspectorMarkerDef, show, cueLists) : undefined) ?? (selectedList ? cueLists.find((l) => l.id === selectedList.cueListId)?.name ?? 'Cue List' : selectedAnnotation?.text ?? 'Properties')
   return <section ref={workspaceSectionRef as never} data-context-menu="page" aria-label="Live page canvas" className={`relative flex h-full flex-col gap-2 rounded ${panelBorder} p-3`} onContextMenu={openContextMenu}>
     {/* LightKey-style edit toolbar: the Design / Live switch sits in the
         bottom panel above this workspace (ViewSwitch, rendered by App);
@@ -1497,16 +1563,25 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
           const buttonColor = liveControlButtonColor(control, presets) ?? '#ffffff'
           const buttonActive = level > 0
           const textColor = control.style?.color && control.style.color.toLowerCase() !== '#e5e7eb' ? control.style.color : liveButtonTextColor(buttonColor, buttonActive)
-          return <div key={control.id} data-project-id={control.id} data-page-object={`cue:${control.id}`} className={`absolute select-none rounded border p-1 text-xs ${editing && !locked ? 'cursor-grab' : ''}`} style={{ left: x, top: y, width: w, height: h, overflow: 'hidden', backgroundColor: liveButtonBackground(buttonColor, buttonActive), borderColor: isSelected(ref) ? (editing ? '#facc15' : 'var(--accent)') : buttonColor, borderStyle: namingControlId === control.id ? 'dashed' : undefined, color: textColor }} onPointerDown={(e) => onControlPointerDown(e, ref, x, y)} onPointerMove={onControlPointerMove} onPointerUp={onControlPointerUp} onPointerCancel={onControlPointerCancel} onClickCapture={onControlClickCapture} onDoubleClick={() => openPropertiesPopup(ref)} onDragOver={allowDrop} onDrop={(event) => dropOnCue(event, control.id)} draggable={!editing && control.type === 'push' && Boolean(control.cue) && timelineMode === 'edit'} onDragStart={(event) => {
-            // Dragging a cue button up onto the timeline (Jake, 2 Dec
-            // 2026): the strip makes a marker holding a copy of this
-            // button's cue. Live mode only (!editing) — in Edit mode
-            // the pointer-drag move is the button's move, and that path
-            // is untouched. Only buttons that hold a cue are draggable;
-            // standalone buttons are not. In timeline Playback mode no
-            // drag source is offered at all.
-            if (!control.cue) return
-            event.dataTransfer.setData(TIMELINE_CUE_MIME, encodeTimelineCue(control.cue.id))
+          return <div key={control.id} data-project-id={control.id} data-page-object={`cue:${control.id}`} className={`absolute select-none rounded border p-1 text-xs ${editing && !locked ? 'cursor-grab' : ''}`} style={{ left: x, top: y, width: w, height: h, overflow: 'hidden', backgroundColor: liveButtonBackground(buttonColor, buttonActive), borderColor: isSelected(ref) ? (editing ? '#facc15' : 'var(--accent)') : buttonColor, borderStyle: namingControlId === control.id ? 'dashed' : undefined, color: textColor }} onPointerDown={(e) => onControlPointerDown(e, ref, x, y)} onPointerMove={onControlPointerMove} onPointerUp={onControlPointerUp} onPointerCancel={onControlPointerCancel} onClickCapture={onControlClickCapture} onDoubleClick={() => openPropertiesPopup(ref)} onDragOver={allowDrop} onDrop={(event) => dropOnCue(event, control.id)} draggable={!editing && control.type === 'push' && timelineMode === 'edit' && (Boolean(control.cue) || (control.presetIds ?? []).length > 0 || (control.sequenceIds ?? []).length > 0 || (control.effectIds ?? []).length > 0)} onDragStart={(event) => {
+            // Dragging a button up onto the timeline (Jake, 2 Dec
+            // 2026): the strip makes a marker referencing what this
+            // button holds — any push button drags, whatever it
+            // holds. A button with a cue references the cue (its
+            // holder); a button with presets / sequences / effects
+            // only references those palette items, through the same
+            // drop payload a palette row carries. Live mode only
+            // (!editing) — in Edit mode the pointer-drag move is the
+            // button's move, and that path is untouched. In timeline
+            // Playback mode no drag source is offered at all. An
+            // ad-hoc-only button is not draggable: the drop payload
+            // carries no ad-hoc values, so there is nothing to
+            // reference.
+            if (control.cue) {
+              event.dataTransfer.setData(TIMELINE_REF_MIME, encodeTimelineRef({ kind: 'cue', pageId: page.id, controlId: control.id }))
+            } else {
+              event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop({ presetIds: control.presetIds ?? [], sequenceIds: control.sequenceIds ?? [], effectIds: control.effectIds ?? [] }))
+            }
             event.dataTransfer.effectAllowed = 'copy'
           }}>
             {namingControlId === control.id ? <input autoFocus aria-label="Cue name" title="Enter a cue name and press Return" placeholder="Enter a cue name and press Return" defaultValue={control.name} className="w-full rounded bg-bg p-1 text-xs" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { const value = (e.target as HTMLInputElement).value.trim(); if (value) patchControl(control.id, { name: value }); setNamingControlId(null) } else if (e.key === 'Escape') setNamingControlId(null) }} onBlur={(e) => { const value = e.target.value.trim(); if (value) patchControl(control.id, { name: value }); setNamingControlId(null) }} /> : <div className="flex h-full flex-col">{cueBody(control, level, textColor)}</div>}
@@ -1640,17 +1715,19 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                       const active = activeCueListId === list.id && current === index && cuePlaying && activeCueId === step.cue.id
                       const selected = widgetSelectedSteps.includes(step.id)
                       return (
-                        <div key={step.id} data-timeline-step={step.id} aria-label={stepCue?.name ?? 'Missing cue'} className={`grid cursor-default grid-cols-[16px_14px_minmax(0,1fr)_64px_72px_36px] items-center gap-1 rounded py-1 ${active ? 'bg-accent/20' : selected ? 'bg-panel' : ''}`} style={{ paddingLeft: item.depth * 12 }} onClick={(event) => selectStep(step.id, event.shiftKey || event.metaKey || event.ctrlKey)} onDoubleClick={() => goToCue(list.id, index)} onContextMenu={(event) => openWidgetMenu(event, step.id)} draggable={timelineMode === 'edit' && Boolean(stepCue)} onDragStart={(event) => {
+                        <div key={step.id} data-timeline-step={step.id} aria-label={stepCue?.name ?? 'Missing cue'} className={`grid cursor-default grid-cols-[16px_14px_minmax(0,1fr)_64px_72px_36px] items-center gap-1 rounded py-1 ${selected ? 'bg-[#0A84FF]/30 outline outline-1 outline-[#0A84FF]' : active ? 'bg-accent/20' : ''}`} style={{ paddingLeft: item.depth * 12 }} onClick={(event) => selectStep(step.id, event.shiftKey || event.metaKey || event.ctrlKey)} onDoubleClick={() => goToCue(list.id, index)} onContextMenu={(event) => openWidgetMenu(event, step.id)} draggable={timelineMode === 'edit' && Boolean(stepCue)} onDragStart={(event) => {
                           // Dragging a cuelist step up onto the timeline
                           // (Jake, 2 Dec 2026): the strip makes a marker
-                          // holding a copy of this step's cue. Steps drag
-                          // in both Live and Edit modes — the widget-move
-                          // arming in onWidgetPointerDown excludes step
-                          // rows, so the native drag is not swallowed by
-                          // a widget move. In timeline Playback mode no
+                          // referencing this step's cue — editing the
+                          // step later is automatically what the marker
+                          // fires. Steps drag in both Live and Edit
+                          // modes — the widget-move arming in
+                          // onWidgetPointerDown excludes step rows, so
+                          // the native drag is not swallowed by a
+                          // widget move. In timeline Playback mode no
                           // drag source is offered at all.
                           if (!stepCue) return
-                          event.dataTransfer.setData(TIMELINE_CUE_MIME, encodeTimelineCue(stepCue.id))
+                          event.dataTransfer.setData(TIMELINE_REF_MIME, encodeTimelineRef({ kind: 'step', listId: list.id, stepId: step.id }))
                           event.dataTransfer.effectAllowed = 'copy'
                         }}>
                           <input type="checkbox" aria-label={`Include ${stepCue?.name ?? 'cue'} in playback`} title={step.disabled ? 'Skipped during playback — check to include' : 'Included in playback — uncheck to skip'} checked={!step.disabled} onChange={() => updateCueStep(list.id, step.id, { disabled: !step.disabled ? true : undefined })} onClick={(event) => event.stopPropagation()} className="h-3.5 w-3.5 accent-[var(--accent)]" />
@@ -1711,7 +1788,7 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
           blank canvas. The thin divider on its left edge drags to resize
           it (280–520px, persisted in app preferences). No slide-in
           animation any more — an in-flow panel has nothing to slide over. */}
-      {!locked && popupOpen && selection && <div className="flex min-h-0 shrink-0">
+      {!locked && popupOpen && (selection || inspectorMarker) && <div className="flex min-h-0 shrink-0">
         <div role="separator" aria-label="Resize properties panel" aria-orientation="vertical" title="Drag to resize the properties panel" className="w-1.5 shrink-0 cursor-ew-resize touch-none rounded hover:bg-accent/40" onPointerDown={beginInspectorResize} onPointerMove={moveInspectorResize} onPointerUp={endInspectorResize} onPointerCancel={endInspectorResize} />
         <div ref={panelRef} role="dialog" aria-label={`${panelTitle} inspector`} data-fields={inspectorFieldList.join(',')} style={{ width: inspectorWidth }} className="live-properties-popup min-h-0 overflow-y-auto rounded-xl border border-line bg-panel2 p-3 text-[13px] shadow-2xl">
         <div className="relative mb-1">
@@ -1982,6 +2059,43 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
             <label className="flex items-center gap-1 py-0.5 text-dim"><input type="checkbox" checked={inspectorStepDef.excludeFromLiveTriggers === true} onChange={(event) => updateCueStep(inspectorStep.listId, inspectorStepDef.id, { excludeFromLiveTriggers: event.target.checked })} /> Exclude from Live Triggers</label>
           </InspectorSection>
           <button type="button" className="text-red-300" onClick={() => { removeCueStep(inspectorStep.listId, inspectorStepDef.id); setInspectorStep(null); setPopupOpen(false) }}>Remove</button>
+        </div>}
+        {inspectorMarker && inspectorMarkerDef && !selectedControl && !inspectorStep && !selectedList && !selectedAnnotation && <div className="space-y-1">
+          {/* A timeline marker's inspector (Jake, 2 Dec 2026): Contents
+              (the references, resolved live — each with a × that
+              removes just the pointer, never the source), Timing
+              (time, length, fade). Dropping a palette preset / effect
+              / sequence, a cue button or a cuelist step onto the
+              contents adds a reference. The timeline's Edit / Playback
+              lock governs editing here too: in Playback mode the
+              contents are read-only. */}
+          <InspectorSection id="contents" title="Contents" open={openSections.contents !== false} onToggle={() => toggleSection('contents')} sectionRef={sectionRef('contents')}>
+            <div role="list" aria-label="Marker contents" onDragOver={(event) => { if (timelineMode === 'edit' && hasMarkerDropData(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy' } setMarkerContentsDragOver(true) }} onDragLeave={() => setMarkerContentsDragOver(false)} onDrop={(event) => { setMarkerContentsDragOver(false); dropOnMarkerContents(event) }} className={markerContentsDragOver ? 'rounded border-2 border-white p-1' : 'rounded border-2 border-transparent p-1'}>
+              {(() => {
+                const summaries = markerRefSummaries(inspectorMarkerDef, show, cueLists)
+                if (!summaries.length) return <div className="py-2 text-center">
+                  <p className="font-semibold">Empty Marker</p>
+                  <p className="text-dim">Drag presets, sequences and effects here</p>
+                </div>
+                return summaries.map((summary) => {
+                  const icon = summary.kind === 'preset' ? '●' : summary.kind === 'sequence' ? '↻' : summary.kind === 'effect' ? '∿' : '●'
+                  return <div key={summary.key} role="listitem" className="flex items-center gap-1 rounded px-1 py-0.5 hover:bg-panel">
+                    <span aria-hidden="true">{icon}</span>
+                    <span className="min-w-0 flex-1 truncate">{summary.label}</span>
+                    {timelineMode === 'edit' && <button type="button" aria-label={`Remove ${summary.label} from marker`} title={`Remove ${summary.label}`} onClick={(event) => { event.stopPropagation(); removeTimelineMarkerRef(inspectorMarker.songId, inspectorMarker.markerId, summary.ref) }}>×</button>}
+                  </div>
+                })
+              })()}
+            </div>
+          </InspectorSection>
+          <InspectorSection id="timing" title="Timing" open={openSections.timing !== false} onToggle={() => toggleSection('timing')} sectionRef={sectionRef('timing')}>
+            <FieldRow label="Time"><span>{formatTimelineTime(inspectorMarkerDef.timeSec)}</span></FieldRow>
+            {inspectorMarkerDef.endSec !== undefined && <FieldRow label="Length"><span>{formatTimelineDuration(inspectorMarkerDef.endSec - inspectorMarkerDef.timeSec)}</span></FieldRow>}
+            {timelineMode === 'edit'
+              ? <TimingInput label="Fade" direction="in" ms={inspectorMarkerDef.fadeMs ?? 1000} onCommit={(ms) => updateTimelineMarker(inspectorMarker.songId, inspectorMarker.markerId, { fadeMs: ms })} />
+              : <FieldRow label="Fade"><span>{((inspectorMarkerDef.fadeMs ?? 1000) / 1000).toFixed(1)}s</span></FieldRow>}
+          </InspectorSection>
+          <button type="button" className="text-red-300" onClick={() => { removeTimelineMarker(inspectorMarker.songId, inspectorMarker.markerId); setPopupOpen(false) }}>Remove</button>
         </div>}
         {selectedList && !inspectorStep && <div className="space-y-1">
           <InspectorSection id="cuelist" title="Cuelist" open={openSections.cuelist !== false} onToggle={() => toggleSection('cuelist')} sectionRef={sectionRef('cuelist')}>

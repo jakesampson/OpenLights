@@ -542,12 +542,14 @@ describe('no background, no drag bar, drag from anywhere (Jake, 28 Nov 2026)', (
     // (one shot), so the row under the pointer is not selected by it.
     act(() => { row.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
     expect(stepRow('001 Violet').className).not.toContain('bg-panel')
-    // A plain click (no movement) on the other row selects it.
+    // A plain click (no movement) on the other row selects it — the
+    // selected row carries the selection-blue highlight (FIX 3, Jake,
+    // 2 Dec 2026).
     const row2 = stepRow('002 Blue')
     act(() => { row2.dispatchEvent(pointer('pointerdown', 100, 100)) })
     act(() => { row2.dispatchEvent(pointer('pointerup', 100, 100, 0)) })
     act(() => { row2.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
-    expect(stepRow('002 Blue').className).toContain('bg-panel')
+    expect(stepRow('002 Blue').className).toContain('bg-[#0A84FF]/30')
   })
 
   it('Done enlarges a cuelist in free space to the full width, height unchanged', () => {

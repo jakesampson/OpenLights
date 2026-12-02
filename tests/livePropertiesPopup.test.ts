@@ -171,7 +171,7 @@ describe('Live Edit — double-click properties popup', () => {
     // Properties route is "Control-click a button in the Live view", with
     // no edit-mode qualifier (Jake, 27 Nov 2026 — the item silently did
     // nothing in Live mode because the popup was edit-gated).
-    expect(workspace).toContain('{!locked && popupOpen && selection &&')
+    expect(workspace).toContain('{!locked && popupOpen && (selection || inspectorMarker) &&')
     expect(workspace).toContain('aria-label="Close properties popup"')
     expect(workspace).toContain('onClick={() => setPopupOpen(false)}')
     // Esc closes the popup as well as clearing the selection (Edit mode).

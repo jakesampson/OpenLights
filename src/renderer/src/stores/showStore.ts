@@ -6,7 +6,7 @@ import { prunePageValues, switchLivePage, type PageActiveValues } from '../lib/p
 import { exclusiveSiblings, frameForCue, frameMembers, liveOutputLevels, setFrameConfig, touchingGroupSiblings } from '../lib/liveFrames'
 import { orderedLiveControls } from '../lib/cuePriority'
 import { isLatchingControl } from '../lib/liveControlBehavior'
-import { applyLiveDrop, dropLabel, normalizeDropPayload, type LiveDropPayload, type LiveDropTarget } from '../lib/liveDrops'
+import { applyLiveDrop, normalizeDropPayload, type LiveDropPayload, type LiveDropTarget } from '../lib/liveDrops'
 import { applyCueContents, applyCueDefContents, type CueContentsCommand } from '../lib/cueContents'
 import { editCueList as applyCueListCommand, type CueListCommand, nextListCueName, renumberCueNames, addCueListGroup as buildCueListGroup } from '../lib/cueListEditing'
 import { manualCrossfade, manualCrossfadeNextIndex, manualCrossfadeProgress, nextEnabledIndex } from '../lib/cueListPlayback'
@@ -33,6 +33,7 @@ import { nextGroupName } from '../lib/fixtureGroups'
 import { sanitizeStageObjectPatch } from '../lib/stageObjectGeometry'
 import { locateFixturePatch } from '../lib/locateFixtures'
 import { configureLocateOutput } from '../lib/output'
+import { emptyTimelineLayer, timelineRefKey, type TimelineLayerState } from '../lib/timelineLayer'
 import type {
   AutomationDef,
   CueListDef,
@@ -48,6 +49,7 @@ import type {
   CueDef,
   ShowDef,
   TimelineMarkerDef,
+  TimelineRef,
   TimelineSongDef
 } from '@shared/types'
 import type { LivePage } from '@shared/types'
@@ -106,33 +108,66 @@ interface ShowState {
    *  still works in both modes. Session-only, never persisted. */
   timelineMode: 'edit' | 'playback'
   setTimelineMode: (mode: 'edit' | 'playback') => void
+  /** The marker whose Get Info inspector is open (Jake, 2 Dec 2026):
+   *  the inspector beside the Live canvas is the editing surface
+   *  for a timeline marker — its references resolved live, its time,
+   *  length and fade. Session-only, never persisted, never in the
+   *  undo history. Null when no marker inspector is open. */
+  inspectorMarker: { songId: string; markerId: string } | null
+  setInspectorMarker: (ref: { songId: string; markerId: string } | null) => void
   /** Timeline songs (Jake, 2 Dec 2026): add / remove / rename a song,
-   *  place / move / remove markers, and drop cues onto markers. The
-   *  songs live in the show file (show.timelines); the actions below
-   *  are the only writers, one undo entry each. */
+   *  place / move / remove markers, and drop references onto markers.
+   *  The songs live in the show file (show.timelines); the actions
+   *  below are the only writers, one undo entry each. A marker holds
+   *  NO cue of its own — only references to the palette preset /
+   *  effect / sequence, Live button cue or cuelist step cue it was
+   *  dragged from (Timeline v3: the marker is just a reference). */
   addTimelineSong: (name: string, audioPath?: string, bpm?: number) => string
   removeTimelineSong: (songId: string) => void
   updateTimelineSong: (songId: string, patch: Partial<TimelineSongDef>) => void
   addTimelineMarker: (songId: string, marker: TimelineMarkerDef) => void
-  /** Build a marker's cue from a palette drop (preset / sequence /
-   *  effect ids) and place it — the palette-drag equivalent of
-   *  addCueToList. Returns the marker id, or null when the payload
-   *  holds nothing a cue can carry (NDI Ambience is not a cue
-   *  content). */
-  addTimelineMarkerFromDrop: (songId: string, timeSec: number, payload: LiveDropPayload) => string | null
-  /** Place a marker holding a copy of an existing inline cue (a Live
-   *  button's cue or a cuelist step's cue) — the copy gets a fresh id,
-   *  so editing it never touches the original. Returns the marker id,
-   *  or null when no cue carries that id. */
-  addTimelineMarkerFromCue: (songId: string, timeSec: number, cueId: string) => string | null
-  /** Drop a palette payload onto an EXISTING marker: its presets,
-   *  sequences and effects join that marker's cue (the drop-onto-a-
-   *  button rule — see dropOnLivePage). NDI-only payloads are
-   *  ignored. */
-  addToTimelineMarker: (songId: string, markerId: string, payload: LiveDropPayload) => void
+  /** Place a marker holding the given references (a palette drop of
+   *  one or several presets / sequences / effects, already converted
+   *  to refs by the drop site). Returns the marker id, or null when
+   *  the refs list is empty. */
+  addTimelineMarkerFromDrop: (songId: string, timeSec: number, refs: TimelineRef[], fadeMs?: number) => string | null
+  /** Place a marker holding one reference (a Live button's cue or a
+   *  cuelist step's cue, dragged from its holder). Returns the marker
+   *  id. */
+  addTimelineMarkerFromRef: (songId: string, timeSec: number, ref: TimelineRef, fadeMs?: number) => string | null
+  /** Drop references onto an EXISTING marker: they join its list
+   *  (the drop-onto-a-button rule — see dropOnLivePage). References
+   *  already on the marker are not duplicated. */
+  addToTimelineMarker: (songId: string, markerId: string, refs: TimelineRef[]) => void
   updateTimelineMarker: (songId: string, markerId: string, patch: Partial<TimelineMarkerDef>) => void
-  /** Deleting a marker deletes its cue with it (the holder rule). */
+  /** Remove one reference from a marker. A marker left with no
+   *  references is removed with it — it is only a pointer, nothing
+   *  to trigger (Jake, 2 Dec 2026). */
+  removeTimelineMarkerRef: (songId: string, markerId: string, ref: TimelineRef) => void
+  /** Deleting a marker does not touch the items it references — the
+   *  marker is a view, not the owner. */
   removeTimelineMarker: (songId: string, markerId: string) => void
+  /** The Timeline layer (Jake, 2 Dec 2026 — Timeline v3): which
+   *  markers have fired, in firing order, for the song now playing.
+   *  Session-only, never persisted, never in the undo history —
+   *  playback actions, not editing commands. The layer's values are
+   *  derived from the fired markers' live-resolved references (see
+   *  lib/timelineLayer), so editing a source updates a fired marker
+   *  automatically. */
+  timelineLayer: TimelineLayerState
+  /** A marker has fired: its references join the layer (moved to the
+   *  end when already fired, so a re-fire wins again). */
+  applyTimelineMarker: (songId: string, markerId: string, fadeMs: number) => void
+  /** A length-marker's end was crossed: its references leave the
+   *  layer, falling back to the underlying look over the marker's
+   *  own fade. A marker that never fired is a no-op. */
+  expireTimelineMarker: (songId: string, markerId: string) => void
+  /** The timeline stopped or the track ended: the whole layer clears
+   *  and the rig returns to the underlying look. */
+  clearTimelineLayer: () => void
+  /** Rebuild the layer from exactly these markers (a seek backwards
+   *  re-applies the markers at or before the playhead). */
+  rebuildTimelineLayer: (songId: string, markerIds: string[], fadeMs: number) => void
   /** Alignment guides off (Video 2 Shortcuts panel, "A = Disable
    * alignment"): while off, dragging and resizing snap to the 10px
    * grid only, with no edge guides and no edge snapping. UI-only. */
@@ -932,19 +967,16 @@ function buildNewCue(state: ShowState, explicit?: { presetIds?: string[]; sequen
 export type ActiveCueRef =
   | { kind: 'button'; pageId: string; controlId: string }
   | { kind: 'step'; listId: string; stepId: string }
-  /** A Timeline marker's cue (Jake, 2 Dec 2026): the marker is a third
-   *  holder, alongside buttons and cuelist steps. */
-  | { kind: 'timeline'; songId: string; markerId: string }
 
 /** Every cue in the show, collected from its holders — Live buttons'
- *  inline cues, cuelist steps' cues and Timeline markers' cues. The
- *  replacement for the old top-level `cues` slice: there is no cue list
- *  any more, only these. */
+ *  inline cues and cuelist steps' cues. The replacement for the old
+ *  top-level `cues` slice: there is no cue list any more, only these.
+ *  (Timeline markers hold references, not cues, so they contribute
+ *  none — Jake, 2 Dec 2026, Timeline v3.) */
 export function collectInlineCues(show: ShowDef | null, cueLists: CueListDef[]): CueDef[] {
   const cues: CueDef[] = []
   for (const page of show?.livePages ?? []) for (const control of page.controls) if (control.cue) cues.push(control.cue)
   for (const list of cueLists) for (const step of list.steps) cues.push(step.cue)
-  for (const song of show?.timelines ?? []) for (const marker of song.markers) cues.push(marker.cue)
   return cues
 }
 
@@ -954,7 +986,6 @@ export function collectInlineCues(show: ShowDef | null, cueLists: CueListDef[]):
 export function findInlineCue(show: ShowDef | null, cueLists: CueListDef[], cueId: string): { cue: CueDef; ref: ActiveCueRef } | undefined {
   for (const page of show?.livePages ?? []) for (const control of page.controls) if (control.cue?.id === cueId) return { cue: control.cue, ref: { kind: 'button', pageId: page.id, controlId: control.id } }
   for (const list of cueLists) for (const step of list.steps) if (step.cue.id === cueId) return { cue: step.cue, ref: { kind: 'step', listId: list.id, stepId: step.id } }
-  for (const song of show?.timelines ?? []) for (const marker of song.markers) if (marker.cue.id === cueId) return { cue: marker.cue, ref: { kind: 'timeline', songId: song.id, markerId: marker.id } }
   return undefined
 }
 
@@ -964,7 +995,7 @@ export function resolveCueRef(show: ShowDef | null, cueLists: CueListDef[], ref:
   if (!ref) return undefined
   if (ref.kind === 'button') return show?.livePages?.find((p) => p.id === ref.pageId)?.controls.find((c) => c.id === ref.controlId)?.cue
   if (ref.kind === 'step') return cueLists.find((l) => l.id === ref.listId)?.steps.find((s) => s.id === ref.stepId)?.cue
-  return show?.timelines?.find((s) => s.id === ref.songId)?.markers.find((m) => m.id === ref.markerId)?.cue
+  return undefined
 }
 
 /** The active cue, resolved through its holder reference. */
@@ -983,16 +1014,16 @@ function refResolves(show: ShowDef | null, cueLists: CueListDef[], ref: ActiveCu
   return ref ? resolveCueRef(show, cueLists, ref) !== undefined : false
 }
 
-/** Rewrite the inline cue with this id (button cue, step cue or
- *  Timeline marker cue) and return the show pieces carrying the
- *  change, plus the updated cue. Returns null when no holder carries
- *  the id. Callers persist the pieces with persistWithCuePatch (one
- *  undo entry, however many fields the call changes). */
+/** Rewrite the inline cue with this id (button cue or cuelist step
+ *  cue) and return the show pieces carrying the change, plus the
+ *  updated cue. Returns null when no holder carries the id. Callers
+ *  persist the pieces with persistWithCuePatch (one undo entry,
+ *  however many fields the call changes). */
 function patchInlineCue(
   state: ShowState,
   cueId: string,
   update: (cue: CueDef) => CueDef
-): { livePages?: LivePage[]; cueLists?: CueListDef[]; timelines?: TimelineSongDef[]; cue: CueDef } | null {
+): { livePages?: LivePage[]; cueLists?: CueListDef[]; cue: CueDef } | null {
   for (const page of state.show?.livePages ?? []) {
     const control = page.controls.find((c) => c.cue?.id === cueId)
     if (!control?.cue) continue
@@ -1007,13 +1038,6 @@ function patchInlineCue(
     const cueLists = state.cueLists.map((item) => item.id === list.id ? { ...item, steps: item.steps.map((s) => s.id === step.id ? { ...s, cue } : s) } : item)
     return { cueLists, cue }
   }
-  for (const song of state.show?.timelines ?? []) {
-    const marker = song.markers.find((m) => m.cue.id === cueId)
-    if (!marker) continue
-    const cue = update(marker.cue)
-    const timelines = (state.show!.timelines ?? []).map((item) => item.id === song.id ? { ...item, markers: item.markers.map((m) => m.id === marker.id ? { ...m, cue } : m) } : item)
-    return { timelines, cue }
-  }
   return null
 }
 
@@ -1021,13 +1045,13 @@ function patchInlineCue(
  *  show / state fields the call changes) — one undo entry. */
 function persistWithCuePatch(
   state: ShowState,
-  cuePatch: { livePages?: LivePage[]; cueLists?: CueListDef[]; timelines?: TimelineSongDef[] },
+  cuePatch: { livePages?: LivePage[]; cueLists?: CueListDef[] },
   extraShow: Partial<ShowDef> = {},
   extraState: Partial<ShowState> = {}
 ): Partial<ShowState> {
   return persistState(
     state,
-    { ...extraShow, ...(cuePatch.livePages ? { livePages: cuePatch.livePages } : {}), ...(cuePatch.cueLists ? { cueLists: cuePatch.cueLists } : {}), ...(cuePatch.timelines ? { timelines: cuePatch.timelines } : {}) },
+    { ...extraShow, ...(cuePatch.livePages ? { livePages: cuePatch.livePages } : {}), ...(cuePatch.cueLists ? { cueLists: cuePatch.cueLists } : {}) },
     { ...extraState, ...(cuePatch.cueLists ? { cueLists: cuePatch.cueLists } : {}) }
   )
 }
@@ -1039,11 +1063,42 @@ function persistWithCuePatch(
 function mapAllInlineCues(
   state: ShowState,
   update: (cue: CueDef) => CueDef
-): { livePages: LivePage[]; cueLists: CueListDef[]; timelines: TimelineSongDef[] } {
+): { livePages: LivePage[]; cueLists: CueListDef[] } {
   const livePages = (state.show?.livePages ?? []).map((page) => ({ ...page, controls: page.controls.map((control) => control.cue ? { ...control, cue: update(control.cue) } : control) }))
   const cueLists = state.cueLists.map((list) => ({ ...list, steps: list.steps.map((step) => ({ ...step, cue: update(step.cue) })) }))
-  const timelines = (state.show?.timelines ?? []).map((song) => ({ ...song, markers: song.markers.map((marker) => ({ ...marker, cue: update(marker.cue) })) }))
-  return { livePages, cueLists, timelines }
+  return { livePages, cueLists }
+}
+
+/** Drop one reference from every Timeline marker (Jake, 2 Dec 2026 —
+ *  Timeline v3: a marker is just references). A marker left with no
+ *  references is removed — it is only a pointer, nothing to trigger.
+ *  Returns the new timelines array plus the markers that were
+ *  removed, so the caller can also drop them from the layer. */
+function stripTimelineRef(timelines: TimelineSongDef[], ref: TimelineRef): { timelines: TimelineSongDef[]; removedMarkers: TimelineMarkerDef[] } {
+  const removedMarkers: TimelineMarkerDef[] = []
+  const next = timelines.map((song) => {
+    const markers: TimelineMarkerDef[] = []
+    for (const marker of song.markers) {
+      const refs = marker.refs.filter((r) => timelineRefKey(r) !== timelineRefKey(ref))
+      if (refs.length) markers.push({ ...marker, refs })
+      else removedMarkers.push(marker)
+    }
+    return { ...song, markers }
+  })
+  return { timelines: next, removedMarkers }
+}
+
+/** Drop removed markers from the layer (Jake, 2 Dec 2026 — Timeline
+ *  v3): deleting a marker that has already fired removes its layer
+ *  entries, and the values fall back to the underlying look over
+ *  that marker's fade. */
+function dropMarkersFromLayer(layer: TimelineLayerState, removedMarkers: TimelineMarkerDef[]): TimelineLayerState {
+  const removedIds = new Set(removedMarkers.map((m) => m.id))
+  const fired = layer.firedMarkerIds.filter((id) => !removedIds.has(id))
+  if (fired.length === layer.firedMarkerIds.length) return layer
+  const removedFired = layer.firedMarkerIds.filter((id) => removedIds.has(id))
+  const lastRemoved = removedMarkers.find((m) => m.id === removedFired[removedFired.length - 1])
+  return { ...layer, firedMarkerIds: fired, lastFiredMarkerId: fired[fired.length - 1] ?? null, fadeMs: lastRemoved?.fadeMs ?? layer.fadeMs }
 }
 
 export function nextFreeChannel(fixtures: FixtureDef[]): number {
@@ -1596,6 +1651,8 @@ const actions: ShowState = {
   pageActiveValues: {},
   liveEditing: false,
   timelineMode: 'edit',
+  timelineLayer: emptyTimelineLayer(),
+  inspectorMarker: null,
   liveAlignmentOff: false,
   previewEditing: false,
   selectedPreviewTrussId: null,
@@ -1714,6 +1771,8 @@ const actions: ShowState = {
       pageActiveValues: {},
       liveEditing: false,
       timelineMode: 'edit',
+      timelineLayer: emptyTimelineLayer(),
+      inspectorMarker: null,
       liveAlignmentOff: false,
       previewEditing: false,
       selectedPreviewTrussId: null,
@@ -2159,13 +2218,32 @@ const actions: ShowState = {
       ])
       const removedLists = state.cueLists.filter((l) => deletedListIds.includes(l.id) && !stillReferenced.has(l.id))
       const nextLists = state.cueLists.filter((l) => !removedLists.some((r) => r.id === l.id))
+      // Timeline markers referencing a deleted button's cue or a
+      // removed list's steps lose those references (Jake, 2 Dec
+      // 2026 — Timeline v3); a marker left with no references is
+      // removed.
+      let timelines = state.show?.timelines ?? []
+      let removedMarkers: TimelineMarkerDef[] = []
+      for (const controlId of deletedIds) {
+        const stripped = stripTimelineRef(timelines, { kind: 'cue', pageId: page.id, controlId })
+        timelines = stripped.timelines
+        removedMarkers.push(...stripped.removedMarkers)
+      }
+      for (const list of removedLists) {
+        for (const step of list.steps) {
+          const stripped = stripTimelineRef(timelines, { kind: 'step', listId: list.id, stepId: step.id })
+          timelines = stripped.timelines
+          removedMarkers.push(...stripped.removedMarkers)
+        }
+      }
       const activeRef = state.activeCueRef
       activeCleared = (activeRef?.kind === 'button' && deletedIds.has(activeRef.controlId))
         || (activeRef?.kind === 'step' && removedLists.some((l) => l.id === activeRef.listId))
       const activeListRemoved = removedLists.some((l) => l.id === state.activeCueListId)
       return {
-        ...persistState(state, { livePages: nextPages, cueLists: nextLists }, {
+        ...persistState(state, { livePages: nextPages, cueLists: nextLists, timelines }, {
           cueLists: nextLists,
+          timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers),
           ...(activeCleared ? { activeCueRef: null } : {}),
           ...(activeListRemoved ? { activeCueListId: nextLists[0]?.id ?? null, activeCueIndex: -1, cuePlaying: false, cuePaused: false } : {})
         }),
@@ -2833,9 +2911,13 @@ const actions: ShowState = {
     const strip = (ids?: string[]) => (ids ?? []).filter((item) => item !== id)
     // mapAllInlineCues strips the id from the cues inside buttons/steps;
     // the buttons' own sequenceIds still need stripping (below).
-    const { livePages: pages, cueLists, timelines } = mapAllInlineCues(state, (cue) => ({ ...cue, sequenceIds: strip(cue.sequenceIds) }))
+    // Timeline markers referencing the sequence lose that reference
+    // (Jake, 2 Dec 2026 — Timeline v3); a marker left with no
+    // references is removed.
+    const { livePages: pages, cueLists } = mapAllInlineCues(state, (cue) => ({ ...cue, sequenceIds: strip(cue.sequenceIds) }))
+    const { timelines, removedMarkers } = stripTimelineRef(state.show?.timelines ?? [], { kind: 'sequence', sequenceId: id })
     const livePages = pages.map((page) => ({ ...page, controls: page.controls.map((control) => ({ ...control, sequenceIds: strip(control.sequenceIds) })) }))
-    return persistState(state, { sequences: state.show?.sequences?.filter((s) => s.id !== id), presetGroups: state.show?.presetGroups?.map((g) => ({ ...g, sequenceIds: g.sequenceIds?.filter((item) => item !== id) })), livePages, cueLists, timelines }, { cueLists })
+    return persistState(state, { sequences: state.show?.sequences?.filter((s) => s.id !== id), presetGroups: state.show?.presetGroups?.map((g) => ({ ...g, sequenceIds: g.sequenceIds?.filter((item) => item !== id) })), livePages, cueLists, timelines }, { cueLists, timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers) })
   }),
   duplicateSequence: (id) => set((state) => {
     const source = state.show?.sequences?.find((s) => s.id === id)
@@ -3011,12 +3093,12 @@ const actions: ShowState = {
     })()
     if (!targets.length || !Object.keys(state.manualOverrides).length) return
     const targetSet = new Set(targets)
-    const { livePages, cueLists, timelines } = mapAllInlineCues(state, (cue) => targetSet.has(cue.id) ? { ...cue, fixtureValues: mergeOverridesIntoAdHoc(cue.fixtureValues, state.manualOverrides, selectedOnly, state.selectedFixtureIds) } : cue)
+    const { livePages, cueLists } = mapAllInlineCues(state, (cue) => targetSet.has(cue.id) ? { ...cue, fixtureValues: mergeOverridesIntoAdHoc(cue.fixtureValues, state.manualOverrides, selectedOnly, state.selectedFixtureIds) } : cue)
     const pages = livePages.map((page) => ({
       ...page,
       controls: page.controls.map((control) => targetSet.has(control.id) ? { ...control, adHocValues: mergeOverridesIntoAdHoc(control.adHocValues ?? {}, state.manualOverrides, selectedOnly, state.selectedFixtureIds) } : control)
     }))
-    set(persistState(state, { livePages: pages, cueLists, timelines }, { cueLists }))
+    set(persistState(state, { livePages: pages, cueLists }, { cueLists }))
   },
   setShowOverrideLabels: (visible) => set({ showOverrideLabels: visible }),
   toggleOverrideLabels: () => set((state) => ({ showOverrideLabels: !state.showOverrideLabels })),
@@ -3105,13 +3187,17 @@ const actions: ShowState = {
       const strip = (ids?: string[]) => (ids ?? []).filter((item) => item !== id)
       // mapAllInlineCues strips the id from the cues inside buttons/steps;
       // the buttons' own presetIds still need stripping (below).
-      const { livePages: pages, cueLists, timelines } = mapAllInlineCues(state, (cue) => ({ ...cue, presetIds: strip(cue.presetIds) }))
+      // Timeline markers referencing the preset lose that reference
+      // (Jake, 2 Dec 2026 — Timeline v3); a marker left with no
+      // references is removed.
+      const { livePages: pages, cueLists } = mapAllInlineCues(state, (cue) => ({ ...cue, presetIds: strip(cue.presetIds) }))
+      const { timelines, removedMarkers } = stripTimelineRef(state.show?.timelines ?? [], { kind: 'preset', presetId: id })
       const livePages = pages.map((page) => ({ ...page, controls: page.controls.map((control) => ({ ...control, presetIds: strip(control.presetIds) })) }))
       const sequences = (state.show?.sequences ?? []).map((sequence) => ({
         ...sequence,
         steps: sequence.steps.map((step) => ({ ...step, presetIds: strip(step.presetIds) }))
       }))
-      return persistState(state, { presets, livePages, cueLists, timelines, sequences }, { presets, cueLists, activePresetIds: state.activePresetIds.filter((item) => item !== id), editingPresetId: state.editingPresetId === id ? null : state.editingPresetId, previewPresetId: state.previewPresetId === id ? null : state.previewPresetId })
+      return persistState(state, { presets, livePages, cueLists, timelines, sequences }, { presets, cueLists, timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers), activePresetIds: state.activePresetIds.filter((item) => item !== id), editingPresetId: state.editingPresetId === id ? null : state.editingPresetId, previewPresetId: state.previewPresetId === id ? null : state.previewPresetId })
     })
     get().refreshBaseOutput()
   },
@@ -3163,6 +3249,8 @@ const actions: ShowState = {
 
   setTimelineMode: (mode) => set({ timelineMode: mode }),
 
+  setInspectorMarker: (ref) => set({ inspectorMarker: ref }),
+
   addTimelineSong: (name, audioPath, bpm = 120) => {
     let songId = ''
     set((state) => {
@@ -3176,8 +3264,7 @@ const actions: ShowState = {
 
   removeTimelineSong: (songId) => set((state) => {
     if (!state.show) return state
-    const activeCleared = state.activeCueRef?.kind === 'timeline' && state.activeCueRef.songId === songId
-    return persistState(state, { timelines: (state.show.timelines ?? []).filter((song) => song.id !== songId) }, { ...(activeCleared ? { activeCueRef: null } : {}) })
+    return persistState(state, { timelines: (state.show.timelines ?? []).filter((song) => song.id !== songId) }, { timelineLayer: state.timelineLayer.songId === songId ? emptyTimelineLayer() : state.timelineLayer, inspectorMarker: state.inspectorMarker?.songId === songId ? null : state.inspectorMarker })
   }),
 
   updateTimelineSong: (songId, patch) => set((state) => {
@@ -3195,71 +3282,89 @@ const actions: ShowState = {
     return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: [...item.markers, marker].sort((a, b) => a.timeSec - b.timeSec) } : item) })
   }),
 
-  addTimelineMarkerFromDrop: (songId, timeSec, payload) => {
+  addTimelineMarkerFromDrop: (songId, timeSec, refs, fadeMs = 1000) => {
     let markerId: string | null = null
     set((state) => {
       const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
-      if (!song) return state
-      const clean = normalizeDropPayload(payload)
-      // A cue carries presets, sequences and effects (Jake, 2 Dec
-      // 2026 — Timeline/Cue v2: a cue can hold effects, so an effect
-      // dropped on the strip makes a marker whose cue holds it, and
-      // firing the marker starts it). Only NDI Ambience is still not
-      // a cue content — a payload of only that drops nothing.
-      if (!clean.presetIds.length && !clean.sequenceIds.length && !clean.effectIds.length) return state
-      const cue = buildNewCue(state, { presetIds: clean.presetIds, sequenceIds: clean.sequenceIds, effectIds: clean.effectIds }, dropLabel(clean))
-      const marker: TimelineMarkerDef = { id: crypto.randomUUID(), timeSec: Math.max(0, timeSec), cue }
+      if (!song || !refs.length) return state
+      const marker: TimelineMarkerDef = { id: crypto.randomUUID(), timeSec: Math.max(0, timeSec), fadeMs, refs: [...refs] }
       markerId = marker.id
       return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: [...item.markers, marker].sort((a, b) => a.timeSec - b.timeSec) } : item) })
     })
     return markerId
   },
 
-  addTimelineMarkerFromCue: (songId, timeSec, cueId) => {
-    let markerId: string | null = null
-    set((state) => {
-      const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
-      if (!song) return state
-      const found = findInlineCue(state.show, state.cueLists, cueId)
-      if (!found) return state
-      const cue = { ...structuredClone(found.cue), id: crypto.randomUUID() }
-      const marker: TimelineMarkerDef = { id: crypto.randomUUID(), timeSec: Math.max(0, timeSec), cue }
-      markerId = marker.id
-      return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: [...item.markers, marker].sort((a, b) => a.timeSec - b.timeSec) } : item) })
-    })
-    return markerId
-  },
+  addTimelineMarkerFromRef: (songId, timeSec, ref, fadeMs = 1000) => get().addTimelineMarkerFromDrop(songId, timeSec, [ref], fadeMs),
 
-  addToTimelineMarker: (songId, markerId, payload) => set((state) => {
+  addToTimelineMarker: (songId, markerId, refs) => set((state) => {
     const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
     const marker = song?.markers.find((item) => item.id === markerId)
-    if (!song || !marker) return state
-    const clean = normalizeDropPayload(payload)
-    // Effects join the marker's cue too (Jake, 2 Dec 2026 —
-    // Timeline/Cue v2: a cue can hold effects); only NDI Ambience
-    // is still not a cue content, and a payload of only that adds
-    // nothing to the marker.
-    if (!clean.presetIds.length && !clean.sequenceIds.length && !clean.effectIds.length) return state
-    const cue = {
-      ...marker.cue,
-      presetIds: [...new Set([...(marker.cue.presetIds ?? []), ...clean.presetIds])],
-      sequenceIds: [...new Set([...(marker.cue.sequenceIds ?? []), ...clean.sequenceIds])],
-      effectIds: [...new Set([...(marker.cue.effectIds ?? []), ...clean.effectIds])]
-    }
-    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.map((m) => m.id === markerId ? { ...m, cue } : m) } : item) })
+    if (!song || !marker || !refs.length) return state
+    const existing = new Set(marker.refs.map((r) => timelineRefKey(r)))
+    const added = refs.filter((r) => !existing.has(timelineRefKey(r)))
+    if (!added.length) return state
+    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.map((m) => m.id === markerId ? { ...m, refs: [...m.refs, ...added] } : m) } : item) })
   }),
 
   updateTimelineMarker: (songId, markerId, patch) => set((state) => {
     const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
-    if (!song || !song.markers.some((m) => m.id === markerId)) return state
-    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.map((m) => m.id === markerId ? { ...m, ...patch, id: markerId } : m).sort((a, b) => a.timeSec - b.timeSec) } : item) })
+    const marker = song?.markers.find((m) => m.id === markerId)
+    if (!song || !marker) return state
+    // A length must end after the marker starts — an end at or
+    // before the start clears the length (back to a point marker),
+    // so a resize dragged back to the start never stores a
+    // zero-length span. The 1ms epsilon covers snapToBeat's
+    // floating-point residue (a snapped end can land at
+    // 60.00000000000001 for a 60s start, which must still clear).
+    const clean = { ...patch }
+    if (clean.endSec !== undefined && clean.endSec <= (clean.timeSec ?? marker.timeSec) + 0.001) clean.endSec = undefined
+    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.map((m) => m.id === markerId ? { ...m, ...clean, id: markerId } : m).sort((a, b) => a.timeSec - b.timeSec) } : item) })
+  }),
+
+  removeTimelineMarkerRef: (songId, markerId, ref) => set((state) => {
+    const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
+    const marker = song?.markers.find((item) => item.id === markerId)
+    if (!song || !marker) return state
+    const refs = marker.refs.filter((r) => timelineRefKey(r) !== timelineRefKey(ref))
+    if (refs.length === marker.refs.length) return state
+    const timelines = (state.show!.timelines ?? []).map((item) => item.id === songId
+      ? { ...item, markers: refs.length ? item.markers.map((m) => m.id === markerId ? { ...m, refs } : m) : item.markers.filter((m) => m.id !== markerId) }
+      : item)
+    return persistState(state, { timelines }, { timelineLayer: refs.length ? state.timelineLayer : dropMarkersFromLayer(state.timelineLayer, [marker]), inspectorMarker: !refs.length && state.inspectorMarker?.markerId === markerId ? null : state.inspectorMarker })
   }),
 
   removeTimelineMarker: (songId, markerId) => set((state) => {
     const song = (state.show?.timelines ?? []).find((item) => item.id === songId)
-    if (!song) return state
-    const activeCleared = state.activeCueRef?.kind === 'timeline' && state.activeCueRef.songId === songId && state.activeCueRef.markerId === markerId
-    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.filter((m) => m.id !== markerId) } : item) }, { ...(activeCleared ? { activeCueRef: null } : {}) })
+    const marker = song?.markers.find((item) => item.id === markerId)
+    if (!song || !marker) return state
+    return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.filter((m) => m.id !== markerId) } : item) }, { timelineLayer: dropMarkersFromLayer(state.timelineLayer, [marker]), inspectorMarker: state.inspectorMarker?.markerId === markerId ? null : state.inspectorMarker })
+  }),
+
+  applyTimelineMarker: (songId, markerId, fadeMs) => set((state) => {
+    const layer = state.timelineLayer.songId === songId
+      ? state.timelineLayer
+      : { ...emptyTimelineLayer(), songId }
+    return {
+      timelineLayer: {
+        ...layer,
+        firedMarkerIds: [...layer.firedMarkerIds.filter((id) => id !== markerId), markerId],
+        fadeMs,
+        lastFiredMarkerId: markerId
+      }
+    }
+  }),
+
+  expireTimelineMarker: (songId, markerId) => set((state) => {
+    if (state.timelineLayer.songId !== songId || !state.timelineLayer.firedMarkerIds.includes(markerId)) return state
+    const marker = (state.show?.timelines ?? []).find((item) => item.id === songId)?.markers.find((m) => m.id === markerId)
+    if (!marker) return state
+    return { timelineLayer: dropMarkersFromLayer(state.timelineLayer, [marker]) }
+  }),
+
+  clearTimelineLayer: () => set({ timelineLayer: emptyTimelineLayer() }),
+
+  rebuildTimelineLayer: (songId, markerIds, fadeMs) => set({
+    timelineLayer: { songId, firedMarkerIds: [...markerIds], fadeMs, lastFiredMarkerId: markerIds[markerIds.length - 1] ?? null }
   }),
 
   // ensureActiveCue is gone (Jake, 27 Nov 2026 — inline cues: a write
@@ -3352,11 +3457,11 @@ const actions: ShowState = {
         group: group?.trim() || 'Ungrouped'
       }
       const nextFixtures = [...fixtures, fixture]
-      const { livePages, cueLists, timelines } = mapAllInlineCues(state, (cue) => ({
+      const { livePages, cueLists } = mapAllInlineCues(state, (cue) => ({
         ...cue,
         fixtureValues: { ...cue.fixtureValues, [fixture.id]: defaultFixtureValues(fixture) }
       }))
-      return persistState(state, { fixtures: nextFixtures, livePages, cueLists, timelines }, { cueLists })
+      return persistState(state, { fixtures: nextFixtures, livePages, cueLists }, { cueLists })
     }),
 
   addProfileFixtures: (profile, options) => set((state) => {
@@ -3398,9 +3503,9 @@ const actions: ShowState = {
     delete copy.previewPosition
     delete copy.previewPositions
     if (copy.channelStart + copy.channels - 1 > 512) throw new Error('No free channels for the duplicate')
-    const { livePages, cueLists, timelines } = mapAllInlineCues(state, (s) => ({ ...s, fixtureValues: { ...s.fixtureValues, ...(s.fixtureValues[id] ? { [copy.id]: { ...s.fixtureValues[id] } } : {}) } }))
+    const { livePages, cueLists } = mapAllInlineCues(state, (s) => ({ ...s, fixtureValues: { ...s.fixtureValues, ...(s.fixtureValues[id] ? { [copy.id]: { ...s.fixtureValues[id] } } : {}) } }))
     const presets = state.presets.map((p) => ({ ...p, fixtureValues: { ...p.fixtureValues, ...(p.fixtureValues[id] ? { [copy.id]: { ...p.fixtureValues[id] } } : {}) } }))
-    return persistState(state, { fixtures: [...state.show!.fixtures, copy], livePages, cueLists, timelines, presets }, { cueLists, presets })
+    return persistState(state, { fixtures: [...state.show!.fixtures, copy], livePages, cueLists, presets }, { cueLists, presets })
   }),
   reassignFixtureProfile: (id, profile, modeId) => {
     const mode = profile.modes.find((m) => m.id === modeId) ?? profile.modes[0]
@@ -3506,7 +3611,7 @@ const actions: ShowState = {
     set((state) => {
       const removed = (state.show?.fixtures ?? []).find((f) => f.id === id)
       const fixtures = (state.show?.fixtures ?? []).filter((f) => f.id !== id)
-      const { livePages: cuePages, cueLists, timelines } = mapAllInlineCues(state, (cue) => {
+      const { livePages: cuePages, cueLists } = mapAllInlineCues(state, (cue) => {
         const fixtureValues = { ...cue.fixtureValues }
         delete fixtureValues[id]
         return { ...cue, fixtureValues }
@@ -3537,7 +3642,7 @@ const actions: ShowState = {
       const livePages = cuePages.map((page) => ({ ...page, controls: page.controls.map((control) => { const adHocValues = { ...control.adHocValues }; delete adHocValues[id]; return { ...control, adHocValues } }) }))
       return persistState(
         state,
-        { fixtures, livePages, cueLists, timelines, automations, effects, presets },
+        { fixtures, livePages, cueLists, automations, effects, presets },
         {
           cueLists,
           presets,
@@ -3620,11 +3725,11 @@ const actions: ShowState = {
         ...list,
         steps: list.steps.map((step) => ({ ...step, cue: stripCue(step.cue) }))
       }))
-      const timelines = (s.show?.timelines ?? []).map((song) => ({
-        ...song,
-        markers: song.markers.map((marker) => ({ ...marker, cue: stripCue(marker.cue) }))
-      }))
-      return persistState(s, { effects, livePages, cueLists, timelines }, { effects, cueLists })
+      // Timeline markers referencing the effect lose that reference
+      // (Jake, 2 Dec 2026 — Timeline v3); a marker left with no
+      // references is removed.
+      const { timelines, removedMarkers } = stripTimelineRef(s.show?.timelines ?? [], { kind: 'effect', effectId: id })
+      return persistState(s, { effects, livePages, cueLists, timelines }, { effects, cueLists, timelineLayer: dropMarkersFromLayer(s.timelineLayer, removedMarkers) })
     })
   },
 
@@ -3923,13 +4028,25 @@ const actions: ShowState = {
       // Deleting a cuelist (Jake, 27 Nov 2026): its step cues live in
       // the steps, so they go with the list — nothing else to sweep.
       // A cue copied into a button or another list is untouched.
+      // Timeline markers referencing the list's steps lose those
+      // references (Jake, 2 Dec 2026 — Timeline v3); a marker left
+      // with no references is removed.
+      const removedList = state.cueLists.find((l) => l.id === id)
       const cueLists = state.cueLists.filter((l) => l.id !== id)
+      let timelines = state.show?.timelines ?? []
+      let removedMarkers: TimelineMarkerDef[] = []
+      for (const step of removedList?.steps ?? []) {
+        const stripped = stripTimelineRef(timelines, { kind: 'step', listId: id, stepId: step.id })
+        timelines = stripped.timelines
+        removedMarkers.push(...stripped.removedMarkers)
+      }
       activeCleared = state.activeCueRef?.kind === 'step' && state.activeCueRef.listId === id
       return persistState(
         state,
-        { cueLists },
+        { cueLists, timelines },
         {
           cueLists,
+          timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers),
           activeCueListId:
             state.activeCueListId === id ? (cueLists[0]?.id ?? null) : state.activeCueListId,
           activeCueIndex: state.activeCueListId === id ? -1 : state.activeCueIndex,
@@ -4048,8 +4165,12 @@ const actions: ShowState = {
       // Removing a step removes its cue with it — the cue lives in the
       // step, so there is nothing left to sweep (Jake, 27 Nov 2026).
       // A cue copied into a button or another list is untouched.
+      // Timeline markers referencing the step lose that reference
+      // (Jake, 2 Dec 2026 — Timeline v3); a marker left with no
+      // references is removed.
+      const { timelines, removedMarkers } = stripTimelineRef(state.show?.timelines ?? [], { kind: 'step', listId, stepId })
       activeCleared = state.activeCueRef?.kind === 'step' && state.activeCueRef.listId === listId && state.activeCueRef.stepId === stepId
-      return persistState(state, { cueLists }, { cueLists, ...(activeCleared ? { activeCueRef: null } : {}) })
+      return persistState(state, { cueLists, timelines }, { cueLists, timelineLayer: dropMarkersFromLayer(state.timelineLayer, removedMarkers), ...(activeCleared ? { activeCueRef: null } : {}) })
     })
     if (activeCleared) get().refreshBaseOutput()
   },
@@ -4271,7 +4392,7 @@ const actions: ShowState = {
       return persistState(state, { midiMappings }, { midiMappings })
     })
  }
-  const editingCommands = ['addSequenceStep', 'removeSequenceStep', 'duplicateSequenceStep', 'moveSequenceStep', 'reorderSequenceSteps', 'createSequence', 'updateSequence', 'deleteSequence', 'duplicateSequence', 'updateSequenceStep', 'createPresetGroup', 'updatePresetGroup', 'assignPresetGroup', 'assignSequenceGroup', 'duplicatePreset', 'deletePresetGroup', 'applyPaletteDrop', 'updateEditingPresetValues', 'applyPresetsToOverrides', 'addOverridesToPresets', 'addOverridesToCues', 'startEditingCueAdHoc', 'saveEditingCueAdHoc', 'cancelEditingCueAdHoc', 'updatePresetContents', 'updatePresetFromCurrent', 'removePresetProperty', 'saveFan', 'deleteFan', 'pasteFixtureProperties', 'setSelectedColor', 'setSelectedBaseColor', 'setColorDefault', 'loadColorDefault', 'resetColorDefault', 'addColorFavorite', 'removeColorFavorite', 'updateSelectedBeamValues', 'updateBeamValues', 'createFixtureGroup', 'renameFixtureGroup', 'parentFixtureGroup', 'moveFixtureGroup', 'removeFixtureGroup', 'ungroupSelectedFixtures', 'saveFixtureProfile', 'deleteFixtureProfile', 'reassignFixtureProfile', 'duplicateFixture', 'addProfileFixtures', 'locateFixtures', 'pasteStageObjects', 'duplicateStageObjects', 'flipStageObjects', 'orderStageObjects', 'setStageObjects', 'addStageObject', 'updateStageObject', 'removeStageObjects', 'setShow', 'setLivePages', 'dropOnLivePage', 'moveSelectedPageObjects', 'resizePageObject', 'renamePageObject', 'attachPageObject', 'setPageObjectStyle', 'configureFrame', 'deleteSelectedPageObjects', 'duplicateSelectedPageObjects', 'pastePageObjects', 'updateProject', 'setStartupMode', 'setAudioPath', 'setIsPlaying', 'groupSelectedFixtures', 'groupSelection', 'createGroupsForMe', 'finishSetupWizard', 'updateSelectedFixtures', 'setManualOverrides', 'capturePreset', 'capturePresetFromLook', 'convertCuesToPresets', 'renamePreset', 'deletePreset', 'addCue', 'addCueToList', 'updateCue', 'addFixture', 'updateFixture', 'setFixturePosition', 'setFixturePositions', 'setFixtureInstancePositions', 'setPreviewTrusses', 'removeFixture', 'addAutomation', 'updateAutomation', 'removeAutomation', 'addEffect', 'updateEffect', 'setEffectInPalette', 'removeEffect', 'pasteEffect', 'saveEffectTemplate', 'applyEffectTemplate', 'updateEffectTemplate', 'saveEditingLiveEffect', 'renameEffectTemplate', 'duplicateEffectTemplate', 'deleteEffectTemplate', 'addCueList', 'updateCueList', 'renameCueList', 'removeCueList', 'addCueStep', 'updateCueStep', 'removeCueStep', 'moveCueStep', 'duplicateCueSteps', 'setMidiMappings', 'addMidiMapping', 'removeMidiMapping', 'undo', 'redo', 'addTimelineSong', 'removeTimelineSong', 'updateTimelineSong', 'addTimelineMarker', 'addTimelineMarkerFromDrop', 'addTimelineMarkerFromCue', 'addToTimelineMarker', 'updateTimelineMarker', 'removeTimelineMarker'] as const
+  const editingCommands = ['addSequenceStep', 'removeSequenceStep', 'duplicateSequenceStep', 'moveSequenceStep', 'reorderSequenceSteps', 'createSequence', 'updateSequence', 'deleteSequence', 'duplicateSequence', 'updateSequenceStep', 'createPresetGroup', 'updatePresetGroup', 'assignPresetGroup', 'assignSequenceGroup', 'duplicatePreset', 'deletePresetGroup', 'applyPaletteDrop', 'updateEditingPresetValues', 'applyPresetsToOverrides', 'addOverridesToPresets', 'addOverridesToCues', 'startEditingCueAdHoc', 'saveEditingCueAdHoc', 'cancelEditingCueAdHoc', 'updatePresetContents', 'updatePresetFromCurrent', 'removePresetProperty', 'saveFan', 'deleteFan', 'pasteFixtureProperties', 'setSelectedColor', 'setSelectedBaseColor', 'setColorDefault', 'loadColorDefault', 'resetColorDefault', 'addColorFavorite', 'removeColorFavorite', 'updateSelectedBeamValues', 'updateBeamValues', 'createFixtureGroup', 'renameFixtureGroup', 'parentFixtureGroup', 'moveFixtureGroup', 'removeFixtureGroup', 'ungroupSelectedFixtures', 'saveFixtureProfile', 'deleteFixtureProfile', 'reassignFixtureProfile', 'duplicateFixture', 'addProfileFixtures', 'locateFixtures', 'pasteStageObjects', 'duplicateStageObjects', 'flipStageObjects', 'orderStageObjects', 'setStageObjects', 'addStageObject', 'updateStageObject', 'removeStageObjects', 'setShow', 'setLivePages', 'dropOnLivePage', 'moveSelectedPageObjects', 'resizePageObject', 'renamePageObject', 'attachPageObject', 'setPageObjectStyle', 'configureFrame', 'deleteSelectedPageObjects', 'duplicateSelectedPageObjects', 'pastePageObjects', 'updateProject', 'setStartupMode', 'setAudioPath', 'setIsPlaying', 'groupSelectedFixtures', 'groupSelection', 'createGroupsForMe', 'finishSetupWizard', 'updateSelectedFixtures', 'setManualOverrides', 'capturePreset', 'capturePresetFromLook', 'convertCuesToPresets', 'renamePreset', 'deletePreset', 'addCue', 'addCueToList', 'updateCue', 'addFixture', 'updateFixture', 'setFixturePosition', 'setFixturePositions', 'setFixtureInstancePositions', 'setPreviewTrusses', 'removeFixture', 'addAutomation', 'updateAutomation', 'removeAutomation', 'addEffect', 'updateEffect', 'setEffectInPalette', 'removeEffect', 'pasteEffect', 'saveEffectTemplate', 'applyEffectTemplate', 'updateEffectTemplate', 'saveEditingLiveEffect', 'renameEffectTemplate', 'duplicateEffectTemplate', 'deleteEffectTemplate', 'addCueList', 'updateCueList', 'renameCueList', 'removeCueList', 'addCueStep', 'updateCueStep', 'removeCueStep', 'moveCueStep', 'duplicateCueSteps', 'setMidiMappings', 'addMidiMapping', 'removeMidiMapping', 'undo', 'redo', 'addTimelineSong', 'removeTimelineSong', 'updateTimelineSong', 'addTimelineMarker', 'addTimelineMarkerFromDrop', 'addTimelineMarkerFromRef', 'addToTimelineMarker', 'updateTimelineMarker', 'removeTimelineMarker', 'removeTimelineMarkerRef'] as const
   const mutable = actions as unknown as Record<string, unknown>
   const guardedEditingCommands = [...editingCommands, 'editCueContents', 'configureCueTiming', 'configureCueAppearance', 'configureCueModifiers', 'configureFaderControls', 'configureSpeedModifierOptions', 'configureCuePriority', 'configureCueFrameStep', 'editCueListCommand'] as const
   for (const command of guardedEditingCommands) {
