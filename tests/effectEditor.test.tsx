@@ -1674,3 +1674,106 @@ describe('right-click Add to Preset Palette while adding an effect (Jake, 2 Dec 
     expect(useShowStore.getState().effects[0].inPalette).toBe(true)
   })
 })
+
+// Palette right-click save of the effect being designed (Jake, 2 Dec 2026):
+// while the editor is open, or a chooser tile is previewing, right-clicking
+// blank palette space offers "Add <effect> to Preset Palette" — the same
+// one-action save as the chooser tile. When nothing is being designed
+// there is nothing to save, so the item does not appear.
+describe('palette right-click Add to Preset Palette while designing an effect (Jake, 2 Dec 2026)', () => {
+  const palettePanel = () => container?.querySelector('[aria-label="Preset palette panel"]') as HTMLElement | null
+  const openPaletteBackgroundMenu = () => {
+    const panel = palettePanel()
+    expect(panel).not.toBeNull()
+    act(() => { panel!.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })) })
+    const menu = container?.querySelector('[role="menu"][aria-label="Preset palette actions"]') as HTMLElement | null
+    expect(menu).not.toBeNull()
+    return menu!
+  }
+  const paletteMenuItem = (label: string) => {
+    const menu = container?.querySelector('[role="menu"][aria-label="Preset palette actions"]') as HTMLElement | null
+    return [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].find((item) => item.textContent === label) as HTMLElement | undefined
+  }
+  const paletteSaveItems = () => {
+    const menu = container?.querySelector('[role="menu"][aria-label="Preset palette actions"]') as HTMLElement | null
+    return [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].filter((item) => /Add .* to Preset Palette/.test(item.textContent ?? ''))
+  }
+  const paletteEffectRowNamed = (name: string) => {
+    const rows = [...(container?.querySelectorAll('[data-palette-row^="effect:"]') ?? [])]
+    return rows.find((row) => row.textContent?.includes(name)) as HTMLElement | undefined
+  }
+
+  it('with the editor open, the palette menu offers the effect by name, and clicking it saves it without closing the editor', () => {
+    setShow()
+    act(() => { useShowStore.getState().addEffect({ ...chaseEffect(), inPalette: false }) })
+    act(() => { useShowStore.getState().startEditingLiveEffect('e-chase') })
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    expect(container?.querySelector('[data-testid="effect-editor"]')).not.toBeNull()
+    expect(paletteEffectRowNamed('Chase Dimmer')).toBeUndefined()
+    openPaletteBackgroundMenu()
+    const add = paletteMenuItem('Add Chase Dimmer to Preset Palette')
+    expect(add).toBeDefined()
+    act(() => { add!.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    expect(useShowStore.getState().effects[0].inPalette).toBe(true)
+    expect(paletteEffectRowNamed('Chase Dimmer')).toBeDefined()
+    // The editor stays open — the save does not close it.
+    expect(useShowStore.getState().editingEffectId).toBe('e-chase')
+    expect(container?.querySelector('[data-testid="effect-editor"]')).not.toBeNull()
+  })
+
+  it('with a tile previewing, the palette menu offers it by name, and clicking it creates the project effect in the palette', () => {
+    setShow()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    act(() => { templateTile('Beat Flash').click() })
+    expect(useShowStore.getState().previewEffect?.name).toBe('Beat Flash')
+    openPaletteBackgroundMenu()
+    const add = paletteMenuItem('Add Beat Flash to Preset Palette')
+    expect(add).toBeDefined()
+    act(() => { add!.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].name).toBe('Beat Flash')
+    expect(state.effects[0].fixtureIds).toEqual(['fx1'])
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(paletteEffectRowNamed('Beat Flash')).toBeDefined()
+    expect(state.previewEffect).toBeNull()
+    // The chooser stays open — the save does not close it.
+    expect(state.effectChooserAttribute).toBe('intensity')
+  })
+
+  it('with a saved template previewing, the palette menu saves the applied effect', () => {
+    setShow()
+    seedSavedTemplate()
+    act(() => { useShowStore.setState({ effectChooserAttribute: 'intensity' }) })
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    act(() => { savedTemplateTile('Chase Dimmer').click() })
+    expect(useShowStore.getState().previewEffect?.name).toBe('Chase Dimmer')
+    openPaletteBackgroundMenu()
+    const add = paletteMenuItem('Add Chase Dimmer to Preset Palette')
+    expect(add).toBeDefined()
+    act(() => { add!.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const state = useShowStore.getState()
+    expect(state.effects).toHaveLength(1)
+    expect(state.effects[0].name).toBe('Chase Dimmer')
+    expect(state.effects[0].inPalette).toBe(true)
+    expect(paletteEffectRowNamed('Chase Dimmer')).toBeDefined()
+  })
+
+  it('with nothing being designed, the palette menu offers no save item', () => {
+    setShow()
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    openPaletteBackgroundMenu()
+    expect(paletteSaveItems()).toHaveLength(0)
+  })
+
+  it('with the editor open on an effect already in the palette, the item does not appear', () => {
+    setShow()
+    act(() => { useShowStore.getState().addEffect({ ...chaseEffect(), inPalette: true }) })
+    act(() => { useShowStore.getState().startEditingLiveEffect('e-chase') })
+    renderInRoot(<><DesignTab /><GroupsPresetsPanel /></>)
+    expect(container?.querySelector('[data-testid="effect-editor"]')).not.toBeNull()
+    openPaletteBackgroundMenu()
+    expect(paletteSaveItems()).toHaveLength(0)
+  })
+})

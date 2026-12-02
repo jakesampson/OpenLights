@@ -71,6 +71,9 @@ export function GroupsPresetsPanel() {
     selectedFixtureIds,
     updateEffect,
     setEffectInPalette,
+    editingEffectId,
+    previewEffect,
+    requestPaletteEffectSave,
     startEditingLiveEffect,
     removeEffect,
     capturePresetFromLook,
@@ -266,6 +269,15 @@ export function GroupsPresetsPanel() {
     if (target.kind === 'sequence') return findRelatedCuesForSequence(show, target.id)
     return []
   }, [contextMenu, show])
+
+  // The effect being designed (Jake, 2 Dec 2026) — the editor's effect,
+  // or the tile currently previewing — for the palette background menu's
+  // "Add … to Preset Palette". An editor effect already in the palette
+  // has nothing to save, so the item only shows while there is something
+  // to save; a previewing tile is session-only, so it always counts.
+  const editingEffect = editingEffectId ? effects.find((e) => e.id === editingEffectId) : undefined
+  const designingEffectName = editingEffect?.name ?? previewEffect?.name ?? null
+  const designingEffectSaveable = Boolean(designingEffectName) && !(editingEffect && editingEffect.inPalette !== false)
 
   // --- membership helpers -------------------------------------------------
   const groupOfPreset = (presetId: string) => groups.find((g) => g.presetIds.includes(presetId))
@@ -1070,6 +1082,7 @@ export function GroupsPresetsPanel() {
       {contextMenu && <PaletteContextMenu
         x={contextMenu.x} y={contextMenu.y} target={contextMenu.target}
         targetEffectInPalette={contextMenu.target?.kind === 'effect' ? effects.find((e) => e.id === contextMenu.target?.id)?.inPalette !== false : undefined}
+        designingEffectName={designingEffectSaveable ? designingEffectName : null}
         contextMenuRef={contextMenuRef}
         hasSelection={selected.length > 0}
         relatedCues={relatedCues}
@@ -1122,6 +1135,7 @@ export function GroupsPresetsPanel() {
           else if (action === 'new-group-from-selection') newGroupFromSelection()
           else if (action === 'new-sequence') setComposer({ type: 'sequence' })
           else if (action === 'new-sequence-from-selection') newSequenceFromSelection()
+          else if (action === 'add-designing-effect-to-palette') requestPaletteEffectSave()
           else if (!target) return
           else if (action === 'show-properties') openProperties(target)
           else if (action === 'edit') editItem(target)
@@ -1158,6 +1172,7 @@ export function GroupsPresetsPanel() {
 type PaletteMenuAction =
   | 'show-properties' | 'apply' | 'edit' | 'add-overrides' | 'rename' | 'duplicate' | 'delete'
   | 'add-to-palette' | 'remove-from-palette'
+  | 'add-designing-effect-to-palette'
   | 'select-unused'
   | 'new-preset' | 'new-preset-snapshot' | 'new-group' | 'new-group-from-selection'
   | 'new-sequence' | 'new-sequence-from-selection'
@@ -1171,13 +1186,18 @@ type PaletteMenuAction =
 // Two LightKey items are NOT here: "External Control" — no such feature
 // exists in OpenLights — and group "Duplicate" — a preset can belong to
 // only one group, so a duplicated group could not share its members.
-function PaletteContextMenu({ x, y, target, targetEffectInPalette, contextMenuRef, hasSelection, relatedCues, onShowInCue, onClose, onAction }: {
+function PaletteContextMenu({ x, y, target, targetEffectInPalette, designingEffectName, contextMenuRef, hasSelection, relatedCues, onShowInCue, onClose, onAction }: {
   x: number; y: number; target: PaletteItem | null
   /** Whether the targeted effect is in the palette (Jake, 28 Nov 2026):
    *  only meaningful for effect targets — an effect not in the palette
    *  has no row to right-click, so this is always true in practice for
    *  a shown row; undefined is treated as in the palette. */
   targetEffectInPalette?: boolean
+  /** Name of the effect currently being designed (Jake, 2 Dec 2026) —
+   *  null when nothing is being designed, or when the designed effect
+   *  is already in the palette, so the save item only shows while
+   *  there is something to save. */
+  designingEffectName: string | null
   contextMenuRef: { current: HTMLDivElement | null }
   hasSelection: boolean
   relatedCues: { pageId: string; pageName: string; controlId: string; controlName: string }[]
@@ -1247,6 +1267,13 @@ function PaletteContextMenu({ x, y, target, targetEffectInPalette, contextMenuRe
         {item('delete', 'Delete')}
         <div className="my-1 border-t border-line" />
       </>}
+      {/* "Add … to Preset Palette" (Jake, 2 Dec 2026): the effect being
+          designed — editor open, or a tile previewing — saved from the
+          palette's own right-click, the same one-action save as the
+          chooser tile. Only on blank palette space, and only while
+          there is something to save. */}
+      {!target && designingEffectName && item('add-designing-effect-to-palette', `Add ${designingEffectName} to Preset Palette`)}
+      {!target && designingEffectName && <div className="my-1 border-t border-line" />}
       {/* "Select Unused Items" (Guide ch.9, p.144) — available on an item,
           a group, or blank palette space (whole palette as the scope). */}
       {item('select-unused', 'Select Unused Items')}

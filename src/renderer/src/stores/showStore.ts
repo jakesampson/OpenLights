@@ -656,6 +656,14 @@ interface ShowState {
   /** Start a chooser preview (effect + its template id), or stop it
    *  with null. */
   setPreviewEffect: (effect: EffectDef | null, templateId?: string | null) => void
+  /** The preset palette's right-click menu asked to save the effect
+   *  currently being designed (Jake, 2 Dec 2026) — a counter, not a
+   *  flag, so a repeat ask fires again. The save itself runs in
+   *  EffectEditor, where the tile-save paths (and their Replace/Overlay
+   *  conflict flow) already live; the palette menu only has to ask.
+   *  Session-only: never persisted. */
+  paletteEffectSaveRequest: number
+  requestPaletteEffectSave: () => void
   effectClipboard: EffectDef | null
   copyEffect: (id: string) => void
   pasteEffect: () => string | null
@@ -1601,6 +1609,8 @@ const actions: ShowState = {
   previewEffect: null,
   previewEffectTemplateId: null,
   setPreviewEffect: (effect, templateId = null) => set({ previewEffect: effect, previewEffectTemplateId: effect ? templateId : null }),
+  paletteEffectSaveRequest: 0,
+  requestPaletteEffectSave: () => set((state) => ({ paletteEffectSaveRequest: state.paletteEffectSaveRequest + 1 })),
   setEffectChooserAttribute: (attribute) => {
     // Opening the chooser is starting work elsewhere, so it exits the
     // editor first (Cancel semantics for a template session) — the
@@ -1789,6 +1799,7 @@ const actions: ShowState = {
       paletteReveal: null,
       previewEffect: null,
       previewEffectTemplateId: null,
+      paletteEffectSaveRequest: 0,
       automations: show?.automations ?? [],
       effects: show?.effects ?? [],
       effectClipboard: null,

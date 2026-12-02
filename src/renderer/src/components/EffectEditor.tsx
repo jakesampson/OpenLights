@@ -35,6 +35,7 @@ import {
   createEffectFromTemplate,
   defaultCurveComponents,
   defaultEffectDurationMs,
+  findLightKeyTemplate,
   type LightKeyTemplate
 } from '../lib/effectTemplates'
 import { getEffectTime } from '../lib/output'
@@ -270,6 +271,7 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
   const previewEffectTemplateId = useShowStore((s) => s.previewEffectTemplateId)
   const setPreviewEffect = useShowStore((s) => s.setPreviewEffect)
   const setEffectInPalette = useShowStore((s) => s.setEffectInPalette)
+  const paletteEffectSaveRequest = useShowStore((s) => s.paletteEffectSaveRequest)
   const [query, setQuery] = useState('')
   const [mode, setMode] = useState<'templates' | 'template-editor'>('templates')
   const [hoveredId, setHoveredId] = useState<string | null>(null)
@@ -448,6 +450,24 @@ export function EffectsChooser({ chooserLeftHost, chooserSearchHost }: { chooser
     }
     run()
   }
+
+  // The preset palette's right-click save (Jake, 2 Dec 2026): the
+  // palette menu only asks — the save itself runs here, through the same
+  // tile-save paths (and their Replace/Overlay conflict flow) as
+  // right-clicking the tile. A previewing tile is session-only, so
+  // saving it creates the project effect first, exactly like the tile
+  // save. The ref guard keeps a remount from saving twice for one ask:
+  // the request counter only ever moves forward.
+  const lastPaletteSaveRef = useRef(paletteEffectSaveRequest)
+  useEffect(() => {
+    if (paletteEffectSaveRequest <= lastPaletteSaveRef.current) return
+    lastPaletteSaveRef.current = paletteEffectSaveRequest
+    if (!previewEffectTemplateId) return
+    const builtin = findLightKeyTemplate(previewEffectTemplateId)
+    if (builtin) saveTileToPalette(builtin)
+    else saveProjectTemplateToPalette(previewEffectTemplateId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paletteEffectSaveRequest])
 
   const addProjectTemplate = (id: string) => {
     const template = projectTemplates.find((t) => t.id === id)
@@ -3209,6 +3229,19 @@ export function EffectEditor({ effectTabHost, effectToolsHost, movementChartHost
     window.addEventListener('pointerdown', close)
     return () => window.removeEventListener('pointerdown', close)
   }, [paletteMenu])
+
+  // The preset palette's right-click save (Jake, 2 Dec 2026): the
+  // editor's effect is already a project effect, so saving it is just
+  // marking it in the palette — the editor stays open. Same ref guard
+  // as the chooser's half of the request.
+  const paletteEffectSaveRequest = useShowStore((s) => s.paletteEffectSaveRequest)
+  const lastPaletteSaveRef = useRef(paletteEffectSaveRequest)
+  useEffect(() => {
+    if (paletteEffectSaveRequest <= lastPaletteSaveRef.current) return
+    lastPaletteSaveRef.current = paletteEffectSaveRequest
+    if (editingEffectId) setEffectInPalette(editingEffectId, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paletteEffectSaveRequest])
 
   useEffect(() => {
     setActiveCurveComponent(effect?.curveComponents?.[0]?.component ?? '')
