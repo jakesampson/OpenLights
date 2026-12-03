@@ -440,16 +440,18 @@ export function Stage3DPreview(props: Props) {
   useEffect(() => { houseRef.current?.(props.houseLevel) }, [props.houseLevel])
   useEffect(() => { syncRef.current?.() }, [props.fixtures, props.trusses, props.stageObjects, props.editable, props.selectedFixtureIds, props.selectedTrussIds, mode])
 
-  const modeButton = (value: 'translate' | 'rotate' | 'target', label: string) => (
-    <button type="button" aria-pressed={mode === value} onClick={() => setMode(value)} className={`rounded border px-2 py-1 text-xs font-semibold ${mode === value ? 'border-sky-400 bg-sky-500/30 text-white' : 'border-white/20 bg-black/60 text-white/80 hover:bg-black/80'}`}>{label}</button>
-  )
+  const modes = [['translate', 'Move'], ['rotate', 'Aim'], ['target', 'Aim at point']] as const
+  const modeIndex = modes.findIndex(([value]) => value === mode)
   return (
     <div ref={hostRef} className="absolute inset-0" data-testid="stage-3d-preview" title="Drag to orbit, scroll to zoom, right-drag to pan. In edit mode click a light or truss (Shift to add more), then drag an arrow to move it or a ring to aim a light. Aim at point points every selected light at a target you drag or click on the stage.">
       {props.editable && (
         <div className="absolute left-2 top-2 z-20 flex items-center gap-1" data-testid="gizmo-mode">
-          {modeButton('translate', 'Move')}
-          {modeButton('rotate', 'Aim')}
-          {modeButton('target', 'Aim at point')}
+          <div role="radiogroup" aria-label="Gizmo mode" className="relative grid grid-cols-3 rounded-full border border-white/20 bg-black/60 p-0.5">
+            <span aria-hidden className="absolute bottom-0.5 left-0.5 top-0.5 rounded-full bg-sky-500/70 transition-transform duration-150" style={{ width: 'calc((100% - 4px) / 3)', transform: `translateX(${modeIndex * 100}%)` }} />
+            {modes.map(([value, label]) => (
+              <button key={value} type="button" role="radio" aria-checked={mode === value} onClick={() => setMode(value)} className={`relative z-10 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold ${mode === value ? 'text-white' : 'text-white/70 hover:text-white'}`}>{label}</button>
+            ))}
+          </div>
           {mode !== 'translate' && props.selectedFixtureIds.length > 0 && (
             <button type="button" data-testid="reset-aim" onClick={() => props.onCommit({ fixtures: {}, trusses: {}, aims: Object.fromEntries(props.selectedFixtureIds.map((id) => [id, null])) })} className="rounded border border-white/20 bg-black/60 px-2 py-1 text-xs text-white/80 hover:bg-black/80">Reset aim</button>
           )}
