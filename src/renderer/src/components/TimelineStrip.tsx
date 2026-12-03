@@ -1050,7 +1050,7 @@ export function TimelineStrip() {
                   onPointerUp={endMarkerDrag}
                   onPointerCancel={endMarkerDrag}
                   className={`absolute z-10 ${editMode ? 'cursor-grab' : 'cursor-pointer'}`}
-                  style={{ left, width, top: 1 + row * 24, height: 24, marginLeft: isLength ? 0 : -6 }}
+                  style={{ left, width, top: 1 + row * 24, height: 24, marginLeft: 0 }}
                 >
                   {/* The flag / block is only a few pixels wide, so the
                       marker carries an invisible 12px hit strip down
@@ -1070,10 +1070,10 @@ export function TimelineStrip() {
                   {isLength ? null : (
                     <>
                       <span
-                        className={`absolute left-1/2 top-0 max-w-36 -translate-x-1/2 truncate whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
+                        className={`absolute left-0 top-0 max-w-36 truncate whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
                         style={{ backgroundColor: color, color: contrastingTextColor(color) }}
                       >{label}</span>
-                      <span className="absolute left-1/2 top-[18px] h-[6px] w-0.5 -translate-x-1/2" style={{ backgroundColor: color }} />
+                      <span className="absolute left-0 top-[18px] h-[6px] w-0.5" style={{ backgroundColor: color }} />
                     </>
                   )}
                   {/* Right-edge grab handle (Edit mode only): drag it
