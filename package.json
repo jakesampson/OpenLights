@@ -17,10 +17,12 @@
     "dist:win": "electron-vite build && electron-builder --win"
   },
   "dependencies": {
+    "@types/three": "^0.187.0",
     "electron-updater": "^6.3.9",
     "extract-zip": "^2.0.1",
     "grandi": "^2.0.2",
     "serialport": "^13.0.0",
+    "three": "^0.187.0",
     "zustand": "^4.5.5"
   },
   "devDependencies": {
