@@ -95,6 +95,26 @@ export function TimelineStrip() {
   const [selectedSongId, setSelectedSongId] = useState<string | null>(null)
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null)
   const [snap, setSnap] = useState(true)
+  // The length handle appears only after the pointer rests on a
+  // marker's left or right edge for a second.
+  const [handleMarkerId, setHandleMarkerId] = useState<string | null>(null)
+  const edgeTimer = useRef<number | null>(null)
+  const edgeZone = useRef<string | null>(null)
+  const trackEdgeHover = (event: React.PointerEvent<HTMLElement>, markerId: string) => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    const x = event.clientX - rect.left
+    const zone = x <= 6 ? 'left' : x >= rect.width - 6 && x <= rect.width + 6 ? 'right' : null
+    const key = zone ? `${markerId}:${zone}` : null
+    if (key === edgeZone.current) return
+    edgeZone.current = key
+    if (edgeTimer.current !== null) { window.clearTimeout(edgeTimer.current); edgeTimer.current = null }
+    if (key) edgeTimer.current = window.setTimeout(() => setHandleMarkerId(markerId), 1000)
+  }
+  const clearEdgeHover = () => {
+    edgeZone.current = null
+    if (edgeTimer.current !== null) { window.clearTimeout(edgeTimer.current); edgeTimer.current = null }
+    setHandleMarkerId(null)
+  }
   const [playing, setPlaying] = useState(false)
   const [playheadSec, setPlayheadSec] = useState(0)
   const [audioUrl, setAudioUrl] = useState('')
@@ -1046,10 +1066,11 @@ export function TimelineStrip() {
                   }}
                   onKeyDown={(event) => { if (event.key === 'Enter') selectMarker(marker) }}
                   onPointerDown={(event) => beginMarkerDrag(event, marker)}
-                  onPointerMove={moveMarkerDrag}
+                  onPointerMove={(event) => { moveMarkerDrag(event); trackEdgeHover(event, marker.id) }}
+                  onPointerLeave={clearEdgeHover}
                   onPointerUp={endMarkerDrag}
                   onPointerCancel={endMarkerDrag}
-                  className={`group absolute z-10 ${editMode ? 'cursor-grab' : 'cursor-pointer'}`}
+                  className={`absolute z-10 ${editMode ? 'cursor-grab' : 'cursor-pointer'}`}
                   style={{ left, width, top: 1 + row * 24, height: 24, marginLeft: 0 }}
                 >
                   {/* The flag / block is only a few pixels wide, so the
@@ -1066,21 +1087,21 @@ export function TimelineStrip() {
                       style={{ backgroundColor: color, color: contrastingTextColor(color) }}
                     >{label}</span>
                   ) : null}
-                  {isLength && <span className="absolute left-0 top-[18px] h-[6px] w-0.5" style={{ backgroundColor: color }} />}
+                  {isLength && <span className="absolute left-0 top-[18px] h-[6px] w-1 rounded-b" style={{ backgroundColor: color }} />}
                   {isLength ? null : (
                     <>
                       <span
                         className={`absolute left-0 top-0 max-w-36 truncate whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
                         style={{ backgroundColor: color, color: contrastingTextColor(color) }}
                       >{label}</span>
-                      <span className="absolute left-0 top-[18px] h-[6px] w-0.5" style={{ backgroundColor: color }} />
+                      <span className="absolute left-0 top-[18px] h-[6px] w-1 rounded-b" style={{ backgroundColor: color }} />
                     </>
                   )}
                   {/* Right-edge grab handle (Edit mode only): drag it
                       to set the length. A point marker needs one too,
                       so the length can be set at all — it sits just
                       past the flag, at the container's right edge. */}
-                  {editMode && (
+                  {editMode && handleMarkerId === marker.id && (
                     <span
                       aria-label={`Set length for marker ${label}`}
                       title="Drag to set a length"
@@ -1088,7 +1109,7 @@ export function TimelineStrip() {
                       onPointerMove={moveMarkerResize}
                       onPointerUp={endMarkerResize}
                       onPointerCancel={endMarkerResize}
-                      className={`absolute top-0 bottom-0 z-20 w-1.5 cursor-ew-resize rounded ${isLength ? '' : 'opacity-0 group-hover:opacity-100'}`}
+                      className={`absolute top-0 bottom-0 z-20 w-1.5 cursor-ew-resize rounded`}
                       style={{ right: -3, backgroundColor: color, border: '1px solid rgba(255,255,255,0.6)' }}
                     />
                   )}
