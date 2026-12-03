@@ -46,6 +46,9 @@ describe('blind output', () => {
     configureTimelineOutput({ 1: 255 }, 0)
     expect(getLastOutputChannels()[0]).toBe(255)
     configureTimelineOutput({}, 100)
+    clock = 50
+    frames.shift()!(clock)
+    expect(getLastOutputChannels()[0]).toBeGreaterThanOrEqual(200)
     clock = 100
     while (frames.length) frames.shift()!(clock)
     expect(getLastOutputChannels()[0]).toBe(200)
