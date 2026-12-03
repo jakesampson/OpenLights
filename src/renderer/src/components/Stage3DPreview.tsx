@@ -25,17 +25,17 @@ function box(w: number, h: number, d: number, color: number, x: number, y: numbe
 }
 
 function buildVenue(scene: THREE.Scene) {
-  scene.add(box(STAGE_WIDTH + 12, 0.2, 60, 0x14141a, 0, -0.1, 18)) // hall floor
-  scene.add(box(STAGE_WIDTH, DECK_HEIGHT, STAGE_DEPTH, 0x2a2420, 0, DECK_HEIGHT / 2 - DECK_HEIGHT, -STAGE_DEPTH / 2 + 1)) // stage deck
-  scene.add(box(STAGE_WIDTH, 14, 0.3, 0x0b0b10, 0, 7, -STAGE_DEPTH + 1)) // back wall
-  scene.add(box(0.3, 14, STAGE_DEPTH, 0x0b0b10, -STAGE_WIDTH / 2, 7, -STAGE_DEPTH / 2 + 1)) // wings
-  scene.add(box(0.3, 14, STAGE_DEPTH, 0x0b0b10, STAGE_WIDTH / 2, 7, -STAGE_DEPTH / 2 + 1))
+  scene.add(box(STAGE_WIDTH + 12, 0.2, 60, 0x3a3a48, 0, -0.1, 18)) // hall floor
+  scene.add(box(STAGE_WIDTH, DECK_HEIGHT, STAGE_DEPTH, 0x6a5a4c, 0, DECK_HEIGHT / 2 - DECK_HEIGHT, -STAGE_DEPTH / 2 + 1)) // stage deck
+  scene.add(box(STAGE_WIDTH, 14, 0.3, 0x2a2a38, 0, 7, -STAGE_DEPTH + 1)) // back wall
+  scene.add(box(0.3, 14, STAGE_DEPTH, 0x2a2a38, -STAGE_WIDTH / 2, 7, -STAGE_DEPTH / 2 + 1)) // wings
+  scene.add(box(0.3, 14, STAGE_DEPTH, 0x2a2a38, STAGE_WIDTH / 2, 7, -STAGE_DEPTH / 2 + 1))
   // Audience: rows of seats with a head on each, centred on the stage.
   const seatGeo = new THREE.BoxGeometry(0.8, 0.9, 0.8)
   const headGeo = new THREE.SphereGeometry(0.22, 10, 8)
   const rows = 8, perRow = 18
-  const seats = new THREE.InstancedMesh(seatGeo, new THREE.MeshStandardMaterial({ color: 0x3a1f2e, roughness: 0.95 }), rows * perRow)
-  const heads = new THREE.InstancedMesh(headGeo, new THREE.MeshStandardMaterial({ color: 0x6b5a50, roughness: 0.8 }), rows * perRow)
+  const seats = new THREE.InstancedMesh(seatGeo, new THREE.MeshStandardMaterial({ color: 0x8a3a5a, roughness: 0.95 }), rows * perRow)
+  const heads = new THREE.InstancedMesh(headGeo, new THREE.MeshStandardMaterial({ color: 0xc09a82, roughness: 0.8 }), rows * perRow)
   const m = new THREE.Matrix4()
   let i = 0
   for (let r = 0; r < rows; r++) {
@@ -51,14 +51,17 @@ function buildVenue(scene: THREE.Scene) {
     }
   }
   scene.add(seats, heads)
-  scene.add(new THREE.AmbientLight(0x404058, 0.8))
+  scene.add(new THREE.AmbientLight(0x8890b0, 1.6), new THREE.HemisphereLight(0xaab4ff, 0x443322, 1.2))
+  const key = new THREE.DirectionalLight(0xffffff, 1.4)
+  key.position.set(6, 14, 22)
+  scene.add(key)
 }
 
 function buildStageSet(group: THREE.Group, trusses: PreviewTruss[], objects: StageObject[]) {
   for (const t of trusses) {
     const c = canvasToWorld(t.x, t.y)
     const w = t.width * WORLD_PER_X
-    const mesh = box(t.shape === 'straight' ? w : Math.max(w, 0.3), 0.25, 0.25, 0x8a8f99, c.x, c.y, 0)
+    const mesh = box(t.shape === 'straight' ? w : Math.max(w, 0.3), 0.25, 0.25, 0xd0d4de, c.x, c.y, 0)
     mesh.rotation.z = -(t.rotation * Math.PI) / 180
     group.add(mesh)
   }
@@ -86,8 +89,8 @@ export function Stage3DPreview({ fixtures, trusses, stageObjects }: Props) {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     host.appendChild(renderer.domElement)
     const scene = new THREE.Scene()
-    scene.background = new THREE.Color(0x050507)
-    scene.fog = new THREE.Fog(0x050507, 25, 70)
+    scene.background = new THREE.Color(0x14141c)
+    scene.fog = new THREE.Fog(0x14141c, 40, 110)
     const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 200)
     camera.position.set(0, 3.2, 20)
     const controls = new OrbitControls(camera, renderer.domElement)
@@ -121,7 +124,7 @@ export function Stage3DPreview({ fixtures, trusses, stageObjects }: Props) {
           let entry = meshes.get(f.key)
           if (!entry) {
             const mesh = new THREE.Mesh(coneGeo, new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }))
-            const body = box(0.5, 0.5, 0.5, 0x1d1d22, 0, 0, 0)
+            const body = box(0.5, 0.5, 0.5, 0x555560, 0, 0, 0)
             beams.add(mesh, body)
             entry = { mesh, body }
             meshes.set(f.key, entry)
