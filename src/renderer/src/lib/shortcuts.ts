@@ -54,7 +54,7 @@ export const SHORTCUTS: ShortcutBinding[] = [
   { key: 'Ctrl+Shift+Alt+F', label: 'Fixture Options…', command: 'fixtureOptions', code: 'f', ctrl: true, shift: true, alt: true },
   { key: 'F11', label: 'Full screen', command: 'fullscreen', code: 'f11' },
   { key: 'B', label: 'Blackout', command: 'blackout', code: 'b' },
-  { key: 'Space', label: 'Go / play automation', command: 'go', code: ' ' },
+  { key: 'Space', label: 'Play / pause automation or timeline', command: 'go', code: ' ' },
   { key: 'N', label: 'Next cue', command: 'next', code: 'n' },
   { key: 'Right', label: 'Next cue', command: 'next', code: 'arrowright' },
   { key: 'P', label: 'Previous cue', command: 'previous', code: 'p' },
