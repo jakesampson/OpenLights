@@ -162,6 +162,26 @@ export function snapTrussEndpoints(truss: PreviewTruss, others: PreviewTruss[], 
 /** Snap to the nearest truss segment within the supplied radius — a
  *  straight / U truss segment, or the sampled arc of a curved /
  *  circular truss. */
+/** Shortest canvas distance from a point to the truss's drawn line. */
+export function distanceToTruss(point: PreviewPoint, truss: PreviewTruss): number {
+  const angle = truss.rotation * Math.PI / 180, cos = Math.cos(angle), sin = Math.sin(angle)
+  const dx = point.x - truss.x, dy = point.y - truss.y
+  const local = { x: dx * cos + dy * sin, y: -dx * sin + dy * cos }
+  const w = truss.width / 2, h = truss.height / 2
+  const segments: [PreviewPoint, PreviewPoint][] = truss.shape === 'u'
+    ? [[{ x: -w, y: h }, { x: -w, y: -h }], [{ x: -w, y: -h }, { x: w, y: -h }], [{ x: w, y: -h }, { x: w, y: h }]]
+    : truss.shape === 'curved' || truss.shape === 'circular'
+      ? (() => { const samples = trussArcSamples(truss); return samples.slice(0, -1).map((p, i) => [p, samples[i + 1]] as [PreviewPoint, PreviewPoint]) })()
+      : [[{ x: -w, y: 0 }, { x: w, y: 0 }]]
+  let best = Infinity
+  for (const [a, b] of segments) {
+    const vx = b.x - a.x, vy = b.y - a.y, lengthSquared = vx * vx + vy * vy
+    const t = lengthSquared ? Math.max(0, Math.min(1, ((local.x - a.x) * vx + (local.y - a.y) * vy) / lengthSquared)) : 0
+    best = Math.min(best, Math.hypot(local.x - (a.x + t * vx), local.y - (a.y + t * vy)))
+  }
+  return best
+}
+
 export function snapFixtureToTruss(point: PreviewPoint, trusses: PreviewTruss[], radius = 14): PreviewPoint {
   let best = point, bestDistance = radius
   for (const truss of trusses) {

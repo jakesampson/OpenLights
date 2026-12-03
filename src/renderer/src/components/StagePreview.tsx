@@ -730,11 +730,16 @@ export function StagePreview({ designMode = true }: { designMode?: boolean }) {
         editable={editing && !locked}
         houseLevel={houseLevel}
         selectedFixtureIds={selectedFixtureIds}
-        selectedTrussId={selectedPreviewTrussId}
-        onSelectFixtures={selectFixtures}
-        onSelectTruss={setSelectedPreviewTrussId}
-        onMoveFixtures={setFixtureInstancePositions}
-        onMoveTruss={(id, pos) => setPreviewTrusses(trusses.map((t) => t.id === id ? { ...t, x: pos.x, y: pos.y, z: pos.z } : t))}
+        selectedTrussIds={[...new Set([...selectedLayoutTrussIds, ...(selectedPreviewTrussId ? [selectedPreviewTrussId] : [])])]}
+        onSelect={({ fixtureIds, trussIds }) => { selectFixtures(fixtureIds); setSelectedLayoutTrussIds(trussIds); setSelectedPreviewTrussId(trussIds[0] ?? null); setSelectedStageObjectId(null) }}
+        onCommit={({ fixtures: moved, trusses: movedTrusses, aims }) => {
+          const state = useShowStore.getState()
+          state.beginHistoryGroup()
+          if (Object.keys(moved).length) state.setFixtureInstancePositions(moved)
+          if (Object.keys(movedTrusses).length) state.setPreviewTrusses(trusses.map((t) => movedTrusses[t.id] ? { ...t, x: movedTrusses[t.id].x, y: movedTrusses[t.id].y, z: movedTrusses[t.id].z } : t))
+          for (const [id, aim] of Object.entries(aims)) state.updateFixture(id, { aim3d: aim ?? undefined })
+          state.endHistoryGroup()
+        }}
       />}
       <button type="button" aria-pressed={view3d} data-testid="toggle-3d-preview" onClick={() => setView3d(!view3d)} className="absolute bottom-2 right-2 z-20 rounded border border-white/20 bg-black/60 px-2 py-1 text-xs font-semibold text-white hover:bg-black/80">{view3d ? '2D' : '3D'}</button>
       <svg

@@ -81,6 +81,8 @@ export interface FixtureDef {
    *  colour control; beamAngle is the beam width in degrees (empty =
    *  the default cone). None of these change transmitted DMX. */
   previewBeam?: { direction: number | 'auto'; color?: string; beamAngle?: number }
+  /** Resting beam direction in the 3D Preview (unit vector; x across the stage, y up, z towards the audience). Absent = derived from the 2D Beam Direction. Pan/tilt then swing the beam from it. Preview only — never changes DMX. */
+  aim3d?: { x: number; y: number; z: number }
   rotation?: number
 }
 
