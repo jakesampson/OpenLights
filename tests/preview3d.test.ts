@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { beamCone, beamDirection3D, canvasToWorld } from '../src/renderer/src/lib/preview3d'
+import { beamCone, beamDirection3D, canvasToWorld, worldToCanvas } from '../src/renderer/src/lib/preview3d'
 
 describe('3D preview mapping', () => {
   it('centres the canvas and lifts truss fixtures above the deck', () => {
@@ -17,5 +17,11 @@ describe('3D preview mapping', () => {
   it('scales the cone with the dimmer and beam angle', () => {
     expect(beamCone(0, 21).length).toBe(0)
     expect(beamCone(255, 40).radius).toBeGreaterThan(beamCone(255, 20).radius)
+  })
+  it('round-trips canvas positions through world space, keeping depth', () => {
+    const w = canvasToWorld(250, 120, 3.5)
+    expect(worldToCanvas(w.x, w.y, w.z)).toEqual({ x: 250, y: 120, z: 3.5 })
+    expect(worldToCanvas(0, 5, 0)).not.toHaveProperty('z')
+    expect(worldToCanvas(1000, -5, 500)).toEqual({ x: 800, y: 340, z: 40 })
   })
 })

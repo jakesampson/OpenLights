@@ -24,6 +24,7 @@ import { layoutOverrideLabels, overridePropertyGroups } from '../lib/overrideLab
 import { resolveFixtureClickSelection } from '../lib/fixtureGroups'
 import { demoArcPositions, instanceKey, instancePositions } from '../lib/previewLayout'
 import { Stage3DPreview } from './Stage3DPreview'
+import { usePreview3DStore } from '../stores/preview3dStore'
 import type { FanDef, FixtureDef, PreviewTruss } from '@shared/types'
 
 interface Pos { x: number; y: number }
@@ -703,7 +704,9 @@ export function StagePreview({ designMode = true }: { designMode?: boolean }) {
     return () => window.removeEventListener('openlights-preview-align', handler)
   }, [align])
 
-  const [view3d, setView3d] = useState(false)
+  const view3d = usePreview3DStore((state) => state.view3d)
+  const setView3d = usePreview3DStore((state) => state.setView3d)
+  const houseLevel = usePreview3DStore((state) => state.houseLevel)
 
   return (
     <div
@@ -720,8 +723,20 @@ export function StagePreview({ designMode = true }: { designMode?: boolean }) {
       {fanDraft && <FanningHud draft={fanDraft} fixtures={fixtures} fans={savedFans} selectedCount={selectedFixtureIds.length} onCommit={commitFan} onEditFan={(fan) => setFanDraft(structuredClone(fan))} onNewFan={openFanHud} onDeleteFan={deleteFanFromHud} onClose={() => { setFanDraft(null); pendingAlsoFan.current = null }} />}
       {calibrationFixtureIds && <CalibrationDialog fixtureIds={calibrationFixtureIds} onClose={() => setCalibrationFixtureIds(null)} />}
       {customOrderEditing && <CustomOrderBar />}
-      {view3d && <Stage3DPreview fixtures={fixtureViews} trusses={trusses} stageObjects={show?.stageObjects ?? []} />}
-      <button type="button" aria-pressed={view3d} data-testid="toggle-3d-preview" onClick={() => setView3d((v) => !v)} className="absolute bottom-2 right-2 z-20 rounded border border-white/20 bg-black/60 px-2 py-1 text-xs font-semibold text-white hover:bg-black/80">{view3d ? '2D' : '3D'}</button>
+      {view3d && <Stage3DPreview
+        fixtures={fixtureViews}
+        trusses={trusses}
+        stageObjects={show?.stageObjects ?? []}
+        editable={editing && !locked}
+        houseLevel={houseLevel}
+        selectedFixtureIds={selectedFixtureIds}
+        selectedTrussId={selectedPreviewTrussId}
+        onSelectFixtures={selectFixtures}
+        onSelectTruss={setSelectedPreviewTrussId}
+        onMoveFixtures={setFixtureInstancePositions}
+        onMoveTruss={(id, pos) => setPreviewTrusses(trusses.map((t) => t.id === id ? { ...t, x: pos.x, y: pos.y, z: pos.z } : t))}
+      />}
+      <button type="button" aria-pressed={view3d} data-testid="toggle-3d-preview" onClick={() => setView3d(!view3d)} className="absolute bottom-2 right-2 z-20 rounded border border-white/20 bg-black/60 px-2 py-1 text-xs font-semibold text-white hover:bg-black/80">{view3d ? '2D' : '3D'}</button>
       <svg
         ref={svgRef}
         className="stage-preview h-full w-full select-none"

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useShowStore } from '../stores/showStore'
+import { usePreview3DStore } from '../stores/preview3dStore'
 import { StageObjectTools } from './StageObjects'
 import { BeamColorDialog } from './BeamColorDialog'
 import { FixtureOptionsDialog } from './FixtureOptionsDialog'
@@ -30,6 +31,9 @@ export function PreviewEditPanel() {
   const selectedTruss = trusses.find((item) => item.id === selectedPreviewTrussId)
   const selectedStageObjectId = useShowStore((s) => s.selectedStageObjectId)
   const setSelectedStageObjectId = useShowStore((s) => s.setSelectedStageObjectId)
+  const view3d = usePreview3DStore((state) => state.view3d)
+  const houseLevel = usePreview3DStore((state) => state.houseLevel)
+  const setHouseLevel = usePreview3DStore((state) => state.setHouseLevel)
   const [beamColorOpen, setBeamColorOpen] = useState(false)
   const [fixtureOptionsOpen, setFixtureOptionsOpen] = useState(false)
 
@@ -90,6 +94,10 @@ export function PreviewEditPanel() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
+      {view3d && <section className="rounded border border-line bg-panel p-2 text-xs" data-testid="house-lights">
+        <label className="flex items-center justify-between gap-2"><strong>House lights</strong><span className="text-dim">{Math.round(houseLevel * 100)}%</span></label>
+        <input type="range" min={0} max={100} value={Math.round(houseLevel * 100)} onChange={(event) => setHouseLevel(Number(event.target.value) / 100)} aria-label="House lights" className="mt-2 w-full" />
+      </section>}
       <StageObjectTools editing={editing} selectedId={selectedStageObjectId} select={setSelectedStageObjectId} />
 
       {selectedTruss && <section className="rounded border border-line bg-panel p-2 text-xs">

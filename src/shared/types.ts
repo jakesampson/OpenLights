@@ -65,12 +65,13 @@ export interface FixtureDef {
   channelStart: number // 1-based DMX channel
   channels: number
   group?: string
-  previewPosition?: { x: number; y: number }
+  /** z = depth towards the audience (metres in the 3D Preview; absent = 0, the truss line). */
+  previewPosition?: { x: number; y: number; z?: number }
   /** Per-instance Preview positions, index i = instance i of a Count
    * fixture; instance 0 falls back to previewPosition when absent. A
    * fixture patched before per-instance positions existed has neither
    * and falls back to the legacy fan-out (see previewLayout). */
-  previewPositions?: { x: number; y: number }[]
+  previewPositions?: { x: number; y: number; z?: number }[]
   inStorage?: boolean
   iconSize?: number
   namePosition?: 'above' | 'below' | 'hidden'
@@ -550,6 +551,8 @@ export interface PreviewTruss {
   shape: 'u' | 'straight' | 'curved' | 'circular'
   x: number
   y: number
+  /** Depth towards the audience in the 3D Preview (metres; absent = 0). */
+  z?: number
   width: number
   height: number
   rotation: number
@@ -770,6 +773,7 @@ export interface StageObject {
   name: string
   x: number
   y: number
+  z?: number
   width: number
   height: number
   rotation: number

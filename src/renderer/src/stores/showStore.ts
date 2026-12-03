@@ -583,7 +583,7 @@ interface ShowState {
   setFixturePosition: (id: string, position: { x: number; y: number }) => void
   setFixturePositions: (positions: Record<string, { x: number; y: number }>) => void
   /** Move individual Count instances, keyed `${fixtureId}:${instance}` (see previewLayout.instanceKey). */
-  setFixtureInstancePositions: (positions: Record<string, { x: number; y: number }>) => void
+  setFixtureInstancePositions: (positions: Record<string, { x: number; y: number; z?: number }>) => void
   /** Fixtures patched since the Preview last saw them — the appear
    * animation marker. Session-only: set by addProfileFixtures, cleared
    * by the Preview after the animation plays; never persisted. */
@@ -3614,7 +3614,8 @@ const actions: ShowState = {
         const p = positions[`${fixture.id}:${i}`]
         if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return pos
         changed = true
-        return { x: Math.max(0, Math.min(800, p.x)), y: Math.max(0, Math.min(340, p.y)) }
+        const z = Number.isFinite(p.z) ? p.z : pos?.z
+        return { x: Math.max(0, Math.min(800, p.x)), y: Math.max(0, Math.min(340, p.y)), ...(z ? { z } : {}) }
       })
       if (!changed) return fixture
       // previewPositions stays a dense array: gaps (only possible on a

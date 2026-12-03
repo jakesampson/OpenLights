@@ -1,6 +1,6 @@
 import type { FixtureDef } from '@shared/types'
 
-export interface Pos { x: number; y: number }
+export interface Pos { x: number; y: number; z?: number }
 
 /** Preview world size (StagePreview's viewBox is 800×340). */
 export const PREVIEW_WIDTH = 800

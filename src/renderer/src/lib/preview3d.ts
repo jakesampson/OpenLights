@@ -7,8 +7,20 @@ export const WORLD_PER_Y = 0.035
 export const DECK_Y = 300
 export const STAGE_DEPTH = 12
 
-export function canvasToWorld(x: number, y: number): { x: number; y: number; z: number } {
-  return { x: (x - 400) * WORLD_PER_X, y: Math.max(0, DECK_Y - y) * WORLD_PER_Y, z: 0 }
+export function canvasToWorld(x: number, y: number, z = 0): { x: number; y: number; z: number } {
+  return { x: (x - 400) * WORLD_PER_X, y: Math.max(0, DECK_Y - y) * WORLD_PER_Y, z }
+}
+
+export const MIN_Z = -STAGE_DEPTH + 1
+export const MAX_Z = 40
+
+/** Inverse of canvasToWorld, clamped to the canvas (800×340) and the
+ *  stage-to-audience depth range. z is rounded to 2 decimals, 0 omitted. */
+export function worldToCanvas(x: number, y: number, z: number): { x: number; y: number; z?: number } {
+  const cx = Math.max(0, Math.min(800, Math.round(x / WORLD_PER_X + 400)))
+  const cy = Math.max(0, Math.min(340, Math.round(DECK_Y - y / WORLD_PER_Y)))
+  const cz = Math.round(Math.max(MIN_Z, Math.min(MAX_Z, z)) * 100) / 100
+  return cz ? { x: cx, y: cy, z: cz } : { x: cx, y: cy }
 }
 
 /** Turn the 2D beam (clockwise-from-down angle, foreshortening factor) into
