@@ -787,6 +787,20 @@ export function TimelineStrip() {
     useShowStore.getState().setInspectorMarker(null)
   }
 
+  // The app's global Space (Go) lands here while the strip is open, even
+  // when focus is elsewhere (e.g. on the header Blind button): Space
+  // plays / pauses the song instead of firing the cuelist's next cue.
+  useEffect(() => {
+    const onGo = (event: Event) => {
+      event.preventDefault()
+      if (!songId || !audioUrl || audioMissing) return
+      if (playingRef.current) pauseSong()
+      else playSong(songId)
+    }
+    window.addEventListener('openlights-timeline-go', onGo)
+    return () => window.removeEventListener('openlights-timeline-go', onGo)
+  })
+
   const handleStripKeyDown = (event: React.KeyboardEvent) => {
     const target = event.target as HTMLElement | null
     if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return
