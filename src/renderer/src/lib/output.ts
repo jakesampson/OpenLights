@@ -81,6 +81,9 @@ let highlight: { active: boolean; fixtureIds: Set<string> } = { active: false, f
 let calibration: Record<number, number> = {}
 let ambience: Record<number, number> = {}
 let lastOutput: Record<number, number> = {}
+/** What the Preview draws: the sent frame, except under Blind, where it
+ *  shows the edited look while DMX keeps the held frame. */
+let lastPreview: Record<number, number> = {}
 /**
  * The frame the rig was showing just before the most recent effect
  * stopped, kept for the rest of the current commit only (Jake, 28 Nov
@@ -103,7 +106,7 @@ let outputFrameId = 0
 export function getOutputFrameId(): number { return outputFrameId }
 export function getLastOutputChannels(): number[] {
   const frame = new Array(512).fill(0)
-  for (const [key, value] of Object.entries(lastOutput)) frame[Number(key) - 1] = value
+  for (const [key, value] of Object.entries(lastPreview)) frame[Number(key) - 1] = value
   return frame
 }
 let freeze = false
@@ -244,9 +247,10 @@ export function getDisplayLevels(): Record<string, number> {
   return { ...displayLevels }
 }
 
-function push(patch: Record<number, number>) {
+function push(patch: Record<number, number>, preview: Record<number, number> = patch) {
   if (new URLSearchParams(window.location?.search ?? '').has('liveWindow')) return
   lastOutput = { ...patch }
+  lastPreview = { ...preview }
   outputFrameId++
   window.electronAPI?.setChannels?.(patch)
 }
@@ -284,14 +288,14 @@ function fixtureForChannel(channel: number, fixtures: FixtureDef[]): FixtureDef 
  * base look (cuePatch/defaultsPatch apply the effective intensity),
  * so the base level is their level.
  */
-function updateDisplayLevels(output: Record<number, number>, sequence: Record<number, number>, effects: Record<number, number>, thawProgress: number | null, timelinePatch: Record<number, number> = {}) {
+function updateDisplayLevels(output: Record<number, number>, sequence: Record<number, number>, effects: Record<number, number>, thawProgress: number | null, timelinePatch: Record<number, number> = {}, ignoreHold = false) {
   if (runtime.blackout) {
     for (const fixture of runtime.fixtures) displayLevels[fixture.id] = 0
     return
   }
   // Blind / freeze hold the transmitted frame: the light the rig is
   // showing is frozen, so the display dimmer freezes with it.
-  if (blind || freeze) return
+  if ((blind || freeze) && !ignoreHold) return
   const effectiveBase = thawProgress === null ? baseLevels : lerpLevels(thawFromLevels, baseLevels, thawProgress)
   const fixtures = runtime.fixtures
   const touched = new Set<string>()
@@ -356,9 +360,9 @@ export function interpolateOutputFrame(from: Record<number, number>, to: Record<
  *  the rig returns to when the layer clears (Jake, 2 Dec 2026 —
  *  Timeline v3). Extracted from flush() so the timeline fade's
  *  tick can build it too. */
-function composeBaseOutput(seqPatch: Record<number, number>, effPatch: Record<number, number>): Record<number, number> {
+function composeBaseOutput(seqPatch: Record<number, number>, effPatch: Record<number, number>, held = true): Record<number, number> {
   const suppressed = runtime.blackout || presetSuppressed
-  return composeOutput({ defaults: computeCueChannels(runtime.fixtures, { id: 'defaults', name: 'Defaults', fadeMs: 0, fixtureValues: {} }, runtime.master, true), base, sequences: seqPatch, effects: effPatch, live: suppressed ? {} : live, presets: suppressed ? {} : presets, overrides: suppressed ? {} : overrides, locate: suppressed ? {} : locate, blackout: runtime.blackout, blind, freeze, heldFrame: blindFrame ?? freezeFrame ?? undefined, disabledChannels: runtime.fixtures.filter((f) => f.disabled).flatMap((f) => Array.from({ length: f.channels }, (_, i) => f.channelStart + i)), previousChannels: [...previousPresetChannels] })
+  return composeOutput({ defaults: computeCueChannels(runtime.fixtures, { id: 'defaults', name: 'Defaults', fadeMs: 0, fixtureValues: {} }, runtime.master, true), base, sequences: seqPatch, effects: effPatch, live: suppressed ? {} : live, presets: suppressed ? {} : presets, overrides: suppressed ? {} : overrides, locate: suppressed ? {} : locate, blackout: runtime.blackout, blind: held && blind, freeze: held && freeze, heldFrame: held ? blindFrame ?? freezeFrame ?? undefined : undefined, disabledChannels: runtime.fixtures.filter((f) => f.disabled).flatMap((f) => Array.from({ length: f.channels }, (_, i) => f.channelStart + i)), previousChannels: [...previousPresetChannels] })
 }
 
 function flush(now = performance.now()) {
@@ -383,34 +387,42 @@ function flush(now = performance.now()) {
   // Beam-direction calibration (Piece 4, Guide p.60): limits hold on
   // output and a reversed yoke mirrors pan. Applied to the composed
   // output so every source (cues, live, effects) is clamped the same way.
-  output = applyCalibrationOutput(output, runtime.fixtures)
-  // Dimmer limits (Guide p.62): remap the sent dimmer into
-  // [minDimmer, maxDimmer] at the output. Skipped under blackout, blind
-  // and freeze — blackout must stay zero, and blind/freeze hold frames
-  // were already limited when they were captured, so remapping them
-  // again would double-apply the limit.
-  if (!runtime.blackout && !blind && !freeze) output = applyDimmerLimits(output, runtime.fixtures)
-  // Highlight Mode is a view of the rig, not a held frame: it applies to
-  // the composed output, but never overrides blackout, blind or freeze.
-  if (highlight.active && !runtime.blackout && !blind && !freeze) output = applyHighlight(output, runtime.fixtures, highlight.fixtureIds)
-  // Calibration live output (Piece 4): while the Beam Direction dialog
-  // is open the calibrating fixtures move to the step's position,
-  // overriding the composed look — like Highlight, never under blackout,
-  // blind or freeze, and applied last so it wins for its channels.
-  if (Object.keys(calibration).length && !runtime.blackout && !blind && !freeze) output = { ...output, ...calibration }
-  // Timeline layer (Jake, 2 Dec 2026 — Timeline v3): markers layer on
-  // top of the running look — applied here, before Ambience, so
-  // Ambience stays last as the manual live override. Never under
-  // blackout, blind or freeze, and blackout cues suppress it like
-  // the live / preset layers (presetSuppressed).
-  if (Object.keys(timeline).length && !runtime.blackout && !presetSuppressed && !blind && !freeze) output = { ...output, ...timeline }
-  // NDI Ambience (Jake, 23 Nov 2026): when active, the sampled screen-edge
-  // colours take over the fixtures they map to — applied last, like
-  // calibration, so ambience wins for its channels, but never under
-  // blackout, blind or freeze. Turning it off re-sends the unmodified look.
-  if (Object.keys(ambience).length && !runtime.blackout && !blind && !freeze) output = { ...output, ...ambience }
-  updateDisplayLevels(output, seqPatch, effPatch, thawProgress, timeline)
-  push(output)
+  const finish = (output: Record<number, number>, held: boolean): Record<number, number> => {
+    output = applyCalibrationOutput(output, runtime.fixtures)
+    // Dimmer limits (Guide p.62): remap the sent dimmer into
+    // [minDimmer, maxDimmer] at the output. Skipped under blackout, blind
+    // and freeze — blackout must stay zero, and blind/freeze hold frames
+    // were already limited when they were captured, so remapping them
+    // again would double-apply the limit.
+    if (!runtime.blackout && !held) output = applyDimmerLimits(output, runtime.fixtures)
+    // Highlight Mode is a view of the rig, not a held frame: it applies to
+    // the composed output, but never overrides blackout, blind or freeze.
+    if (highlight.active && !runtime.blackout && !held) output = applyHighlight(output, runtime.fixtures, highlight.fixtureIds)
+    // Calibration live output (Piece 4): while the Beam Direction dialog
+    // is open the calibrating fixtures move to the step's position,
+    // overriding the composed look — like Highlight, never under blackout,
+    // blind or freeze, and applied last so it wins for its channels.
+    if (Object.keys(calibration).length && !runtime.blackout && !held) output = { ...output, ...calibration }
+    // Timeline layer (Jake, 2 Dec 2026 — Timeline v3): markers layer on
+    // top of the running look — applied here, before Ambience, so
+    // Ambience stays last as the manual live override. Never under
+    // blackout, blind or freeze, and blackout cues suppress it like
+    // the live / preset layers (presetSuppressed).
+    if (Object.keys(timeline).length && !runtime.blackout && !presetSuppressed && !held) output = { ...output, ...timeline }
+    // NDI Ambience (Jake, 23 Nov 2026): when active, the sampled screen-edge
+    // colours take over the fixtures they map to — applied last, like
+    // calibration, so ambience wins for its channels, but never under
+    // blackout, blind or freeze. Turning it off re-sends the unmodified look.
+    if (Object.keys(ambience).length && !runtime.blackout && !held) output = { ...output, ...ambience }
+    return output
+  }
+  const held = blind || freeze
+  const sent = finish(output, held)
+  // Blind holds only the rig: the Preview keeps following the edits.
+  const previewLive = blind && !runtime.blackout
+  const preview = previewLive ? finish(composeBaseOutput(seqPatch, effPatch, false), false) : sent
+  updateDisplayLevels(previewLive ? preview : sent, seqPatch, effPatch, thawProgress, timeline, previewLive)
+  push(sent, preview)
 }
 
 /** Hold physical output while edits continue to update the internal look. Exiting commits the edited look. */
