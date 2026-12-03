@@ -14,7 +14,7 @@ import type { TimelineMarkerDef, TimelineRef, TimelineSongDef } from './types'
  *  zooms the waveform in/out, centred on the cursor. Session-only,
  *  starting at fit-to-width (1). */
 export const TIMELINE_ZOOM_MIN = 1
-export const TIMELINE_ZOOM_MAX = 8
+export const TIMELINE_ZOOM_MAX = 30
 export const TIMELINE_ZOOM_STEP = 1.25
 
 export function clampTimelineZoom(zoom: number): number {
