@@ -484,6 +484,18 @@ export default function App() {
     () => activeOwnedEffects(effects, { presets: activePresetIds, sequences: activeSequenceIds, cues: activeLiveValues, liveEffects: [...activeLiveEffectIds(show?.livePages, activeLiveValues), ...activeCueEffectIds(show?.livePages, activeLiveValues), ...(resolveActiveCue({ show, cueLists, activeCueRef })?.effectIds ?? []), ...timelineResolved.effectIds] }),
     [effects, activePresetIds, activeSequenceIds, activeLiveValues, show?.livePages, show, cueLists, activeCueRef, timelineResolved]
   )
+  // The colour source for running effects: the base look with the
+  // timeline layer on top (Jake, 3 Dec 2026). A timeline marker's colour
+  // never reaches a virtual-dimmer fixture a Dimmer effect owns (its
+  // channels are stripped from the layer), so without this the effect
+  // chased in the default blue while the marker said red.
+  const effectBaseValues = useMemo(() => {
+    const layer = timelineResolved.values
+    if (!Object.keys(layer).length) return baseAttributeValues
+    const merged: Record<string, Record<string, number>> = { ...baseAttributeValues }
+    for (const [fixtureId, attrs] of Object.entries(layer)) merged[fixtureId] = { ...(merged[fixtureId] ?? {}), ...attrs }
+    return completePresetBaseColour(merged, show?.fixtures ?? [])
+  }, [baseAttributeValues, timelineResolved, show?.fixtures])
   const editingEffect = editingEffectId ? effects.find((e) => e.id === editingEffectId) : undefined
   const previewEffects = useMemo(
     () => withEditingEffectPreview(runtimeEffects, editingEffect),
@@ -510,9 +522,9 @@ export default function App() {
       bpm,
       master,
       blackout,
-      baseValues: baseAttributeValues
+      baseValues: effectBaseValues
     })
-  }, [previewEffects, previewEffect, show?.fixtures, bpm, master, blackout, baseAttributeValues])
+  }, [previewEffects, previewEffect, show?.fixtures, bpm, master, blackout, effectBaseValues])
 
   useEffect(() => {
     // Sequences can be started globally or dropped onto a live cue; an active
