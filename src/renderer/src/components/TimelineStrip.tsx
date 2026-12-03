@@ -96,19 +96,21 @@ export function TimelineStrip() {
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null)
   const [snap, setSnap] = useState(true)
   // The length handle appears only after the pointer rests on a
-  // marker's left or right edge for a second.
+  // marker's left or right edge for half a second.
   const [handleMarkerId, setHandleMarkerId] = useState<string | null>(null)
+  const [handleLeft, setHandleLeft] = useState(0)
   const edgeTimer = useRef<number | null>(null)
   const edgeZone = useRef<string | null>(null)
   const trackEdgeHover = (event: React.PointerEvent<HTMLElement>, markerId: string) => {
-    const rect = event.currentTarget.getBoundingClientRect()
+    const rect = (event.currentTarget.querySelector('[data-marker-body]') ?? event.currentTarget).getBoundingClientRect()
+    const bodyRight = rect.right - event.currentTarget.getBoundingClientRect().left
     const x = event.clientX - rect.left
     const zone = x <= 6 ? 'left' : x >= rect.width - 6 && x <= rect.width + 6 ? 'right' : null
     const key = zone ? `${markerId}:${zone}` : null
     if (key === edgeZone.current) return
     edgeZone.current = key
     if (edgeTimer.current !== null) { window.clearTimeout(edgeTimer.current); edgeTimer.current = null }
-    if (key) edgeTimer.current = window.setTimeout(() => setHandleMarkerId(markerId), 1000)
+    if (key) edgeTimer.current = window.setTimeout(() => { setHandleLeft(bodyRight); setHandleMarkerId(markerId) }, 500)
   }
   const clearEdgeHover = () => {
     edgeZone.current = null
@@ -1083,6 +1085,7 @@ export function TimelineStrip() {
                     // A length-marker draws as a block spanning start
                     // to end, the label inside it — not just a flag.
                     <span
+                      data-marker-body
                       className={`absolute left-0 top-0 h-[18px] w-full truncate rounded px-1 text-[10px] font-semibold leading-[18px] ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
                       style={{ backgroundColor: color, color: contrastingTextColor(color) }}
                     >{label}</span>
@@ -1091,6 +1094,7 @@ export function TimelineStrip() {
                   {isLength ? null : (
                     <>
                       <span
+                        data-marker-body
                         className={`absolute left-0 top-0 max-w-36 truncate whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
                         style={{ backgroundColor: color, color: contrastingTextColor(color) }}
                       >{label}</span>
@@ -1110,7 +1114,7 @@ export function TimelineStrip() {
                       onPointerUp={endMarkerResize}
                       onPointerCancel={endMarkerResize}
                       className={`absolute top-0 bottom-0 z-20 w-1.5 cursor-ew-resize rounded`}
-                      style={{ right: -3, backgroundColor: color, border: '1px solid rgba(255,255,255,0.6)' }}
+                      style={{ left: handleLeft - 3, backgroundColor: color, border: '1px solid rgba(255,255,255,0.6)' }}
                     />
                   )}
                 </div>
