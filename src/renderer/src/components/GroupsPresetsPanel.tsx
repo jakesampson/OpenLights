@@ -54,7 +54,7 @@ const PALETTE_DRAG_MIME = 'application/x-openlights-palette-item'
 
 type PaletteItemKind = 'preset' | 'sequence' | 'group' | 'effect'
 interface PaletteItem { kind: PaletteItemKind; id: string }
-interface PaletteDrag { kind: 'preset' | 'sequence' | 'group'; id: string }
+interface PaletteDrag { kind: 'preset' | 'sequence' | 'effect' | 'group'; id: string }
 
 export function GroupsPresetsPanel() {
   const {
@@ -94,6 +94,7 @@ export function GroupsPresetsPanel() {
     updatePresetGroup,
     assignPresetGroup,
     assignSequenceGroup,
+    assignEffectGroup,
     deletePresetGroup,
     createSequence,
     updateSequence,
@@ -198,12 +199,28 @@ export function GroupsPresetsPanel() {
   // with the name selected, ready to type over. Snapshot captures the
   // combined look (applied presets + overrides) instead of just the
   // touches; both file into the right-clicked group when there is one.
+  // The effect being designed goes into the palette — optionally into a
+  // folder (Jake, 3 Dec 2026). A previewing tile is saved by the editor
+  // and lands at the root; an editor effect can be filed straight away.
+  const addDesigningEffect = (groupId?: string | null) => {
+    requestPaletteEffectSave()
+    if (groupId && editingEffectId) assignEffectGroup(editingEffectId, groupId)
+    if (groupId) setCollapsed((prev) => ({ ...prev, [groupId]: false }))
+    setPaletteNote(`${designingEffectName ?? 'Effect'} added to the palette.`)
+  }
   const createPresetNow = (snapshot: boolean, parentGroupId?: string | null) => {
+    // While an effect is being designed and the look has nothing to
+    // capture, New Preset adds that effect instead of complaining.
+    const captured = selectedFixtureIds.length ? capturePresetFromLook(snapshot, parentGroupId ?? null) : null
+    if (!captured && designingEffectSaveable) {
+      addDesigningEffect(parentGroupId)
+      return
+    }
     if (!selectedFixtureIds.length) {
       setPaletteNote('Select fixtures in Design first, then capture a preset from the current look.')
       return
     }
-    const created = capturePresetFromLook(snapshot, parentGroupId ?? null)
+    const created = captured
     if (!created) {
       setPaletteNote(snapshot
         ? 'Nothing to snapshot — the selected fixtures have no values in the current look.'
@@ -281,6 +298,8 @@ export function GroupsPresetsPanel() {
 
   // --- membership helpers -------------------------------------------------
   const groupOfPreset = (presetId: string) => groups.find((g) => g.presetIds.includes(presetId))
+  const groupedEffectIds = useMemo(() => new Set(groups.flatMap((g) => g.effectIds ?? [])), [groups])
+  const ungroupedEffects = effects.filter((e) => e.inPalette !== false && !groupedEffectIds.has(e.id))
   const groupOfSequence = (sequenceId: string) => groups.find((g) => (g.sequenceIds ?? []).includes(sequenceId))
 
   // Show in Palette (Jake, 27 Nov 2026 — LightKey cue editing): the Get
@@ -383,6 +402,7 @@ export function GroupsPresetsPanel() {
           for (const item of selected) {
             if (item.kind === 'preset') assignPresetGroup(item.id, created.id)
             else if (item.kind === 'sequence') assignSequenceGroup(item.id, created.id)
+            else if (item.kind === 'effect') assignEffectGroup(item.id, created.id)
           }
         }
       }
@@ -494,7 +514,7 @@ export function GroupsPresetsPanel() {
     if (!event.dataTransfer.types.includes(PALETTE_DRAG_MIME)) return null
     try {
       const raw: unknown = JSON.parse(event.dataTransfer.getData(PALETTE_DRAG_MIME))
-      if (raw && typeof raw === 'object' && ['preset', 'sequence', 'group'].includes((raw as { kind: string }).kind) && typeof (raw as { id: string }).id === 'string') return raw as PaletteDrag
+      if (raw && typeof raw === 'object' && ['preset', 'sequence', 'effect', 'group'].includes((raw as { kind: string }).kind) && typeof (raw as { id: string }).id === 'string') return raw as PaletteDrag
     } catch { /* not a palette drag */ }
     return null
   }
@@ -510,7 +530,7 @@ export function GroupsPresetsPanel() {
     const drag = readPaletteDrag(event)
     if (!drag || drag.id === target.id) return
     event.preventDefault(); event.stopPropagation(); setDragOverId(null)
-    if ((drag.kind === 'preset' && target.kind === 'preset') || (drag.kind === 'sequence' && target.kind === 'sequence')) {
+    if (drag.kind === target.kind && target.kind !== 'group') {
       applyPaletteDrop(drag, targetGroupId, { kind: target.kind, id: target.id })
       return
     }
@@ -540,6 +560,10 @@ export function GroupsPresetsPanel() {
             const sequence = sequences.find((s) => s.id === sequenceId)
             if (sequence && matches(sequence.name)) rows.push({ kind: 'sequence', id: sequence.id })
           }
+          for (const effectId of group.effectIds ?? []) {
+            const effect = effects.find((e) => e.id === effectId)
+            if (effect && effect.inPalette !== false && matches(effect.name)) rows.push({ kind: 'effect', id: effect.id })
+          }
           walk(group.id)
         }
       }
@@ -547,7 +571,7 @@ export function GroupsPresetsPanel() {
     walk(null)
     for (const preset of ungroupedPresets) if (matches(preset.name)) rows.push({ kind: 'preset', id: preset.id })
     for (const sequence of ungroupedSequences) if (matches(sequence.name)) rows.push({ kind: 'sequence', id: sequence.id })
-    for (const effect of effects) if (effect.inPalette !== false && matches(effect.name)) rows.push({ kind: 'effect', id: effect.id })
+    for (const effect of ungroupedEffects) if (matches(effect.name)) rows.push({ kind: 'effect', id: effect.id })
     return rows
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groups, presets, sequences, effects, search, collapsed])
@@ -830,12 +854,101 @@ export function GroupsPresetsPanel() {
     )
   }
 
+  const effectRow = (effectId: string, parentGroupId: string | null): React.ReactNode => {
+    const effect = effects.find((e) => e.id === effectId)
+    if (!effect || effect.inPalette === false || !matchesQuery(effect.name)) return null
+            const item: PaletteItem = { kind: 'effect', id: effect.id }
+            const payload = dragPayloadFor(item)
+            return (
+              <div key={effect.id} data-palette-row={`effect:${effect.id}`} tabIndex={-1} className={`flex items-center gap-1 rounded pr-1 ${isSelected(item) || effect.enabled || contentsPreview?.id === effect.id ? 'bg-panel2' : ''} ${dragOverId === effect.id ? 'outline outline-1 outline-[var(--accent)]' : ''}`}
+                onMouseEnter={() => setHoveredRow(`effect:${effect.id}`)}
+                onMouseLeave={() => setHoveredRow((current) => (current === `effect:${effect.id}` ? null : current))}
+                draggable={payload !== null && timelineMode === 'edit'}
+                onDragOver={(event) => { if (allowPaletteDrop(event)) setDragOverId(effect.id) }}
+                onDragLeave={(event) => clearDragOver(event, effect.id)}
+                onDrop={(event) => dropOntoItem(event, item, parentGroupId)}
+                onDragStart={(event) => {
+                  // Effects drag onto the Live panel as buttons (Jake,
+                  // 26 Nov 2026) and, as palette items (Jake, 3 Dec
+                  // 2026), into folders like presets and sequences.
+                  paletteDrag(event, { kind: 'effect', id: effect.id })
+                  if (!payload) return
+                  event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop(payload))
+                  // The timeline strip takes the same payload — an
+                  // effects-only drag makes a marker whose cue holds the
+                  // effect (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue
+                  // can hold effects). A multi-select that also holds
+                  // presets or sequences carries them too.
+                  const timelinePayload = timelinePayloadFor(item)
+                  if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length || timelinePayload.effectIds.length)) {
+                    event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop(timelinePayload))
+                  }
+                }}
+              >
+                <button type="button" role="treeitem" aria-selected={isSelected(item)}
+                  className={`min-w-0 flex flex-1 items-center gap-2 rounded px-2 py-1.5 text-left text-xs ${effect.enabled ? 'selected' : 'hover:bg-panel2'}`}
+                  title={`${effect.attribute} · ${effect.waveform} — click to select alone · Shift/Cmd-click to add · double-click to edit`}
+                  onClick={(event) => {
+                    // The unified palette selection (Jake, 22 Nov 2026):
+                    // a plain click selects the effect alone — it replaces
+                    // the selection (the active presets go off, the other
+                    // effects stop) and the effect runs until clicked off.
+                    // Shift/Cmd/Ctrl-click toggles just this effect on top
+                    // of what is already selected, as before.
+                    // Read the live store, not the render closure: the
+                    // two clicks of a double-click to open the editor
+                    // otherwise both read the pre-click state and both
+                    // take the same branch, so the effect ends toggled
+                    // off half the time the editor is opened (Jake,
+                    // 2 Dec 2026). With fresh state the two clicks
+                    // cancel out and the double-click leaves the stored
+                    // switch where it was.
+                    const now = useShowStore.getState()
+                    const current = now.effects.find((item) => item.id === effect.id)
+                    const enabled = current?.enabled ?? false
+                    const additive = event.shiftKey || event.metaKey || event.ctrlKey
+                    if (additive) {
+                      updateEffect(effect.id, { enabled: !enabled })
+                      selectItem(item, true)
+                      return
+                    }
+                    const only = enabled && !now.effects.some((other) => other.enabled && other.id !== effect.id) && now.activePresetIds.length === 0
+                    if (only) {
+                      setActiveEffects([])
+                      setSelected([])
+                      return
+                    }
+                    setActiveEffects([effect.id])
+                    setActivePresets([])
+                    setSelected([item])
+                    setPreviewPresetId(null)
+                  }}
+                  onDoubleClick={() => startEditingLiveEffect(effect.id)}
+                  onContextMenu={(event) => rowContextMenu(event, item)}
+                >
+                  <span aria-hidden="true">∿</span>
+                  <span className="truncate">{effect.name}</span>
+                </button>
+                {/* Hovering an effect row shows a yellow Edit button
+                    (LightKey Guide ch.9, p.128; Jake, 21 Nov 2026) —
+                    the same Edit as the right-click menu and
+                    double-click: it opens the effect in the editor with
+                    a draft session (Update/Cancel in the toolbar),
+                    not a live edit. */}
+                {hoveredRow === `effect:${effect.id}` && (
+                  <button type="button" aria-label={`Edit ${effect.name}`} className="shrink-0 rounded bg-yellow-400 px-2 py-0.5 text-xs font-semibold text-black" onClick={(event) => { event.stopPropagation(); startEditingLiveEffect(effect.id) }}>Edit</button>
+                )}
+              </div>
+            )
+  }
+
   // A group is shown for a search query when its name matches or any
   // descendant (preset, sequence, subgroup) matches.
   const groupHasMatch = (group: PresetGroup): boolean => {
     if (matchesQuery(group.name)) return true
     if (group.presetIds.some((id) => presets.find((p) => p.id === id && matchesQuery(p.name)))) return true
     if ((group.sequenceIds ?? []).some((id) => sequences.find((s) => s.id === id && matchesQuery(s.name)))) return true
+    if ((group.effectIds ?? []).some((id) => effects.find((e) => e.id === id && e.inPalette !== false && matchesQuery(e.name)))) return true
     return groups.filter((g) => (g.parentId ?? null) === group.id).some((child) => groupHasMatch(child))
   }
 
@@ -847,6 +960,7 @@ export function GroupsPresetsPanel() {
       <>
         {group.presetIds.map((id) => presetRow(id, group.id))}
         {(group.sequenceIds ?? []).map((id) => sequenceRow(id, group.id))}
+        {(group.effectIds ?? []).map((id) => effectRow(id, group.id))}
         {groups.filter((g) => (g.parentId ?? null) === group.id).map((child) => groupRow(child, depth + 1))}
       </>
     )
@@ -872,7 +986,7 @@ export function GroupsPresetsPanel() {
             <span className="inline-block transition-transform" style={{ transform: collapsedGroup ? 'none' : 'rotate(90deg)' }}>▸</span>
             <span aria-hidden="true">📁</span>
             {renaming?.kind === 'group' && renaming.id === group.id ? renameInput(item) : <span className="truncate font-semibold">{group.name}</span>}
-            <span className="ml-auto rounded bg-panel2 px-1.5 py-0.5 text-[9px] text-dim">{group.presetIds.length + (group.sequenceIds ?? []).length}</span>
+            <span className="ml-auto rounded bg-panel2 px-1.5 py-0.5 text-[9px] text-dim">{group.presetIds.length + (group.sequenceIds ?? []).length + (group.effectIds ?? []).length}</span>
           </button>
         </div>
         {!collapsedGroup && <div className="flex flex-col gap-0.5 py-0.5 pl-4">{children}</div>}
@@ -993,89 +1107,7 @@ export function GroupsPresetsPanel() {
               2026): creating an effect attaches it to the fixtures but
               does not put it in the palette — it is added explicitly
               from the effect row's right-click menu. */}
-          {effects.filter((effect) => effect.inPalette !== false && matchesQuery(effect.name)).map((effect) => {
-            const item: PaletteItem = { kind: 'effect', id: effect.id }
-            const payload = dragPayloadFor(item)
-            return (
-              <div key={effect.id} data-palette-row={`effect:${effect.id}`} tabIndex={-1} className={`flex items-center gap-1 rounded pr-1 ${isSelected(item) || effect.enabled || contentsPreview?.id === effect.id ? 'bg-panel2' : ''}`}
-                onMouseEnter={() => setHoveredRow(`effect:${effect.id}`)}
-                onMouseLeave={() => setHoveredRow((current) => (current === `effect:${effect.id}` ? null : current))}
-                draggable={payload !== null && timelineMode === 'edit'}
-                onDragStart={(event) => {
-                  // Effects drag onto the Live panel as buttons (Jake,
-                  // 26 Nov 2026 — proven in LightKey by his own test).
-                  // No paletteDrag: effects belong to no palette group,
-                  // so there is no palette-internal move to offer — only
-                  // the Live drop. Click behaviour is untouched.
-                  if (!payload) return
-                  event.dataTransfer.setData(LIVE_DROP_MIME, encodeLiveDrop(payload))
-                  // The timeline strip takes the same payload — an
-                  // effects-only drag makes a marker whose cue holds the
-                  // effect (Jake, 2 Dec 2026 — Timeline/Cue v2: a cue
-                  // can hold effects). A multi-select that also holds
-                  // presets or sequences carries them too.
-                  const timelinePayload = timelinePayloadFor(item)
-                  if (timelinePayload && (timelinePayload.presetIds.length || timelinePayload.sequenceIds.length || timelinePayload.effectIds.length)) {
-                    event.dataTransfer.setData(TIMELINE_DROP_MIME, encodeLiveDrop(timelinePayload))
-                  }
-                }}
-              >
-                <button type="button" role="treeitem" aria-selected={isSelected(item)}
-                  className={`min-w-0 flex flex-1 items-center gap-2 rounded px-2 py-1.5 text-left text-xs ${effect.enabled ? 'selected' : 'hover:bg-panel2'}`}
-                  title={`${effect.attribute} · ${effect.waveform} — click to select alone · Shift/Cmd-click to add · double-click to edit`}
-                  onClick={(event) => {
-                    // The unified palette selection (Jake, 22 Nov 2026):
-                    // a plain click selects the effect alone — it replaces
-                    // the selection (the active presets go off, the other
-                    // effects stop) and the effect runs until clicked off.
-                    // Shift/Cmd/Ctrl-click toggles just this effect on top
-                    // of what is already selected, as before.
-                    // Read the live store, not the render closure: the
-                    // two clicks of a double-click to open the editor
-                    // otherwise both read the pre-click state and both
-                    // take the same branch, so the effect ends toggled
-                    // off half the time the editor is opened (Jake,
-                    // 2 Dec 2026). With fresh state the two clicks
-                    // cancel out and the double-click leaves the stored
-                    // switch where it was.
-                    const now = useShowStore.getState()
-                    const current = now.effects.find((item) => item.id === effect.id)
-                    const enabled = current?.enabled ?? false
-                    const additive = event.shiftKey || event.metaKey || event.ctrlKey
-                    if (additive) {
-                      updateEffect(effect.id, { enabled: !enabled })
-                      selectItem(item, true)
-                      return
-                    }
-                    const only = enabled && !now.effects.some((other) => other.enabled && other.id !== effect.id) && now.activePresetIds.length === 0
-                    if (only) {
-                      setActiveEffects([])
-                      setSelected([])
-                      return
-                    }
-                    setActiveEffects([effect.id])
-                    setActivePresets([])
-                    setSelected([item])
-                    setPreviewPresetId(null)
-                  }}
-                  onDoubleClick={() => startEditingLiveEffect(effect.id)}
-                  onContextMenu={(event) => rowContextMenu(event, item)}
-                >
-                  <span aria-hidden="true">∿</span>
-                  <span className="truncate">{effect.name}</span>
-                </button>
-                {/* Hovering an effect row shows a yellow Edit button
-                    (LightKey Guide ch.9, p.128; Jake, 21 Nov 2026) —
-                    the same Edit as the right-click menu and
-                    double-click: it opens the effect in the editor with
-                    a draft session (Update/Cancel in the toolbar),
-                    not a live edit. */}
-                {hoveredRow === `effect:${effect.id}` && (
-                  <button type="button" aria-label={`Edit ${effect.name}`} className="shrink-0 rounded bg-yellow-400 px-2 py-0.5 text-xs font-semibold text-black" onClick={(event) => { event.stopPropagation(); startEditingLiveEffect(effect.id) }}>Edit</button>
-                )}
-              </div>
-            )
-          })}
+          {ungroupedEffects.map((effect) => effectRow(effect.id, null))}
           {ndiAmbienceRow()}
         </div>
       )}
@@ -1135,7 +1167,7 @@ export function GroupsPresetsPanel() {
           else if (action === 'new-group-from-selection') newGroupFromSelection()
           else if (action === 'new-sequence') setComposer({ type: 'sequence' })
           else if (action === 'new-sequence-from-selection') newSequenceFromSelection()
-          else if (action === 'add-designing-effect-to-palette') requestPaletteEffectSave()
+          else if (action === 'add-designing-effect-to-palette') addDesigningEffect(target?.kind === 'group' ? target.id : undefined)
           else if (!target) return
           else if (action === 'show-properties') openProperties(target)
           else if (action === 'edit') editItem(target)
@@ -1272,8 +1304,8 @@ function PaletteContextMenu({ x, y, target, targetEffectInPalette, designingEffe
           palette's own right-click, the same one-action save as the
           chooser tile. Only on blank palette space, and only while
           there is something to save. */}
-      {!target && designingEffectName && item('add-designing-effect-to-palette', `Add ${designingEffectName} to Preset Palette`)}
-      {!target && designingEffectName && <div className="my-1 border-t border-line" />}
+      {(!target || target.kind === 'group') && designingEffectName && item('add-designing-effect-to-palette', `Add ${designingEffectName} to Preset Palette`)}
+      {(!target || target.kind === 'group') && designingEffectName && <div className="my-1 border-t border-line" />}
       {/* "Select Unused Items" (Guide ch.9, p.144) — available on an item,
           a group, or blank palette space (whole palette as the scope). */}
       {item('select-unused', 'Select Unused Items')}

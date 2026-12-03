@@ -528,7 +528,7 @@ interface ShowState {
   saveEditingCueAdHoc: () => void
   cancelEditingCueAdHoc: () => void
   updateEditingPresetValues: (values: Record<string, number>, beams?: { fixtureId: string; beamId: string }[]) => void
-  applyPaletteDrop: (drag: PaletteDragItem, targetGroupId: string | null, before?: { kind: 'preset' | 'sequence'; id: string } | null) => void
+  applyPaletteDrop: (drag: PaletteDragItem, targetGroupId: string | null, before?: { kind: 'preset' | 'sequence' | 'effect'; id: string } | null) => void
   applyPresetsToOverrides: (ids: string[], selectedOnly?: boolean) => void
   addOverridesToPresets: (ids: string[], selectedOnly?: boolean) => void
   removePresetProperty: (id: string, fixtureId: string, attribute?: string) => void
@@ -537,6 +537,7 @@ interface ShowState {
   updatePresetGroup: (id: string, patch: Partial<PresetGroup>) => void
   assignPresetGroup: (presetId: string, groupId: string) => void
   assignSequenceGroup: (sequenceId: string, groupId: string | null) => void
+  assignEffectGroup: (effectId: string, groupId: string | null) => void
   duplicatePreset: (id: string) => void
   deletePresetGroup: (id: string) => void
   createSequence: (name: string) => void
@@ -2950,6 +2951,13 @@ const actions: ShowState = {
     if (groupId && !state.show?.presetGroups?.some((g) => g.id === groupId)) return state
     return persistState(state, { presetGroups: (state.show.presetGroups ?? []).map((g) => ({ ...g, sequenceIds: [...(g.sequenceIds ?? []).filter((id) => id !== sequenceId), ...(g.id === groupId ? [sequenceId] : [])] })) })
   }),
+  // Effects share the palette tree too (Jake, 3 Dec 2026): same group
+  // membership as sequences. groupId null ungroups the effect.
+  assignEffectGroup: (effectId, groupId) => set((state) => {
+    if (!state.effects.some((e) => e.id === effectId)) return state
+    if (groupId && !state.show?.presetGroups?.some((g) => g.id === groupId)) return state
+    return persistState(state, { presetGroups: (state.show?.presetGroups ?? []).map((g) => ({ ...g, effectIds: [...(g.effectIds ?? []).filter((id) => id !== effectId), ...(g.id === groupId ? [effectId] : [])] })) })
+  }),
   // LightKey palette context menu: Duplicate. The copy keeps the category
   // and values and lands in every group the original was in.
   duplicatePreset: (id) => set((state) => {
@@ -3783,7 +3791,8 @@ const actions: ShowState = {
       // (Jake, 2 Dec 2026 — Timeline v3); a marker left with no
       // references is removed.
       const { timelines, removedMarkers } = stripTimelineRef(s.show?.timelines ?? [], { kind: 'effect', effectId: id })
-      return persistState(s, { effects, livePages, cueLists, timelines }, { effects, cueLists, timelineLayer: dropMarkersFromLayer(s.timelineLayer, removedMarkers) })
+      const presetGroups = s.show?.presetGroups?.map((g) => g.effectIds?.includes(id) ? { ...g, effectIds: strip(g.effectIds) } : g)
+      return persistState(s, { effects, livePages, cueLists, timelines, ...(presetGroups ? { presetGroups } : {}) }, { effects, cueLists, timelineLayer: dropMarkersFromLayer(s.timelineLayer, removedMarkers) })
     })
   },
 
@@ -4446,7 +4455,7 @@ const actions: ShowState = {
       return persistState(state, { midiMappings }, { midiMappings })
     })
  }
-  const editingCommands = ['addSequenceStep', 'removeSequenceStep', 'duplicateSequenceStep', 'moveSequenceStep', 'reorderSequenceSteps', 'createSequence', 'updateSequence', 'deleteSequence', 'duplicateSequence', 'updateSequenceStep', 'createPresetGroup', 'updatePresetGroup', 'assignPresetGroup', 'assignSequenceGroup', 'duplicatePreset', 'deletePresetGroup', 'applyPaletteDrop', 'updateEditingPresetValues', 'applyPresetsToOverrides', 'addOverridesToPresets', 'addOverridesToCues', 'startEditingCueAdHoc', 'saveEditingCueAdHoc', 'cancelEditingCueAdHoc', 'updatePresetContents', 'updatePresetFromCurrent', 'removePresetProperty', 'saveFan', 'deleteFan', 'pasteFixtureProperties', 'setSelectedColor', 'setSelectedBaseColor', 'setColorDefault', 'loadColorDefault', 'resetColorDefault', 'addColorFavorite', 'removeColorFavorite', 'updateSelectedBeamValues', 'updateBeamValues', 'createFixtureGroup', 'renameFixtureGroup', 'parentFixtureGroup', 'moveFixtureGroup', 'removeFixtureGroup', 'ungroupSelectedFixtures', 'saveFixtureProfile', 'deleteFixtureProfile', 'reassignFixtureProfile', 'duplicateFixture', 'addProfileFixtures', 'locateFixtures', 'pasteStageObjects', 'duplicateStageObjects', 'flipStageObjects', 'orderStageObjects', 'setStageObjects', 'addStageObject', 'updateStageObject', 'removeStageObjects', 'setShow', 'setLivePages', 'dropOnLivePage', 'moveSelectedPageObjects', 'resizePageObject', 'renamePageObject', 'attachPageObject', 'setPageObjectStyle', 'configureFrame', 'deleteSelectedPageObjects', 'duplicateSelectedPageObjects', 'pastePageObjects', 'updateProject', 'setStartupMode', 'setAudioPath', 'setIsPlaying', 'groupSelectedFixtures', 'groupSelection', 'createGroupsForMe', 'finishSetupWizard', 'updateSelectedFixtures', 'setManualOverrides', 'capturePreset', 'capturePresetFromLook', 'convertCuesToPresets', 'renamePreset', 'deletePreset', 'addCue', 'addCueToList', 'updateCue', 'addFixture', 'updateFixture', 'setFixturePosition', 'setFixturePositions', 'setFixtureInstancePositions', 'setPreviewTrusses', 'removeFixture', 'addAutomation', 'updateAutomation', 'removeAutomation', 'addEffect', 'updateEffect', 'setEffectInPalette', 'removeEffect', 'pasteEffect', 'saveEffectTemplate', 'applyEffectTemplate', 'updateEffectTemplate', 'saveEditingLiveEffect', 'renameEffectTemplate', 'duplicateEffectTemplate', 'deleteEffectTemplate', 'addCueList', 'updateCueList', 'renameCueList', 'removeCueList', 'addCueStep', 'updateCueStep', 'removeCueStep', 'moveCueStep', 'duplicateCueSteps', 'setMidiMappings', 'addMidiMapping', 'removeMidiMapping', 'undo', 'redo', 'addTimelineSong', 'removeTimelineSong', 'updateTimelineSong', 'addTimelineMarker', 'addTimelineMarkerFromDrop', 'addTimelineMarkerFromRef', 'addToTimelineMarker', 'updateTimelineMarker', 'removeTimelineMarker', 'removeTimelineMarkerRef'] as const
+  const editingCommands = ['addSequenceStep', 'removeSequenceStep', 'duplicateSequenceStep', 'moveSequenceStep', 'reorderSequenceSteps', 'createSequence', 'updateSequence', 'deleteSequence', 'duplicateSequence', 'updateSequenceStep', 'createPresetGroup', 'updatePresetGroup', 'assignPresetGroup', 'assignSequenceGroup', 'assignEffectGroup', 'duplicatePreset', 'deletePresetGroup', 'applyPaletteDrop', 'updateEditingPresetValues', 'applyPresetsToOverrides', 'addOverridesToPresets', 'addOverridesToCues', 'startEditingCueAdHoc', 'saveEditingCueAdHoc', 'cancelEditingCueAdHoc', 'updatePresetContents', 'updatePresetFromCurrent', 'removePresetProperty', 'saveFan', 'deleteFan', 'pasteFixtureProperties', 'setSelectedColor', 'setSelectedBaseColor', 'setColorDefault', 'loadColorDefault', 'resetColorDefault', 'addColorFavorite', 'removeColorFavorite', 'updateSelectedBeamValues', 'updateBeamValues', 'createFixtureGroup', 'renameFixtureGroup', 'parentFixtureGroup', 'moveFixtureGroup', 'removeFixtureGroup', 'ungroupSelectedFixtures', 'saveFixtureProfile', 'deleteFixtureProfile', 'reassignFixtureProfile', 'duplicateFixture', 'addProfileFixtures', 'locateFixtures', 'pasteStageObjects', 'duplicateStageObjects', 'flipStageObjects', 'orderStageObjects', 'setStageObjects', 'addStageObject', 'updateStageObject', 'removeStageObjects', 'setShow', 'setLivePages', 'dropOnLivePage', 'moveSelectedPageObjects', 'resizePageObject', 'renamePageObject', 'attachPageObject', 'setPageObjectStyle', 'configureFrame', 'deleteSelectedPageObjects', 'duplicateSelectedPageObjects', 'pastePageObjects', 'updateProject', 'setStartupMode', 'setAudioPath', 'setIsPlaying', 'groupSelectedFixtures', 'groupSelection', 'createGroupsForMe', 'finishSetupWizard', 'updateSelectedFixtures', 'setManualOverrides', 'capturePreset', 'capturePresetFromLook', 'convertCuesToPresets', 'renamePreset', 'deletePreset', 'addCue', 'addCueToList', 'updateCue', 'addFixture', 'updateFixture', 'setFixturePosition', 'setFixturePositions', 'setFixtureInstancePositions', 'setPreviewTrusses', 'removeFixture', 'addAutomation', 'updateAutomation', 'removeAutomation', 'addEffect', 'updateEffect', 'setEffectInPalette', 'removeEffect', 'pasteEffect', 'saveEffectTemplate', 'applyEffectTemplate', 'updateEffectTemplate', 'saveEditingLiveEffect', 'renameEffectTemplate', 'duplicateEffectTemplate', 'deleteEffectTemplate', 'addCueList', 'updateCueList', 'renameCueList', 'removeCueList', 'addCueStep', 'updateCueStep', 'removeCueStep', 'moveCueStep', 'duplicateCueSteps', 'setMidiMappings', 'addMidiMapping', 'removeMidiMapping', 'undo', 'redo', 'addTimelineSong', 'removeTimelineSong', 'updateTimelineSong', 'addTimelineMarker', 'addTimelineMarkerFromDrop', 'addTimelineMarkerFromRef', 'addToTimelineMarker', 'updateTimelineMarker', 'removeTimelineMarker', 'removeTimelineMarkerRef'] as const
   const mutable = actions as unknown as Record<string, unknown>
   const guardedEditingCommands = [...editingCommands, 'editCueContents', 'configureCueTiming', 'configureCueAppearance', 'configureCueModifiers', 'configureFaderControls', 'configureSpeedModifierOptions', 'configureCuePriority', 'configureCueFrameStep', 'editCueListCommand'] as const
   for (const command of guardedEditingCommands) {

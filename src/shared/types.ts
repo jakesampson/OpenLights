@@ -767,7 +767,7 @@ export interface ShowDef {
 }
 
 export interface FixtureGroup { id: string; name: string; parentId?: string | null; fixtureIds: string[] }
-export interface PresetGroup { id: string; name: string; parentId?: string | null; exclusive: boolean; presetIds: string[]; sequenceIds?: string[] }
+export interface PresetGroup { id: string; name: string; parentId?: string | null; exclusive: boolean; presetIds: string[]; sequenceIds?: string[]; effectIds?: string[] }
 
 export interface StageObject {
   id: string

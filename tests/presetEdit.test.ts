@@ -53,6 +53,16 @@ describe('OpenLights fix batch — cues, palette drag, in-place preset edit', ()
     expect(panel).toContain('applyPaletteDrop')
   })
 
+  it('resolvePaletteDrop: an effect moves into a folder and back out', () => {
+    const groups: PresetGroup[] = [{ id: 'g1', name: 'A', exclusive: false, presetIds: [] }, { id: 'g2', name: 'B', exclusive: false, presetIds: [] }]
+    const into = resolvePaletteDrop({ kind: 'effect', id: 'e1' }, 'g1', groups)!
+    expect(into.find((g) => g.id === 'g1')?.effectIds).toEqual(['e1'])
+    const moved = resolvePaletteDrop({ kind: 'effect', id: 'e1' }, 'g2', into)!
+    expect(moved.find((g) => g.id === 'g1')?.effectIds).toEqual([])
+    expect(moved.find((g) => g.id === 'g2')?.effectIds).toEqual(['e1'])
+    expect(resolvePaletteDrop({ kind: 'effect', id: 'e1' }, null, moved)!.every((g) => !g.effectIds?.length)).toBe(true)
+  })
+
   it('resolvePaletteDrop: preset into folder, sequence into folder, preset out to root', () => {
     const groups = [group('g1', 'Colors'), group('g2', 'Worship', null, ['p1'], ['s1'])]
     const into = resolvePaletteDrop({ kind: 'preset', id: 'p1' }, 'g1', groups)

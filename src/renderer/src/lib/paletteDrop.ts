@@ -21,16 +21,17 @@ import type { PresetGroup } from '@shared/types'
 // Returns the new groups array, or null when the drop changes nothing
 // (same group, already at the root, self-drop, cycle) so the caller can
 // skip the store write entirely.
-export type PaletteDragItem = { kind: 'preset' | 'sequence' | 'group'; id: string }
+export type PaletteDragItem = { kind: 'preset' | 'sequence' | 'effect' | 'group'; id: string }
 
 export function resolvePaletteDrop(
   drag: PaletteDragItem,
   targetGroupId: string | null,
   groups: PresetGroup[],
-  before?: { kind: 'preset' | 'sequence'; id: string } | null
+  before?: { kind: 'preset' | 'sequence' | 'effect'; id: string } | null
 ): PresetGroup[] | null {
-  const idsOf = (listGroup: PresetGroup, key: 'presetIds' | 'sequenceIds'): string[] => key === 'presetIds' ? listGroup.presetIds : listGroup.sequenceIds ?? []
-  const removeFrom = (list: PresetGroup[], id: string, key: 'presetIds' | 'sequenceIds'): PresetGroup[] =>
+  type Key = 'presetIds' | 'sequenceIds' | 'effectIds'
+  const idsOf = (listGroup: PresetGroup, key: Key): string[] => key === 'presetIds' ? listGroup.presetIds : listGroup[key] ?? []
+  const removeFrom = (list: PresetGroup[], id: string, key: Key): PresetGroup[] =>
     list.map((listGroup) => (idsOf(listGroup, key).includes(id) ? { ...listGroup, [key]: idsOf(listGroup, key).filter((item) => item !== id) } : listGroup))
 
   if (drag.kind === 'group') {
@@ -41,7 +42,7 @@ export function resolvePaletteDrop(
     return groups.map((item) => (item.id === drag.id ? { ...item, parentId: targetGroupId } : item))
   }
 
-  const key = drag.kind === 'preset' ? 'presetIds' : 'sequenceIds'
+  const key: Key = drag.kind === 'preset' ? 'presetIds' : drag.kind === 'sequence' ? 'sequenceIds' : 'effectIds'
   const target = targetGroupId === null ? null : groups.find((item) => item.id === targetGroupId)
   if (targetGroupId !== null && !target) return null
   const currentGroup = groups.find((listGroup) => idsOf(listGroup, key).includes(drag.id))
