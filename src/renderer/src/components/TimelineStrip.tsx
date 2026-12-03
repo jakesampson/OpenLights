@@ -53,7 +53,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShowStore } from '../stores/showStore'
 import { computeWaveformColumns, formatTimelineDuration, formatTimelineTime, logScaleAmplitude, markersActiveAt, markersToFire, markerRowIndexes, snapToBeat, timeFromX, timelineDuration, clampTimelineZoom, zoomScrollLeft, TIMELINE_REF_MIME, TIMELINE_DROP_MIME, TIMELINE_ZOOM_STEP } from '@shared/timeline'
 import { detectBpm, doubleBpm, halveBpm } from '@shared/bpmDetect'
-import { decodeTimelineDrop } from '../lib/timelineDrops'
+import { decodeTimelineDrop, newMarkerTiming } from '../lib/timelineDrops'
 import { LEGACY_PRESET_MIME, LIVE_DROP_MIME } from '../lib/liveDrops'
 import { contrastingTextColor, liveControlButtonColor } from '../lib/liveButtonColor'
 import { markerLabel, markerRefSummaries } from '../lib/timelineLayer'
@@ -743,9 +743,12 @@ export function TimelineStrip() {
       : ref?.kind === 'step'
         ? cueLists.find((l) => l.id === ref.listId)?.steps.find((s) => s.id === ref.stepId)?.cue.fadeMs ?? 1000
         : 1000
+    const flash = ref?.kind === 'cue' && show?.livePages?.find((p) => p.id === ref.pageId)?.controls.find((c) => c.id === ref.controlId)?.behavior === 'flash'
+    const timing = newMarkerTiming(fadeMs, t, flash)
     const markerId = ref
-      ? state.addTimelineMarkerFromRef(songId, t, ref, fadeMs)
-      : state.addTimelineMarkerFromDrop(songId, t, drop.refs, fadeMs)
+      ? state.addTimelineMarkerFromRef(songId, t, ref, timing.fadeMs)
+      : state.addTimelineMarkerFromDrop(songId, t, drop.refs, timing.fadeMs)
+    if (markerId && timing.endSec !== undefined) state.updateTimelineMarker(songId, markerId, { endSec: timing.endSec })
     if (markerId) { setSelectedMarkerId(markerId); openMarkerInspector(markerId) }
   }
 

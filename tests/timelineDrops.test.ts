@@ -3,7 +3,7 @@
 // share one decode, so both accept the same payloads — a Live button
 // / cuelist step reference, a palette payload, or a legacy preset.
 import { describe, expect, it } from 'vitest'
-import { decodeTimelineDrop } from '../src/renderer/src/lib/timelineDrops'
+import { decodeTimelineDrop, newMarkerTiming, TIMELINE_FLASH_SEC } from '../src/renderer/src/lib/timelineDrops'
 import { encodeTimelineRef, TIMELINE_DROP_MIME, TIMELINE_REF_MIME } from '../src/shared/timeline'
 import { encodeLiveDrop, LEGACY_PRESET_MIME, LIVE_DROP_MIME } from '../src/renderer/src/lib/liveDrops'
 
@@ -44,5 +44,12 @@ describe('decodeTimelineDrop', () => {
     expect(decodeTimelineDrop(dragEvent({ [TIMELINE_REF_MIME]: 'not-a-ref' }))).toBeNull()
     expect(decodeTimelineDrop(dragEvent({ [TIMELINE_DROP_MIME]: encodeLiveDrop({ presetIds: [], sequenceIds: [], effectIds: [] }) }))).toBeNull()
     expect(decodeTimelineDrop(dragEvent({}))).toBeNull()
+  })
+})
+
+describe('new marker timing', () => {
+  it('makes a Flash button a short instant flash and anything else a fade-in hold', () => {
+    expect(newMarkerTiming(1500, 10, true)).toEqual({ fadeMs: 0, endSec: 10 + TIMELINE_FLASH_SEC })
+    expect(newMarkerTiming(1500, 10, false)).toEqual({ fadeMs: 1500 })
   })
 })

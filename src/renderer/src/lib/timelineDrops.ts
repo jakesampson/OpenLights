@@ -33,3 +33,16 @@ export function decodeTimelineDrop(event: DragEvent): TimelineDrop | null {
   ]
   return refs.length ? { refs } : null
 }
+
+/** How long a Flash button's marker lasts on the timeline (seconds): a
+ *  quick tap, not a held press. */
+export const TIMELINE_FLASH_SEC = 0.3
+
+/** Starting timing for a new marker made from a dropped source. A Flash
+ *  push button keeps its character on the timeline (Jake, 3 Dec 2026):
+ *  it fires instantly (no fade in) and ends after a short flash, instead
+ *  of fading in and holding. Anything else takes the source cue's fade
+ *  and holds until superseded. */
+export function newMarkerTiming(sourceFadeMs: number, timeSec: number, flash: boolean): { fadeMs: number; endSec?: number } {
+  return flash ? { fadeMs: 0, endSec: Math.max(0, timeSec) + TIMELINE_FLASH_SEC } : { fadeMs: sourceFadeMs }
+}
