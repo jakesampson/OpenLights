@@ -53,7 +53,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShowStore } from '../stores/showStore'
 import { computeWaveformColumns, formatTimelineDuration, formatTimelineTime, logScaleAmplitude, markersActiveAt, markersToFire, markerRowIndexes, snapToBeat, timeFromX, timelineDuration, clampTimelineZoom, zoomScrollLeft, TIMELINE_REF_MIME, TIMELINE_DROP_MIME, TIMELINE_ZOOM_STEP } from '@shared/timeline'
 import { detectBpm, doubleBpm, halveBpm } from '@shared/bpmDetect'
-import { decodeTimelineDrop, newMarkerTiming } from '../lib/timelineDrops'
+import { decodeTimelineDrop, newMarkerTiming, TIMELINE_FLASH_SEC } from '../lib/timelineDrops'
 import { LEGACY_PRESET_MIME, LIVE_DROP_MIME } from '../lib/liveDrops'
 import { contrastingTextColor, liveControlButtonColor } from '../lib/liveButtonColor'
 import { markerLabel, markerRefSummaries } from '../lib/timelineLayer'
@@ -148,7 +148,12 @@ export function TimelineStrip() {
     return songs.find((item) => item.id === selectedSongId) ?? songs[0]
   }, [songs, selectedSongId])
   const songId = song?.id ?? null
-  const markers = song?.markers ?? []
+  // A Flash button's marker is always a quick flash, whatever length
+  // it was stretched to (the one exception to "stays on for its length").
+  const markers = useMemo(() => (song?.markers ?? []).map((m) => {
+    const isFlash = m.refs.some((r) => r.kind === 'cue' && show?.livePages?.find((p) => p.id === r.pageId)?.controls.find((c) => c.id === r.controlId)?.behavior === 'flash')
+    return isFlash ? { ...m, endSec: m.timeSec + TIMELINE_FLASH_SEC } : m
+  }), [song, show?.livePages])
   const duration = decodedDuration > 0 ? decodedDuration : timelineDuration(song ?? { id: '', name: '', bpm: 120, markers: [] })
   const editMode = timelineMode === 'edit'
   markersRef.current = markers
