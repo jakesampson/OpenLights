@@ -1049,7 +1049,7 @@ export function TimelineStrip() {
                   onPointerMove={moveMarkerDrag}
                   onPointerUp={endMarkerDrag}
                   onPointerCancel={endMarkerDrag}
-                  className={`absolute z-10 ${editMode ? 'cursor-grab' : 'cursor-pointer'}`}
+                  className={`group absolute z-10 ${editMode ? 'cursor-grab' : 'cursor-pointer'}`}
                   style={{ left, width, top: 1 + row * 24, height: 24, marginLeft: 0 }}
                 >
                   {/* The flag / block is only a few pixels wide, so the
@@ -1088,7 +1088,7 @@ export function TimelineStrip() {
                       onPointerMove={moveMarkerResize}
                       onPointerUp={endMarkerResize}
                       onPointerCancel={endMarkerResize}
-                      className="absolute top-0 bottom-0 z-20 w-1.5 cursor-ew-resize rounded"
+                      className={`absolute top-0 bottom-0 z-20 w-1.5 cursor-ew-resize rounded ${isLength ? '' : 'opacity-0 group-hover:opacity-100'}`}
                       style={{ right: -3, backgroundColor: color, border: '1px solid rgba(255,255,255,0.6)' }}
                     />
                   )}
