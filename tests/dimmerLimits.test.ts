@@ -50,6 +50,6 @@ describe('dimmer limits (Guide ch.4, p.62 Fixture Options)', () => {
     const root = path.dirname(fileURLToPath(import.meta.url))
     const source = readFileSync(path.join(root, '..', 'src', 'renderer', 'src', 'lib', 'output.ts'), 'utf8')
     expect(source).toContain('applyDimmerLimits(output, runtime.fixtures)')
-    expect(source).toContain('if (!runtime.blackout && !blind && !freeze) output = applyDimmerLimits(output, runtime.fixtures)')
+    expect(source).toContain('if (!runtime.blackout && !held) output = applyDimmerLimits(output, runtime.fixtures)')
   })
 })
