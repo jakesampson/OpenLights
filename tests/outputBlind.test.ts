@@ -6,7 +6,7 @@ const setChannels = vi.fn()
 ;(globalThis as any).requestAnimationFrame = vi.fn(() => 1)
 ;(globalThis as any).cancelAnimationFrame = vi.fn()
 
-import { getLastOutputChannels, sendImmediate, setBlindOutput, setFreezeOutput } from '../src/renderer/src/lib/output'
+import { configureTimelineOutput, getLastOutputChannels, sendImmediate, setBlindOutput, setFreezeOutput } from '../src/renderer/src/lib/output'
 
 describe('blind output', () => {
   beforeEach(() => { setBlindOutput(false); setChannels.mockClear(); sendImmediate({ 1: 10 }); setChannels.mockClear() })
@@ -34,5 +34,22 @@ describe('blind output', () => {
     sendImmediate({ 1: 200 })
     expect(getLastOutputChannels()[0]).toBe(10)
     setFreezeOutput(false, 0)
+  })
+
+  it('fades a timeline layer out to the live look, not the held frame', () => {
+    let clock = 0
+    const frames: Array<(now: number) => void> = []
+    ;(globalThis as any).performance = { now: () => clock }
+    ;(globalThis as any).requestAnimationFrame = vi.fn((cb: (now: number) => void) => { frames.push(cb); return frames.length })
+    setBlindOutput(true)
+    sendImmediate({ 1: 200 })
+    configureTimelineOutput({ 1: 255 }, 0)
+    expect(getLastOutputChannels()[0]).toBe(255)
+    configureTimelineOutput({}, 100)
+    clock = 100
+    while (frames.length) frames.shift()!(clock)
+    expect(getLastOutputChannels()[0]).toBe(200)
+    ;(globalThis as any).performance = { now: () => 0 }
+    ;(globalThis as any).requestAnimationFrame = vi.fn(() => 1)
   })
 })

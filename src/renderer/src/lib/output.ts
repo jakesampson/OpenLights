@@ -795,21 +795,21 @@ export function configureTimelineOutput(patch: Record<number, number>, fadeMs = 
   timelineFadeTarget = null
   if (fadeMs <= 0) { timeline = { ...patch }; flush(); return }
   const from = { ...timeline }, target = { ...patch }, start = performance.now()
-  const shown = preEffectStopOutput ?? { ...lastOutput }
+  const shown = preEffectStopOutput ?? { ...(blind && !runtime.blackout ? lastPreview : lastOutput) }
   timelineFadeTarget = target
   const channels = new Set([...Object.keys(from), ...Object.keys(target)].map(Number))
   const fallbackFor = (channel: number, underneath: Record<number, number>) =>
     from[channel] === undefined
       ? (shown[channel] ?? underneath[channel] ?? 0)
       : (underneath[channel] ?? 0)
-  const startUnderneath = composeBaseOutput(sequencePatch(performance.now()), effectPatch(performance.now()))
+  const startUnderneath = composeBaseOutput(sequencePatch(performance.now()), effectPatch(performance.now()), false)
   const startPatch: Record<number, number> = {}
   for (const channel of channels) startPatch[channel] = from[channel] ?? fallbackFor(channel, startUnderneath)
   timeline = startPatch
   flush()
   const tick = (now: number) => {
     const t = smoothstep(Math.max(0, Math.min(1, (now - start) / fadeMs)))
-    const underneath = composeBaseOutput(sequencePatch(now), effectPatch(now))
+    const underneath = composeBaseOutput(sequencePatch(now), effectPatch(now), false)
     const next: Record<number, number> = {}
     for (const channel of channels) {
       const fallback = fallbackFor(channel, underneath)
