@@ -1051,7 +1051,9 @@ export function TimelineStrip() {
                       className={`absolute left-0 top-0 h-[18px] w-full truncate rounded px-1 text-[10px] font-semibold leading-[18px] ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
                       style={{ backgroundColor: color, color: contrastingTextColor(color) }}
                     >{label}</span>
-                  ) : (
+                  ) : null}
+                  {isLength && <span className="absolute left-0 top-[18px] h-[6px] w-0.5" style={{ backgroundColor: color }} />}
+                  {isLength ? null : (
                     <>
                       <span
                         className={`absolute left-1/2 top-0 max-w-36 -translate-x-1/2 truncate whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold ${selectedMarkerId === marker.id ? 'outline outline-2 outline-white' : ''}`}
