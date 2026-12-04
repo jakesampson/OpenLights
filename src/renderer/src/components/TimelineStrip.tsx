@@ -95,26 +95,29 @@ export function TimelineStrip() {
   const [selectedSongId, setSelectedSongId] = useState<string | null>(null)
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null)
   const [snap, setSnap] = useState(true)
-  // The length handle appears only after the pointer rests on a
-  // marker's left or right edge for half a second.
+  // The length handle appears as soon as the pointer is on a marker's
+  // left or right edge (the left one only for markers with a length),
+  // and stays until the pointer moves well away from it.
   const [handleMarkerId, setHandleMarkerId] = useState<string | null>(null)
   const [handleLeft, setHandleLeft] = useState(0)
-  const edgeTimer = useRef<number | null>(null)
-  const edgeZone = useRef<string | null>(null)
-  const trackEdgeHover = (event: React.PointerEvent<HTMLElement>, markerId: string) => {
+  const [handleSide, setHandleSide] = useState<'left' | 'right'>('right')
+  const trackEdgeHover = (event: React.PointerEvent<HTMLElement>, marker: TimelineMarkerDef) => {
+    if (resizeDragRef.current) return
+    const container = event.currentTarget.getBoundingClientRect()
     const rect = (event.currentTarget.querySelector('[data-marker-body]') ?? event.currentTarget).getBoundingClientRect()
-    const bodyRight = rect.right - event.currentTarget.getBoundingClientRect().left
-    const x = event.clientX - rect.left
-    const zone = x <= 6 ? 'left' : x >= rect.width - 6 && x <= rect.width + 6 ? 'right' : null
-    const key = zone ? `${markerId}:${zone}` : null
-    if (key === edgeZone.current) return
-    edgeZone.current = key
-    if (edgeTimer.current !== null) { window.clearTimeout(edgeTimer.current); edgeTimer.current = null }
-    if (key) edgeTimer.current = window.setTimeout(() => { setHandleLeft(bodyRight); setHandleMarkerId(markerId) }, 500)
+    const dLeft = Math.abs(event.clientX - rect.left)
+    const dRight = Math.abs(event.clientX - rect.right)
+    const canLeft = marker.endSec !== undefined
+    const near = Math.min(canLeft ? dLeft : Infinity, dRight)
+    if (near <= 8) {
+      const side = canLeft && dLeft < dRight ? 'left' : 'right'
+      setHandleSide(side)
+      setHandleLeft((side === 'left' ? rect.left : rect.right) - container.left)
+      setHandleMarkerId(marker.id)
+    } else if (near > 16) setHandleMarkerId((cur) => cur === marker.id ? null : cur)
   }
   const clearEdgeHover = () => {
-    edgeZone.current = null
-    if (edgeTimer.current !== null) { window.clearTimeout(edgeTimer.current); edgeTimer.current = null }
+    if (resizeDragRef.current) return
     setHandleMarkerId(null)
   }
   const [playing, setPlaying] = useState(false)
@@ -161,8 +164,8 @@ export function TimelineStrip() {
   // dragMarker is the move; resizeMarker is the length being set —
   // endSec null means the edge was dragged back to the start, which
   // clears the length (back to a point marker) on release.
-  const [resizeMarker, setResizeMarker] = useState<{ id: string; endSec: number | null } | null>(null)
-  const resizeDragRef = useRef<{ id: string; startX: number; startEnd: number; startTime: number; moved: boolean } | null>(null)
+  const [resizeMarker, setResizeMarker] = useState<{ id: string; endSec: number | null; timeSec?: number } | null>(null)
+  const resizeDragRef = useRef<{ id: string; startX: number; startEnd: number; startTime: number; side: 'left' | 'right'; moved: boolean } | null>(null)
   const markerResizeMovedRef = useRef(false)
 
   const song: TimelineSongDef | null = useMemo(() => {
@@ -668,11 +671,11 @@ export function TimelineStrip() {
   // the edge back to the marker's start clears the length (back to a
   // point marker). A point marker's edge starts at its own time, so
   // dragging right from there creates the length.
-  const beginMarkerResize = (event: React.PointerEvent, marker: TimelineMarkerDef) => {
+  const beginMarkerResize = (event: React.PointerEvent, marker: TimelineMarkerDef, side: 'left' | 'right' = 'right') => {
     if (!editMode) return
     event.stopPropagation()
     event.preventDefault()
-    resizeDragRef.current = { id: marker.id, startX: event.clientX, startEnd: marker.endSec ?? marker.timeSec, startTime: marker.timeSec, moved: false }
+    resizeDragRef.current = { id: marker.id, startX: event.clientX, startEnd: marker.endSec ?? marker.timeSec, startTime: marker.timeSec, side, moved: false }
     setSelectedMarkerId(marker.id)
     openMarkerInspector(marker.id)
     try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId) } catch { /* synthetic events may not own the pointer */ }
@@ -686,6 +689,13 @@ export function TimelineStrip() {
     const dx = event.clientX - drag.startX
     if (Math.abs(dx) > 2) drag.moved = true
     if (!drag.moved) return
+    if (drag.side === 'left') {
+      let start = drag.startTime + (dx / rect.width) * duration
+      start = Math.max(0, Math.min(drag.startEnd - 0.05, start))
+      if (snap) start = Math.min(drag.startEnd - 0.05, snapToBeat(start, song?.bpm ?? 120))
+      setResizeMarker({ id: drag.id, timeSec: Math.max(0, start), endSec: drag.startEnd })
+      return
+    }
     let end = drag.startEnd + (dx / rect.width) * duration
     end = Math.max(drag.startTime, Math.min(duration, end))
     if (snap) end = snapToBeat(end, song?.bpm ?? 120)
@@ -704,7 +714,7 @@ export function TimelineStrip() {
     // A resize ends in a click on the marker: that click selects
     // only and must not seek (the move drag's flag, same pattern).
     markerResizeMovedRef.current = true
-    if (songId) useShowStore.getState().updateTimelineMarker(songId, drag.id, { endSec: resizeMarker.endSec ?? undefined })
+    if (songId) useShowStore.getState().updateTimelineMarker(songId, drag.id, { ...(resizeMarker.timeSec !== undefined ? { timeSec: resizeMarker.timeSec } : {}), endSec: resizeMarker.endSec ?? undefined })
     setResizeMarker(null)
   }
 
@@ -857,7 +867,7 @@ export function TimelineStrip() {
   const visibleMarkers = markers.map((m) => {
     let out = m
     if (dragMarker?.id === m.id) out = { ...out, timeSec: dragMarker.timeSec }
-    if (resizeMarker?.id === m.id) out = { ...out, endSec: resizeMarker.endSec ?? undefined }
+    if (resizeMarker?.id === m.id) out = { ...out, ...(resizeMarker.timeSec !== undefined ? { timeSec: resizeMarker.timeSec } : {}), endSec: resizeMarker.endSec ?? undefined }
     return out
   })
   // Overlapping length-markers render in separate sub-rows (Jake, 2
@@ -1068,7 +1078,7 @@ export function TimelineStrip() {
                   }}
                   onKeyDown={(event) => { if (event.key === 'Enter') selectMarker(marker) }}
                   onPointerDown={(event) => beginMarkerDrag(event, marker)}
-                  onPointerMove={(event) => { moveMarkerDrag(event); trackEdgeHover(event, marker.id) }}
+                  onPointerMove={(event) => { moveMarkerDrag(event); trackEdgeHover(event, marker) }}
                   onPointerLeave={clearEdgeHover}
                   onPointerUp={endMarkerDrag}
                   onPointerCancel={endMarkerDrag}
@@ -1109,12 +1119,12 @@ export function TimelineStrip() {
                     <span
                       aria-label={`Set length for marker ${label}`}
                       title="Drag to set a length"
-                      onPointerDown={(event) => beginMarkerResize(event, marker)}
+                      onPointerDown={(event) => beginMarkerResize(event, marker, handleSide)}
                       onPointerMove={moveMarkerResize}
                       onPointerUp={endMarkerResize}
                       onPointerCancel={endMarkerResize}
-                      className={`absolute top-0 bottom-0 z-20 w-1.5 cursor-ew-resize rounded`}
-                      style={{ left: handleLeft - 3, backgroundColor: color, border: '1px solid rgba(255,255,255,0.6)' }}
+                      className={`absolute top-0 bottom-0 z-20 w-2 cursor-ew-resize rounded`}
+                      style={{ left: handleLeft - 4, backgroundColor: color, border: '1px solid rgba(255,255,255,0.6)' }}
                     />
                   )}
                 </div>
