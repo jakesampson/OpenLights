@@ -10,7 +10,7 @@ import { encodeTimelineRef, TIMELINE_DROP_MIME, TIMELINE_REF_MIME } from '@share
 import { formatTimingMs, parseTimingMs } from '../lib/liveTiming'
 import { resolveCueValues } from '@shared/cueResolution'
 import { manualCrossfadeProgress } from '../lib/cueListPlayback'
-import { orderedCuelistItems } from '../lib/cueListEditing'
+import { orderedCuelistItems, type CueStepDropTarget } from '../lib/cueListEditing'
 import { enlargeCuelistToFitView } from '../lib/cuelistLayout'
 import { liveButtonBackground, liveButtonTextColor, liveControlButtonColor, LIGHTKEY_BUTTON_COLORS, DEFAULT_BUTTON_APPEARANCE_COLOR } from '../lib/liveButtonColor'
 import { controlBehavior, isFaderControl, isFlashControl, isLatchingControl } from '../lib/liveControlBehavior'
@@ -213,6 +213,8 @@ function InspectorSection({ id, title, open, onToggle, children, sectionRef }: {
   </section>
 }
 
+const CUE_STEP_MIME = 'application/x-openlights-cue-step'
+
 export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspectorWidth = 340, onInspectorWidthChange }: { masterOverlay?: boolean; toolbarHost?: HTMLElement | null; inspectorWidth?: number; onInspectorWidthChange?: (width: number) => void } = {}) {
   const {
     locked, show, presets, effects, activePresetIds, cueLists, setLivePages, setControlCue, selectLivePage, activeLivePageId,
@@ -379,6 +381,20 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
   const [aboutCuelists, setAboutCuelists] = useState<string | null>(null)
   const [renamingStep, setRenamingStep] = useState<{ listId: string; stepId: string } | null>(null)
   const [renamingList, setRenamingList] = useState<string | null>(null)
+  // Cuelist drag-to-reorder (Jake, 4 Dec 2026): the drop indicator and
+  // the drop itself. The payload is only readable on drop, so dragover
+  // checks the drag types.
+  const [stepDrop, setStepDrop] = useState<{ key: string; pos: 'before' | 'after' | 'into' } | null>(null)
+  const hasStepDrag = (event: React.DragEvent) => event.dataTransfer.types.includes(CUE_STEP_MIME)
+  const dropStep = (event: React.DragEvent, listId: string, target: CueStepDropTarget) => {
+    setStepDrop(null)
+    if (!hasStepDrag(event)) return
+    event.preventDefault(); event.stopPropagation()
+    try {
+      const payload = JSON.parse(event.dataTransfer.getData(CUE_STEP_MIME)) as { listId?: string; stepId?: string }
+      if (payload.listId === listId && payload.stepId) useShowStore.getState().moveCueStepTo(listId, payload.stepId, target)
+    } catch { /* not a cue step drag */ }
+  }
   const [renamingGroup, setRenamingGroup] = useState<{ listId: string; groupId: string } | null>(null)
   const [editingCell, setEditingCell] = useState<{ listId: string; stepId: string; field: 'hold' | 'fade' } | null>(null)
   const listMenuRef = useRef<HTMLDivElement>(null)
@@ -1737,13 +1753,13 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                         <button type="button" className="rounded border border-line px-2 py-1 hover:bg-panel" onClick={() => setAboutCuelists(aboutCuelists === list.id ? null : list.id)}>About Cuelists</button>
                         {aboutCuelists === list.id && <p className="text-dim">A cuelist recalls lighting cues in a predefined order. Right-click the cuelist and choose New Cue, then drag presets and sequences into the cue to build it (Guide ch.11, pp.189–191).</p>}
                       </div>
-                    ) : items.map((item) => {
+                    ) : <>{items.map((item) => {
                       if (item.kind === 'group') {
                         const group = item.group
                         const collapsed = collapsedGroups[group.id] === true
                         const memberIds = list.steps.filter((s) => s.groupId === group.id).map((s) => s.id)
                         const allSelected = memberIds.length > 0 && memberIds.every((id) => widgetSelectedSteps.includes(id))
-                        return <div key={`group:${group.id}`} className="flex items-center gap-1 py-1" style={{ paddingLeft: item.depth * 12 }}>
+                        return <div key={`group:${group.id}`} className={`flex items-center gap-1 py-1 ${stepDrop?.key === `group:${group.id}` ? 'bg-[#0A84FF]/30' : ''}`} style={{ paddingLeft: item.depth * 12 }} onDragOver={(event) => { if (hasStepDrag(event)) { event.preventDefault(); setStepDrop({ key: `group:${group.id}`, pos: 'into' }) } }} onDragLeave={() => setStepDrop((cur) => cur?.key === `group:${group.id}` ? null : cur)} onDrop={(event) => dropStep(event, list.id, { kind: 'group', id: group.id })}>
                           <button type="button" aria-label={collapsed ? `Expand ${group.name}` : `Collapse ${group.name}`} title={collapsed ? `Expand ${group.name}` : `Collapse ${group.name}`} onClick={() => setCollapsedGroups((prev) => ({ ...prev, [group.id]: !collapsed }))} className="w-4 shrink-0 rounded text-dim hover:bg-panel">{collapsed ? '▸' : '▾'}</button>
                           <span aria-hidden="true" className="shrink-0 text-dim">📁</span>
                           {renamingGroup?.groupId === group.id && renamingGroup.listId === list.id ? <input autoFocus aria-label="Group name" defaultValue={group.name} className="min-w-0 flex-1 rounded bg-bg p-0.5" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { const value = (e.target as HTMLInputElement).value.trim(); if (value) renameCueListGroup(list.id, group.id, value); setRenamingGroup(null) } else if (e.key === 'Escape') setRenamingGroup(null) }} onBlur={(e) => { const value = e.target.value.trim(); if (value) renameCueListGroup(list.id, group.id, value); setRenamingGroup(null) }} /> : <button type="button" aria-label={`Select ${group.name} cues`} title="Select this group's cues" onClick={() => setSelectedSteps({ listId: list.id, stepIds: allSelected ? [] : memberIds })} onDoubleClick={() => setRenamingGroup({ listId: list.id, groupId: group.id })} className="min-w-0 flex-1 truncate text-left font-semibold hover:bg-panel">{group.name}</button>}
@@ -1762,12 +1778,12 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                       const active = activeCueListId === list.id && current === index && cuePlaying && activeCueId === step.cue.id
                       const selected = widgetSelectedSteps.includes(step.id)
                       return (
-                        <div key={step.id} data-timeline-step={step.id} aria-label={stepCue?.name ?? 'Missing cue'} className={`grid cursor-default grid-cols-[16px_14px_minmax(0,1fr)_64px_72px_36px] items-center gap-1 rounded py-1 ${selected ? 'bg-[#0A84FF]/30 outline outline-1 outline-[#0A84FF]' : active ? 'bg-accent/20' : ''}`} style={{ paddingLeft: item.depth * 12 }} onClick={(event) => {
+                        <div key={step.id} data-timeline-step={step.id} aria-label={stepCue?.name ?? 'Missing cue'} className={`grid cursor-default grid-cols-[16px_14px_minmax(0,1fr)_64px_72px_36px] items-center gap-1 rounded py-1 ${selected ? 'bg-[#0A84FF]/30 outline outline-1 outline-[#0A84FF]' : active ? 'bg-accent/20' : ''} ${stepDrop?.key === step.id && stepDrop.pos === 'before' ? 'border-t-2 border-[#0A84FF]' : ''} ${stepDrop?.key === step.id && stepDrop.pos === 'after' ? 'border-b-2 border-[#0A84FF]' : ''}`} style={{ paddingLeft: item.depth * 12 }} onDragOver={(event) => { if (!hasStepDrag(event)) return; event.preventDefault(); const rect = event.currentTarget.getBoundingClientRect(); setStepDrop({ key: step.id, pos: event.clientY < rect.top + rect.height / 2 ? 'before' : 'after' }) }} onDragLeave={() => setStepDrop((cur) => cur?.key === step.id ? null : cur)} onDrop={(event) => { const rect = event.currentTarget.getBoundingClientRect(); dropStep(event, list.id, { kind: 'step', id: step.id, after: event.clientY >= rect.top + rect.height / 2 }) }} onClick={(event) => {
                           const additive = event.shiftKey || event.metaKey || event.ctrlKey
                           selectStep(step.id, additive)
                           // Clicking a step shows that step's cue Get Info (Jake, 2 Dec 2026): the panel follows the highlighted cue, whether it was open on the list or closed. Multi-select clicks (Shift/Cmd/Ctrl) only change the highlight — they pick several steps at once, so no single cue's inspector applies.
                           if (!additive) openStepInspector(list.id, step.id)
-                        }} onDoubleClick={() => goToCue(list.id, index)} onContextMenu={(event) => openWidgetMenu(event, step.id)} draggable={timelineMode === 'edit' && Boolean(stepCue)} onDragStart={(event) => {
+                        }} onDoubleClick={() => goToCue(list.id, index)} onContextMenu={(event) => openWidgetMenu(event, step.id)} draggable={Boolean(stepCue)} onDragEnd={() => setStepDrop(null)} onDragStart={(event) => {
                           // Dragging a cuelist step up onto the timeline
                           // (Jake, 2 Dec 2026): the strip makes a marker
                           // referencing this step's cue — editing the
@@ -1779,8 +1795,9 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                           // widget move. In timeline Playback mode no
                           // drag source is offered at all.
                           if (!stepCue) return
-                          event.dataTransfer.setData(TIMELINE_REF_MIME, encodeTimelineRef({ kind: 'step', listId: list.id, stepId: step.id }))
-                          event.dataTransfer.effectAllowed = 'copy'
+                          event.dataTransfer.setData(CUE_STEP_MIME, JSON.stringify({ listId: list.id, stepId: step.id }))
+                          if (timelineMode === 'edit') event.dataTransfer.setData(TIMELINE_REF_MIME, encodeTimelineRef({ kind: 'step', listId: list.id, stepId: step.id }))
+                          event.dataTransfer.effectAllowed = 'copyMove'
                         }}>
                           <input type="checkbox" aria-label={`Include ${stepCue?.name ?? 'cue'} in playback`} title={step.disabled ? 'Skipped during playback — check to include' : 'Included in playback — uncheck to skip'} checked={!step.disabled} onChange={() => updateCueStep(list.id, step.id, { disabled: !step.disabled ? true : undefined })} onClick={(event) => event.stopPropagation()} className="h-3.5 w-3.5 accent-[var(--accent)]" />
                           <span aria-hidden="true" className="w-3.5 text-center text-[10px] leading-none text-[#38bdf8]">{active ? '▶' : ''}</span>
@@ -1794,6 +1811,8 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                         </div>
                       )
                     })}
+                    <div aria-hidden="true" className={`min-h-6 flex-1 ${stepDrop?.key === 'end' ? 'border-t-2 border-[#0A84FF]' : ''}`} onDragOver={(event) => { if (hasStepDrag(event)) { event.preventDefault(); setStepDrop({ key: 'end', pos: 'into' }) } }} onDragLeave={() => setStepDrop((cur) => cur?.key === 'end' ? null : cur)} onDrop={(event) => dropStep(event, list.id, { kind: 'end' })} />
+                    </>}
                   </div>
                 </div>
                 {/* Transport (Guide ch.11, p.218): Go / Stop, Pause,

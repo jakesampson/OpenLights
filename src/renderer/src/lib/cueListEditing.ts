@@ -128,6 +128,51 @@ export function orderedCuelistItems(list: CueListDef): CuelistDisplayItem[] {
   return items
 }
 
+export type CueStepDropTarget =
+  | { kind: 'step'; id: string; after: boolean }
+  | { kind: 'group'; id: string }
+  | { kind: 'end' }
+
+/** Drag-and-drop in the cuelist (Jake, 4 Dec 2026): move a step before or
+ *  after another step (joining that step's group), onto a group header
+ *  (first in that group), or to the end (out of every group). Playback
+ *  order follows the new list order. Returns null when nothing changes. */
+export function moveCueStepTo(list: CueListDef, stepId: string, target: CueStepDropTarget): CueListDef | null {
+  const original = list.steps.findIndex((s) => s.id === stepId)
+  if (original < 0) return null
+  const step = list.steps[original]
+  const others = list.steps.filter((s) => s.id !== stepId)
+  let insert = others.length
+  let groupId: string | undefined
+  if (target.kind === 'step') {
+    if (target.id === stepId) return null
+    const at = others.findIndex((s) => s.id === target.id)
+    if (at < 0) return null
+    insert = at + (target.after ? 1 : 0)
+    groupId = others[at].groupId
+  } else if (target.kind === 'group') {
+    const group = list.groups?.find((g) => g.id === target.id)
+    if (!group) return null
+    groupId = group.id
+    const first = others.findIndex((s) => s.groupId === group.id)
+    if (first >= 0) insert = first
+    else if (group.afterStepId === null) insert = 0
+    else if (group.afterStepId) {
+      const at = others.findIndex((s) => s.id === group.afterStepId)
+      insert = at >= 0 ? at + 1 : others.length
+    }
+  }
+  const steps = [...others]
+  const { groupId: _old, ...rest } = step
+  steps.splice(insert, 0, groupId ? { ...rest, groupId } : rest)
+  const unchanged = steps.every((s, i) => s.id === list.steps[i].id) && step.groupId === groupId
+  if (unchanged) return null
+  // An empty group anchored below the moved step stays where it was.
+  const previousId = original > 0 ? list.steps[original - 1].id : null
+  const groups = list.groups?.map((g) => g.afterStepId === stepId ? { ...g, afterStepId: previousId } : g)
+  return { ...list, steps, ...(groups ? { groups } : {}) }
+}
+
 export type CueListCommand =
   | { type: 'add'; step: CueStepDef; index?: number }
   | { type: 'remove'; id: string }

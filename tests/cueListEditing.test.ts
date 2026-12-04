@@ -99,3 +99,23 @@ describe('cuelist groups (guide p.192)', () => {
     ])
   })
 })
+
+describe('moveCueStepTo', () => {
+  const step = (id: string, groupId?: string) => ({ id, groupId, fadeMs: 0, holdMs: 0, cue: { id, name: id } }) as never
+  const list = { id: 'l', name: 'L', steps: [step('a'), step('b', 'g'), step('c', 'g'), step('d')], groups: [{ id: 'g', name: 'G' }] } as never
+
+  it('reorders and joins the target step group', async () => {
+    const { moveCueStepTo } = await import('../src/renderer/src/lib/cueListEditing')
+    const next = moveCueStepTo(list, 'a', { kind: 'step', id: 'c', after: true })!
+    expect(next.steps.map((s) => s.id)).toEqual(['b', 'c', 'a', 'd'])
+    expect(next.steps[2].groupId).toBe('g')
+  })
+
+  it('moves onto a group header and out to the end', async () => {
+    const { moveCueStepTo } = await import('../src/renderer/src/lib/cueListEditing')
+    expect(moveCueStepTo(list, 'd', { kind: 'group', id: 'g' })!.steps.map((s) => s.id)).toEqual(['a', 'd', 'b', 'c'])
+    const out = moveCueStepTo(list, 'b', { kind: 'end' })!
+    expect(out.steps.map((s) => s.id)).toEqual(['a', 'c', 'd', 'b'])
+    expect(out.steps[3].groupId).toBeUndefined()
+  })
+})
