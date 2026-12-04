@@ -490,12 +490,14 @@ export default function App() {
   // channels are stripped from the layer), so without this the effect
   // chased in the default blue while the marker said red.
   const effectBaseValues = useMemo(() => {
-    const layer = timelineResolved.values
+    if (!timelineLayer.firedMarkerIds.length) return baseAttributeValues
+    const markers = show?.timelines?.find((t) => t.id === timelineLayer.songId)?.markers ?? []
+    const layer = resolveTimelineLayer(markers, timelineLayer.firedMarkerIds, show ?? null, cueLists, show?.fixtures ?? [], effects, false).values
     if (!Object.keys(layer).length) return baseAttributeValues
     const merged: Record<string, Record<string, number>> = { ...baseAttributeValues }
     for (const [fixtureId, attrs] of Object.entries(layer)) merged[fixtureId] = { ...(merged[fixtureId] ?? {}), ...attrs }
     return completePresetBaseColour(merged, show?.fixtures ?? [])
-  }, [baseAttributeValues, timelineResolved, show?.fixtures])
+  }, [baseAttributeValues, timelineLayer, show, cueLists, effects])
   const editingEffect = editingEffectId ? effects.find((e) => e.id === editingEffectId) : undefined
   const previewEffects = useMemo(
     () => withEditingEffectPreview(runtimeEffects, editingEffect),

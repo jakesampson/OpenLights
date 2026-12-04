@@ -153,7 +153,8 @@ export function resolveMarkerRefs(
   show: ShowDef | null,
   cueLists: CueListDef[],
   fixtures: FixtureDef[],
-  effects: EffectDef[]
+  effects: EffectDef[],
+  stripOwned = true
 ): ResolvedMarker {
   const presets = show?.presets ?? []
   const values: Record<string, Record<string, number>> = {}
@@ -186,7 +187,7 @@ export function resolveMarkerRefs(
     }
   }
   return {
-    values: stripEffectOwnedAttributes(values, effectIds, effects, fixtures),
+    values: stripOwned ? stripEffectOwnedAttributes(values, effectIds, effects, fixtures) : values,
     effectIds,
     sequenceIds
   }
@@ -210,14 +211,17 @@ export interface ResolvedTimelineLayer {
  *  across the whole layer, not just inside its own marker — a static
  *  dimmer from an earlier marker must not sit above a chase the
  *  later marker started (the per-marker strip in resolveMarkerRefs
- *  only covers values inside one marker). */
+ *  only covers values inside one marker). stripOwned false keeps the
+ *  effect-owned attributes — the colour source a running Dimmer
+ *  effect scales on a virtual-dimmer fixture. */
 export function resolveTimelineLayer(
   markers: TimelineMarkerDef[],
   firedMarkerIds: string[],
   show: ShowDef | null,
   cueLists: CueListDef[],
   fixtures: FixtureDef[],
-  effects: EffectDef[]
+  effects: EffectDef[],
+  stripOwned = true
 ): ResolvedTimelineLayer {
   const values: Record<string, Record<string, number>> = {}
   const effectIds: string[] = []
@@ -226,14 +230,14 @@ export function resolveTimelineLayer(
   for (const markerId of firedMarkerIds) {
     const marker = byId.get(markerId)
     if (!marker) continue
-    const resolved = resolveMarkerRefs(marker, show, cueLists, fixtures, effects)
+    const resolved = resolveMarkerRefs(marker, show, cueLists, fixtures, effects, stripOwned)
     for (const [fixtureId, attrs] of Object.entries(resolved.values)) {
       values[fixtureId] = { ...(values[fixtureId] ?? {}), ...attrs }
     }
     for (const id of resolved.effectIds) if (!effectIds.includes(id)) effectIds.push(id)
     for (const id of resolved.sequenceIds) if (!sequenceIds.includes(id)) sequenceIds.push(id)
   }
-  return { values: stripEffectOwnedAttributes(values, effectIds, effects, fixtures), effectIds, sequenceIds }
+  return { values: stripOwned ? stripEffectOwnedAttributes(values, effectIds, effects, fixtures) : values, effectIds, sequenceIds }
 }
 
 /** The effects the layer starts, deduplicated (for the runtime

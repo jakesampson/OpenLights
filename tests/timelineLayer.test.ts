@@ -111,6 +111,9 @@ describe('resolveMarkerRefs', () => {
     // owned too, so nothing static is left — only the effect runs.
     expect(resolved.values).toEqual({})
     expect(resolved.effectIds).toEqual(['fx-strobe'])
+    // stripOwned false keeps them — the effect's colour source.
+    const kept = resolveMarkerRefs(marker('m1', 5, [presetRef('preset-full'), { kind: 'effect', effectId: 'fx-strobe' }]), testShow(), cueLists, fixtures, effects, false)
+    expect(Object.keys(kept.values).length).toBeGreaterThan(0)
   })
 })
 
