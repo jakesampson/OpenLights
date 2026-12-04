@@ -272,7 +272,7 @@ app.on('before-quit', () => {
 })
 function saveLiveWindows() { fs.writeFileSync(liveWindowsFile, JSON.stringify([...liveWindows.values()].map(({ window, spec }) => ({ ...spec, width: window.getBounds().width, height: window.getBounds().height })))) }
 function openLiveWindow(spec: LiveWindowSpec) {
-  const window = new BrowserWindow({ width: spec.width, height: spec.height, minWidth: 640, minHeight: 480, title: 'OpenLights Live', icon: APP_ICON, webPreferences: { preload: path.join(__dirname, '../preload/index.js'), contextIsolation: true, nodeIntegration: false, sandbox: true } })
+  const window = new BrowserWindow({ width: spec.width, height: spec.height, minWidth: 640, minHeight: 480, title: 'OpenLights Live', icon: APP_ICON, webPreferences: { preload: path.join(__dirname, '../preload/index.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } })
   window.setMenuBarVisibility(false)
   const contentsId = window.webContents.id
   liveWindows.set(contentsId, { window, spec }); saveLiveWindows()
@@ -455,7 +455,9 @@ function createWindow() {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      // DMX, effects and the timeline run on renderer timers; a hidden or unfocused window must not throttle them.
+      backgroundThrottling: false
     },
     // macOS: hiddenInset draws the NATIVE traffic lights (red/yellow/
     // green) at the top-left of the header — the 'hidden' style used
@@ -527,6 +529,11 @@ ipcMain.on('window:set-titlebar-overlay', (_event, mode: unknown) => {
   if (process.platform === 'darwin' || !mainWindow) return
   mainWindow.setTitleBarOverlay(titleBarOverlayForScreen(mode as TitleBarOverlayMode))
 })
+
+// Keep timers running when the window is covered or minimised (Windows occlusion throttling).
+app.commandLine.appendSwitch('disable-renderer-backgrounding')
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
 
 app.whenReady().then(async () => {
   if (process.platform === 'darwin' && app.dock) app.dock.setIcon(nativeImage.createFromPath(APP_ICON))
