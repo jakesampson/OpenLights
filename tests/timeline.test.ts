@@ -270,6 +270,21 @@ describe('markerRowIndexes', () => {
     expect(rows.get('b')).toBe(1)
     expect(rows.get('c')).toBe(0)
   })
+  it('separates contained spans regardless of their input order', () => {
+    const rows = markerRowIndexes([marker('inner', 8, 12), marker('outer', 5, 20), marker('crossing', 19, 25)])
+    expect(rows.get('outer')).toBe(0)
+    expect(rows.get('inner')).toBe(1)
+    expect(rows.get('crossing')).toBe(1)
+  })
+  it('stacks markers that overlap a point marker label, but reuses the row at its edge', () => {
+    const rows = markerRowIndexes(
+      [marker('point', 5), marker('span', 8, 10), marker('later', 11, 12)],
+      new Map([['point', 6]])
+    )
+    expect(rows.get('point')).toBe(0)
+    expect(rows.get('span')).toBe(1)
+    expect(rows.get('later')).toBe(0)
+  })
 })
 
 describe('timelineDuration', () => {

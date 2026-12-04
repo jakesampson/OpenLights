@@ -136,4 +136,19 @@ describe('ProjectBar quit prompt', () => {
     expect(dialog()).toBeNull()
     expect(closeWindow).not.toHaveBeenCalled()
   })
+
+  it('does not close or mark newer edits saved when a pending save finishes', async () => {
+    let finish!: (result: { success: boolean; path: string }) => void
+    saveShow.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    await renderBar()
+    dirtyTheShow()
+    redDotClose()
+    clickButton('Save')
+    act(() => { useShowStore.getState().updateProject({ name: 'Newer edit' }) })
+    await act(async () => { finish({ success: true, path: '/tmp/Demo Show.json' }) })
+    expect(closeWindow).not.toHaveBeenCalled()
+    expect(useShowStore.getState().show?.name).toBe('Newer edit')
+    expect(dialog()).toBeTruthy()
+    expect(container?.textContent).toContain('Unsaved')
+  })
 })

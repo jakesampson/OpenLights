@@ -18,10 +18,30 @@ import { fixtureChannelMap } from '@shared/fixtureProfiles'
 let sequences: SequenceDef[] = []
 let sequencePresets: PresetDef[] = []
 const sequenceStarts = new Map<string, number>()
+let timelineClock: (() => number) | null = null
+let timelineEffectStarts: Record<string, number> = {}
+let timelineSequenceStarts: Record<string, number> = {}
+
+export function setTimelineClock(clock: (() => number) | null) {
+  timelineClock = clock
+  if (!clock) { timelineEffectStarts = {}; timelineSequenceStarts = {}; resetTimelineFade() }
+}
+
+export function configureTimelineAnimations(effectStarts: Record<string, number>, sequenceStartsById: Record<string, number>) {
+  timelineEffectStarts = effectStarts
+  timelineSequenceStarts = sequenceStartsById
+}
+
+function sequenceElapsed(sequenceId: string, now: number): number {
+  const timelineStart = timelineSequenceStarts[sequenceId]
+  if (timelineClock && timelineStart !== undefined) return Math.max(0, (timelineClock() - timelineStart) * 1000)
+  return now - (sequenceStarts.get(sequenceId) ?? now)
+}
+
 function sequencePatch(now: number): Record<number, number> {
   if (runtime.blackout || presetSuppressed) return {}
   const patch: Record<number, number> = {}
-  for (const sequence of sequences) Object.assign(patch, computeCueChannels(runtime.fixtures, { id: sequence.id, name: sequence.name, fadeMs: 0, fixtureValues: sequenceValues(sequence, sequencePresets, runtime.fixtures, now - (sequenceStarts.get(sequence.id) ?? now), 1, runtime.bpm) }, runtime.master))
+  for (const sequence of sequences) Object.assign(patch, computeCueChannels(runtime.fixtures, { id: sequence.id, name: sequence.name, fadeMs: 0, fixtureValues: sequenceValues(sequence, sequencePresets, runtime.fixtures, sequenceElapsed(sequence.id, now), 1, runtime.bpm) }, runtime.master))
   return patch
 }
 export function configureSequences(active: SequenceDef[], presets: PresetDef[] = []) {
@@ -47,7 +67,7 @@ export function completedSequenceIds(): string[] {
   return sequences.filter((sequence) => {
     const start = sequenceStarts.get(sequence.id)
     if (start === undefined) return false
-    return sequencePosition(sequence, now - start, 1, runtime.bpm).completed
+    return sequencePosition(sequence, sequenceElapsed(sequence.id, now), 1, runtime.bpm).completed
   }).map((sequence) => sequence.id)
 }
 let base: Record<number, number> = {}
@@ -337,13 +357,17 @@ function effectPatch(now: number): Record<number, number> {
   if (runtime.blackout || presetSuppressed) return {}
   if (!(runtime.effects.some((effect) => effect.enabled) || sequences.length > 0)) return {}
   const time = (now - effectStartedAt) / 1000
+  const songTime = timelineClock?.()
+  const timeSecondsById = songTime !== undefined
+    ? Object.fromEntries(Object.entries(timelineEffectStarts).map(([id, start]) => [id, Math.max(0, songTime - start)]))
+    : undefined
   return computeEffectPatch(
     runtime.fixtures,
     runtime.effects,
     time,
     runtime.bpm,
     runtime.master,
-    { movementPaths: runtime.movementPaths ?? [], baseValues: runtime.baseValues, activationSeeds: Object.fromEntries(effectActivationSeeds) }
+    { movementPaths: runtime.movementPaths ?? [], baseValues: runtime.baseValues, activationSeeds: Object.fromEntries(effectActivationSeeds), timeSecondsById }
   )
 }
 
@@ -789,12 +813,15 @@ export function configureLiveOutput(patch: Record<number, number>, fadeMs = 0) {
  *  difference: preEffectStopOutput is only READ here, never
  *  consumed — the live fade owns that snapshot, and a live fade
  *  starting later in the same commit must still find it. */
-export function configureTimelineOutput(patch: Record<number, number>, fadeMs = 0) {
+export function configureTimelineOutput(patch: Record<number, number>, fadeMs = 0, transitionTimeSec?: number) {
   if (timelineFadeFrame !== null && timelineFadeTarget && Object.keys(patch).length === Object.keys(timelineFadeTarget).length && Object.entries(patch).every(([channel, value]) => timelineFadeTarget?.[Number(channel)] === value)) return
   if (timelineFadeFrame !== null) { cancelAnimationFrame(timelineFadeFrame); timelineFadeFrame = null }
   timelineFadeTarget = null
   if (fadeMs <= 0) { timeline = { ...patch }; flush(); return }
   const from = { ...timeline }, target = { ...patch }, start = performance.now()
+  const elapsedAt = transitionTimeSec !== undefined && timelineClock
+    ? () => (timelineClock?.() ?? transitionTimeSec) * 1000 - transitionTimeSec * 1000
+    : (now: number) => now - start
   const shown = preEffectStopOutput ?? { ...(blind && !runtime.blackout ? lastPreview : lastOutput) }
   timelineFadeTarget = target
   const channels = new Set([...Object.keys(from), ...Object.keys(target)].map(Number))
@@ -805,10 +832,9 @@ export function configureTimelineOutput(patch: Record<number, number>, fadeMs = 
   const startUnderneath = composeBaseOutput(sequencePatch(performance.now()), effectPatch(performance.now()), false)
   const startPatch: Record<number, number> = {}
   for (const channel of channels) startPatch[channel] = from[channel] ?? fallbackFor(channel, startUnderneath)
-  timeline = startPatch
-  flush()
   const tick = (now: number) => {
-    const t = smoothstep(Math.max(0, Math.min(1, (now - start) / fadeMs)))
+    const elapsed = elapsedAt(now)
+    const t = smoothstep(Math.max(0, Math.min(1, elapsed / fadeMs)))
     const underneath = composeBaseOutput(sequencePatch(now), effectPatch(now), false)
     const next: Record<number, number> = {}
     for (const channel of channels) {
@@ -820,7 +846,13 @@ export function configureTimelineOutput(patch: Record<number, number>, fadeMs = 
     timelineFadeFrame = t < 1 ? requestAnimationFrame(tick) : null
     if (t >= 1) timelineFadeTarget = null
   }
-  timelineFadeFrame = requestAnimationFrame(tick)
+  timeline = startPatch
+  tick(start)
+}
+export function resetTimelineFade() {
+  if (timelineFadeFrame !== null) cancelAnimationFrame(timelineFadeFrame)
+  timelineFadeFrame = null
+  timelineFadeTarget = null
 }
 export function configureOverrideOutput(patch: Record<number, number>) { overrides = { ...patch }; flush() }
 export function configureLocateOutput(patch: Record<number, number>, durationMs = 2000) {

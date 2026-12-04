@@ -1,8 +1,6 @@
 // Save as Template dialog (Piece 6). Saves the current show — fixtures,
-// patch, Preview layout, groups, calibration — as a named template, so it
-// can start a new project from the welcome screen's templates row. The
-// template is a whole show; starting from it copies everything, including
-// cues. Templates live in localStorage (lib/templates.ts).
+// patch, Preview layout, groups, calibration — as a named template in
+// localStorage (lib/templates.ts).
 
 import { useState } from 'react'
 import { useShowStore } from '../stores/showStore'
@@ -32,7 +30,7 @@ export function SaveTemplateDialog({ onClose }: { onClose: () => void }) {
         </header>
         {saved ? (
           <div className="p-6">
-            <p className="text-sm">Template “{name.trim()}” saved. It appears in the welcome screen&apos;s templates row.</p>
+            <p className="text-sm">Template “{name.trim()}” saved.</p>
             <div className="mt-4 flex justify-end">
               <button type="button" className="rounded bg-accent px-3 py-1.5 text-xs font-semibold text-black" onClick={onClose}>Done</button>
             </div>

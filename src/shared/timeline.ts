@@ -201,13 +201,14 @@ export function markersActiveAt(markers: TimelineMarkerDef[], timeSec: number): 
  *  rows within the strip, like calendar events, so they stay
  *  readable. A point marker counts as a 1ms span, so two points at
  *  the same time — or a point inside a length-marker's span — also
- *  separate. Returns the row index per marker id (0 = the top row). */
-export function markerRowIndexes(markers: TimelineMarkerDef[]): Map<string, number> {
+ *  separate. Point markers can also provide their rendered width in seconds
+ *  so their labels do not overlap other markers. */
+export function markerRowIndexes(markers: TimelineMarkerDef[], pointWidthsSec?: ReadonlyMap<string, number>): Map<string, number> {
   const sorted = [...markers].sort((a, b) => a.timeSec - b.timeSec || a.id.localeCompare(b.id))
   const rowEnds: number[] = []
   const rows = new Map<string, number>()
   for (const marker of sorted) {
-    const end = marker.endSec ?? marker.timeSec + 0.001
+    const end = marker.endSec ?? marker.timeSec + Math.max(0.001, pointWidthsSec?.get(marker.id) ?? 0)
     let row = rowEnds.findIndex((rowEnd) => rowEnd <= marker.timeSec)
     if (row === -1) { row = rowEnds.length; rowEnds.push(end) } else { rowEnds[row] = end }
     rows.set(marker.id, row)

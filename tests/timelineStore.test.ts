@@ -64,14 +64,14 @@ describe('schema migration', () => {
     show.schemaVersion = 7
     show.timelines = [{
       id: 'song1', name: 'O Come', bpm: 113, markers: [{
-        id: 'm1', timeSec: 5,
+        id: 'm1', timeSec: 5, endSec: 6.75,
         cue: { id: 'cue-old', name: 'Old', presetIds: ['preset-red'], sequenceIds: ['seq1'], effectIds: ['fx1'], fixtureValues: {}, fadeMs: 700 }
       }]
     }]
     const migrated = migrateShow(show, [])
     expect(migrated.schemaVersion).toBe(8)
     expect(migrated.timelines![0].markers).toEqual([{
-      id: 'm1', timeSec: 5, fadeMs: 700,
+      id: 'm1', timeSec: 5, endSec: 6.75, fadeMs: 700,
       refs: [presetRef('preset-red'), { kind: 'sequence', sequenceId: 'seq1' }, { kind: 'effect', effectId: 'fx1' }]
     }])
   })

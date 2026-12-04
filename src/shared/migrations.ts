@@ -303,7 +303,7 @@ const steps: Record<number, (source: Document) => Document> = {
           refs.push({ kind: 'preset', presetId: preset.id })
         }
         if (!refs.length) continue
-        next.push({ id: marker.id, timeSec: typeof marker.timeSec === 'number' ? marker.timeSec : 0, fadeMs: typeof cue.fadeMs === 'number' ? cue.fadeMs : 1000, refs })
+        next.push({ id: marker.id, timeSec: typeof marker.timeSec === 'number' ? marker.timeSec : 0, ...(typeof marker.endSec === 'number' ? { endSec: marker.endSec } : {}), fadeMs: typeof cue.fadeMs === 'number' ? cue.fadeMs : 1000, refs })
       }
       song.markers = next
     }

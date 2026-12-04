@@ -63,15 +63,21 @@ afterEach(() => {
 })
 
 describe('WelcomeScreen (Project Browser)', () => {
-  it('lists recent projects and the Demo Show template, and opens a recent', async () => {
+  it('lists recent projects, offers opening a project file, and opens a recent', async () => {
     const loads: string[] = []
+    const commands: string[] = []
     window.addEventListener('openlights-load-show', (event) => { loads.push((event as CustomEvent<string>).detail) })
+    window.addEventListener('openlights-project-command', (event) => { commands.push((event as CustomEvent<string>).detail) })
     renderInRoot(<WelcomeScreen />)
     await act(async () => {})
     expect(text()).toContain('Gig Rig')
     expect(text()).toContain('Church')
-    expect(text()).toContain('Demo Show')
-    expect(text()).toContain('Built-in demo project')
+    expect(text()).not.toContain('Templates')
+    const open = [...(container?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Open Project')
+    act(() => { open?.click() })
+    expect(commands).toEqual(['open'])
+    act(() => { window.dispatchEvent(new CustomEvent('openlights-project-open-error', { detail: 'Could not open project' })) })
+    expect(text()).toContain('Could not open project')
     const buttons = [...(container?.querySelectorAll('button') ?? [])]
     const gig = buttons.find((b) => b.textContent?.includes('Gig Rig'))
     act(() => { gig?.click() })
@@ -87,24 +93,6 @@ describe('WelcomeScreen (Project Browser)', () => {
     act(() => { fresh?.click() })
     expect(useShowStore.getState().newProjectDialogOpen).toBe(true)
     expect(useShowStore.getState().newProjectTemplate).toBeNull()
-  })
-})
-
-describe('WelcomeScreen templates (Piece 6)', () => {
-  it('shows a saved user template and deletes it from the row', async () => {
-    const show = useShowStore.getState().show!
-    window.localStorage.setItem('openlights.templates', JSON.stringify([{ id: 't1', name: 'My Rig', createdAt: 1, show }]))
-    renderInRoot(<WelcomeScreen />)
-    await act(async () => {})
-    expect(text()).toContain('My Rig')
-    expect(text()).toContain('Saved template')
-    const del = container?.querySelector('[aria-label="Delete template My Rig"]') as HTMLElement
-    expect(del).not.toBeNull()
-    act(() => { del.click() })
-    expect(text()).not.toContain('My Rig')
-    expect(listUserTemplates()).toEqual([])
-    // The built-in Demo Show has no delete button.
-    expect(container?.querySelector('[aria-label^="Delete template"]')).toBeNull()
   })
 })
 

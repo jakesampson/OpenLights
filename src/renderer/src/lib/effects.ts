@@ -21,6 +21,7 @@ export interface EffectPatchOptions {
   activationSeed?: number
   activationSeeds?: Record<string, number>
   baseValues?: Record<string, Record<string, number>>
+  timeSecondsById?: Record<string, number>
 }
 
 /** Per-effect activation seeds for Random (Variable) orders (Guide p.151:
@@ -469,7 +470,7 @@ export function writeColourDimmer(
 export function computeEffectPatch(
   fixtures: FixtureDef[],
   effects: EffectDef[],
-  timeSeconds: number,
+  defaultTimeSeconds: number,
   bpm: number,
   master = 255,
   options: EffectPatchOptions = {}
@@ -479,6 +480,7 @@ export function computeEffectPatch(
   if (enabled.length === 0) return channels
 
   for (const effect of enabled) {
+    const timeSeconds = options.timeSecondsById?.[effect.id] ?? defaultTimeSeconds
     const ids = new Set(effect.fixtureIds)
     // An effect with no fixtures runs on nothing (Jake, 27 Nov 2026):
     // an empty fixtureIds used to mean "all fixtures" and is expanded

@@ -1,7 +1,5 @@
-// Project templates (Piece 5 welcome screen, Piece 6 save/load). A template
-// is a whole show — fixtures, patch, Preview layout, groups, calibration —
-// saved under a name and listed in the welcome screen's templates row, where
-// it starts a new project (LightKey Guide ch.4 p.26, video 03:40 frame).
+// Project templates (Piece 6 save/load). A template is a whole show —
+// fixtures, patch, Preview layout, groups, calibration — saved under a name.
 // User templates live in localStorage; no new Electron IPC is needed. The
 // built-in Demo Show is the one template that always exists.
 
@@ -23,8 +21,7 @@ function isShowTemplate(value: unknown): value is ShowTemplate {
     && !!t.show && typeof t.show === 'object' && Array.isArray((t.show as ShowDef).fixtures)
 }
 
-/** User-saved templates, newest first. Corrupt or foreign entries are
- *  skipped rather than breaking the welcome screen. */
+/** User-saved templates, newest first. Corrupt or foreign entries are skipped. */
 export function listUserTemplates(): ShowTemplate[] {
   try {
     const raw = localStorage.getItem(TEMPLATES_STORAGE_KEY)
@@ -45,8 +42,7 @@ export function deleteUserTemplate(id: string): void {
   localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(listUserTemplates().filter((t) => t.id !== id)))
 }
 
-/** The built-in template: the demo show shipped with the app, as LightKey's
- *  Project Browser shows its built-in demo projects (Guide p.26). */
+/** The built-in template: the demo show shipped with the app. */
 export function demoShowTemplate(demoShow: ShowDef): ShowTemplate {
   return { id: 'template:demo', name: 'Demo Show', createdAt: 0, show: demoShow }
 }

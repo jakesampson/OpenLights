@@ -157,11 +157,11 @@ interface ShowState {
   timelineLayer: TimelineLayerState
   /** A marker has fired: its references join the layer (moved to the
    *  end when already fired, so a re-fire wins again). */
-  applyTimelineMarker: (songId: string, markerId: string, fadeMs: number) => void
+  applyTimelineMarker: (songId: string, markerId: string, fadeMs: number, transitionTimeSec?: number) => void
   /** A length-marker's end was crossed: its references leave the
    *  layer, falling back to the underlying look over the marker's
    *  own fade. A marker that never fired is a no-op. */
-  expireTimelineMarker: (songId: string, markerId: string) => void
+  expireTimelineMarker: (songId: string, markerId: string, transitionTimeSec?: number) => void
   /** The timeline stopped or the track ended: the whole layer clears
    *  and the rig returns to the underlying look. */
   clearTimelineLayer: () => void
@@ -240,8 +240,7 @@ interface ShowState {
    *  lights on — a "Home" cue, created only when the show has no cues yet —
    *  activates it and exits the wizard to the Design view. */
   finishSetupWizard: () => void
-  /** Project Browser (the welcome screen, Guide p.26): shown on launch,
-   *  with Recent Projects and templates. UI-only. */
+  /** Project Browser welcome screen, shown on launch. UI-only. */
   welcomeOpen: boolean
   setWelcomeOpen: (open: boolean) => void
   /** New Project name dialog (Guide p.26: "Enter a name … then click
@@ -1109,7 +1108,8 @@ function dropMarkersFromLayer(layer: TimelineLayerState, removedMarkers: Timelin
   if (fired.length === layer.firedMarkerIds.length) return layer
   const removedFired = layer.firedMarkerIds.filter((id) => removedIds.has(id))
   const lastRemoved = removedMarkers.find((m) => m.id === removedFired[removedFired.length - 1])
-  return { ...layer, firedMarkerIds: fired, lastFiredMarkerId: fired[fired.length - 1] ?? null, fadeMs: lastRemoved?.fadeMs ?? layer.fadeMs }
+  const { transitionTimeSec: _transitionTimeSec, ...rest } = layer
+  return { ...rest, firedMarkerIds: fired, lastFiredMarkerId: fired[fired.length - 1] ?? null, fadeMs: lastRemoved?.fadeMs ?? layer.fadeMs }
 }
 
 export function nextFreeChannel(fixtures: FixtureDef[]): number {
@@ -3403,25 +3403,27 @@ const actions: ShowState = {
     return persistState(state, { timelines: (state.show!.timelines ?? []).map((item) => item.id === songId ? { ...item, markers: item.markers.filter((m) => m.id !== markerId) } : item) }, { timelineLayer: dropMarkersFromLayer(state.timelineLayer, [marker]), inspectorMarker: state.inspectorMarker?.markerId === markerId ? null : state.inspectorMarker })
   }),
 
-  applyTimelineMarker: (songId, markerId, fadeMs) => set((state) => {
+  applyTimelineMarker: (songId, markerId, fadeMs, transitionTimeSec) => set((state) => {
     const layer = state.timelineLayer.songId === songId
       ? state.timelineLayer
       : { ...emptyTimelineLayer(), songId }
+    const { transitionTimeSec: _transitionTimeSec, ...rest } = layer
     return {
       timelineLayer: {
-        ...layer,
+        ...rest,
         firedMarkerIds: [...layer.firedMarkerIds.filter((id) => id !== markerId), markerId],
         fadeMs,
-        lastFiredMarkerId: markerId
+        lastFiredMarkerId: markerId,
+        ...(transitionTimeSec === undefined ? {} : { transitionTimeSec })
       }
     }
   }),
 
-  expireTimelineMarker: (songId, markerId) => set((state) => {
+  expireTimelineMarker: (songId, markerId, transitionTimeSec) => set((state) => {
     if (state.timelineLayer.songId !== songId || !state.timelineLayer.firedMarkerIds.includes(markerId)) return state
     const marker = (state.show?.timelines ?? []).find((item) => item.id === songId)?.markers.find((m) => m.id === markerId)
     if (!marker) return state
-    return { timelineLayer: dropMarkersFromLayer(state.timelineLayer, [marker]) }
+    return { timelineLayer: { ...dropMarkersFromLayer(state.timelineLayer, [marker]), ...(transitionTimeSec === undefined ? {} : { transitionTimeSec }) } }
   }),
 
   clearTimelineLayer: () => set({ timelineLayer: emptyTimelineLayer() }),

@@ -1,21 +1,14 @@
-// Project Browser (Piece 5, Guide ch.4 p.26: "When you first start
-// Lightkey, the Project Browser appears. It shows a preview of the recently
-// used projects … and the built-in demo projects."). Shown on launch, with a
-// Recent Projects row and a templates row. Opening a recent reuses
-// ProjectBar's load flow (via the `openlights-load-show` event, so the
-// unsaved-changes prompt still applies); starting from a template opens the
-// New Project name dialog prefilled with the template name. Closing it
-// leaves the show underneath (the demo on launch).
+// Project Browser shown on launch. Opening a recent reuses ProjectBar's load
+// flow (via the `openlights-load-show` event, so the unsaved-changes prompt
+// still applies); opening a file uses ProjectBar's existing open command.
 
 import { useEffect, useState } from 'react'
-import { useShowStore, defaultShow } from '../stores/showStore'
-import { demoShowTemplate, deleteUserTemplate, listUserTemplates, type ShowTemplate } from '../lib/templates'
+import { useShowStore } from '../stores/showStore'
 import type { ShowMeta } from '../global'
 import lockupUrl from '../assets/openlights-lockup-on-dark.svg'
 
 export function WelcomeScreen() {
   const [recents, setRecents] = useState<ShowMeta[]>([])
-  const [templates, setTemplates] = useState<ShowTemplate[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
 
@@ -26,12 +19,20 @@ export function WelcomeScreen() {
         const shows = await window.electronAPI.listShows()
         if (!alive) return
         setRecents(shows)
-        setTemplates([demoShowTemplate(defaultShow), ...listUserTemplates()])
       } catch (e) { if (alive) setError(e instanceof Error ? e.message : String(e)) }
       finally { if (alive) setLoading(false) }
     }
     void load()
     return () => { alive = false }
+  }, [])
+
+  useEffect(() => {
+    const onOpenError = (event: Event) => {
+      const message = (event as CustomEvent<string>).detail
+      if (typeof message === 'string') setError(message)
+    }
+    window.addEventListener('openlights-project-open-error', onOpenError)
+    return () => window.removeEventListener('openlights-project-open-error', onOpenError)
   }, [])
 
   const openRecent = (path: string) => {
@@ -43,10 +44,9 @@ export function WelcomeScreen() {
     state.setNewProjectTemplate(null)
     state.setNewProjectDialogOpen(true)
   }
-  const startTemplate = (template: ShowTemplate) => {
-    const state = useShowStore.getState()
-    state.setNewProjectTemplate(template)
-    state.setNewProjectDialogOpen(true)
+  const openProject = () => {
+    setError(null)
+    window.dispatchEvent(new CustomEvent('openlights-project-command', { detail: 'open' }))
   }
 
   // The overlay must be a solid full-screen scrim (19 Nov 2026, Jake's
@@ -104,6 +104,7 @@ export function WelcomeScreen() {
 
         <div className="mt-6 flex gap-2">
           <button type="button" className="rounded bg-accent px-4 py-2 text-sm font-semibold text-black" onClick={newProject}>New Project</button>
+          <button type="button" className="btn-theme text-sm" onClick={openProject}>Open Project</button>
         </div>
 
         {error && <p role="alert" className="mt-4 text-sm text-red-300">{error}</p>}
@@ -111,7 +112,7 @@ export function WelcomeScreen() {
         <section className="mt-8">
           <h2 className="text-xs font-semibold uppercase tracking-wide text-dim">Recent Projects</h2>
           {loading ? <p className="mt-2 text-sm text-dim">Loading…</p>
-          : recents.length === 0 ? <p className="mt-2 text-sm text-dim">No recent projects yet — start a new project or open a template.</p>
+          : recents.length === 0 ? <p className="mt-2 text-sm text-dim">No recent projects yet — create a new project or open an existing one.</p>
           : <ul className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
             {recents.map((recent) => (
               <li key={recent.path}>
@@ -122,23 +123,6 @@ export function WelcomeScreen() {
               </li>
             ))}
           </ul>}
-        </section>
-
-        <section className="mt-8">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-dim">Templates</h2>
-          <ul className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
-            {templates.map((template) => (
-              <li key={template.id} className="relative">
-                <button type="button" onClick={() => startTemplate(template)} className="block w-full rounded border border-line bg-panel p-3 text-left hover:border-accent">
-                  <span className="block truncate text-sm font-semibold">{template.name}</span>
-                  <span className="mt-1 block text-xs text-dim">{template.id === 'template:demo' ? 'Built-in demo project' : 'Saved template'}</span>
-                </button>
-                {template.id !== 'template:demo' && (
-                  <button type="button" aria-label={`Delete template ${template.name}`} title={`Delete template ${template.name}`} className="absolute right-1 top-1 rounded bg-panel2 px-1 text-xs text-dim" onClick={(event) => { event.stopPropagation(); deleteUserTemplate(template.id); setTemplates((current) => current.filter((t) => t.id !== template.id)) }}>×</button>
-                )}
-              </li>
-            ))}
-          </ul>
         </section>
       </div>
       </div>

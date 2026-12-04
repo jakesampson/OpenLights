@@ -100,6 +100,24 @@ describe('restore autosave', () => {
     expect(saveShow).not.toHaveBeenCalled()
   })
 
+  it('keeps restore changes dirty while a previous autosave is pending and saves the newer snapshot', async () => {
+    let finish!: (result: { success: boolean; path: string }) => void
+    saveShow.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    setupShow('restore')
+    await renderBar()
+    act(() => { useShowStore.getState().setLiveValue('btn-fullon', 255) })
+    await advance(1600)
+    act(() => { useShowStore.getState().setLiveValue('btn-fullon', 0) })
+    await advance(1600)
+    expect(saveShow).toHaveBeenCalledTimes(1)
+    await act(async () => { finish({ success: true, path: '/tmp/Demo Show.json' }) })
+    expect(container?.textContent).toContain('Unsaved')
+    act(() => { window.dispatchEvent(new Event('beforeunload')) })
+    expect(container?.querySelector('[role="dialog"][aria-label="Unsaved project changes"]')).toBeTruthy()
+    await advance(1600)
+    expect(savedStartups().at(-1)).toMatchObject({ liveValues: {} })
+  })
+
   it('startupSnapshotJson canonicalises key order', () => {
     expect(startupSnapshotJson({ mode: 'restore', presetIds: ['b', 'a'], liveValues: { y: 255, x: 90 }, pageId: 'p', cueId: null }))
       .toBe(startupSnapshotJson({ mode: 'restore', presetIds: ['a', 'b'], liveValues: { x: 90, y: 255 }, pageId: 'p', cueId: null }))

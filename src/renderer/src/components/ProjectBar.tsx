@@ -50,9 +50,28 @@ export function ProjectBar() {
   // state — showForSave() builds it from the session at save time.
   const savedStartupRef = useRef<string>(startupSnapshotJson(useShowStore.getState().show?.startup))
   const saveRef = useRef<() => void>(() => undefined)
+  const savingRef = useRef(false)
+  const [saving, setSaving] = useState(false)
+
+  const beginSave = () => {
+    if (savingRef.current) return false
+    savingRef.current = true
+    setSaving(true)
+    return true
+  }
+  const endSave = () => {
+    savingRef.current = false
+    setSaving(false)
+  }
+
+  const isDirty = () => {
+    const state = useShowStore.getState()
+    return hasUnsavedChanges(state.show, savedSnapshotRef.current)
+      || (state.show?.startup?.mode === 'restore' && startupSnapshotJson(state.showForSave()?.startup) !== savedStartupRef.current)
+  }
 
   const requestTransition = (action: () => void) => {
-    if (transitionDecision(hasUnsavedChanges(useShowStore.getState().show, savedSnapshotRef.current)) === 'prompt') { setPendingTransition(() => action); setOpen(true) }
+    if (transitionDecision(isDirty()) === 'prompt') { setPendingTransition(() => action); setOpen(true) }
     else action()
   }
   const applySavedName = (path: string, showId: string) => {
@@ -61,6 +80,17 @@ export function ProjectBar() {
       const name = projectNameFromPath(path)
       if (name && current.name !== name) useShowStore.getState().updateProject({ name })
     }
+  }
+
+  const recordSavedSnapshot = (snapshot: ShowDef, savedShow: ShowDef, path?: string) => {
+    const current = useShowStore.getState().show
+    if (current?.id !== snapshot.id) return false
+    const changedDuringSave = JSON.stringify(current) !== JSON.stringify(snapshot)
+    if (path && current.name === snapshot.name) applySavedName(path, snapshot.id)
+    const savedName = path ? projectNameFromPath(path) || snapshot.name : snapshot.name
+    savedSnapshotRef.current = JSON.stringify(changedDuringSave ? { ...snapshot, name: savedName } : useShowStore.getState().show)
+    savedStartupRef.current = startupSnapshotJson(savedShow.startup)
+    return true
   }
 
   const refreshList = async () => {
@@ -89,22 +119,31 @@ export function ProjectBar() {
 
   const handleSave = async () => {
     if (!show || !window.electronAPI) return false
-    const result = await window.electronAPI.saveShow(
-      { ...useShowStore.getState().showForSave(), updatedAt: Date.now() },
-      currentPath ?? undefined
-    )
-    if (result.success) {
-      if (result.path) applySavedName(result.path, show.id)
-      savedSnapshotRef.current = JSON.stringify(useShowStore.getState().show)
-      savedStartupRef.current = startupSnapshotJson(useShowStore.getState().showForSave()?.startup)
-      setCurrentPath(result.path ?? null)
-      setStatus('Saved')
-      refreshList()
-      return true
-    } else {
-      setStatus(result.error ?? 'Save failed')
+    if (!beginSave()) { setStatus('A save is already in progress'); return false }
+    try {
+      const snapshot = useShowStore.getState().show
+      const savedShow = useShowStore.getState().showForSave()
+      if (!snapshot || !savedShow) return false
+      const result = await window.electronAPI.saveShow(
+        { ...savedShow, updatedAt: Date.now() },
+        currentPath ?? undefined
+      )
+      if (result.success) {
+        if (!recordSavedSnapshot(snapshot, savedShow, result.path)) return false
+        setCurrentPath(result.path ?? null)
+        const clean = !isDirty()
+        setStatus(clean ? 'Saved' : 'Saved; newer changes remain unsaved')
+        refreshList()
+        return clean
+      } else {
+        setStatus(result.error ?? 'Save failed')
+        return false
+      }
+    } catch (error) {
+      console.error('Save failed', error)
+      setStatus(error instanceof Error ? `Save failed: ${error.message}` : 'Save failed')
       return false
-    }
+    } finally { endSave() }
   }
 
   saveRef.current = handleSave
@@ -134,39 +173,56 @@ export function ProjectBar() {
   // stale — a look turned off before quitting would come back lit on the
   // next open (Jake, 27 Nov 2026, "Full On keeps activating").
   useEffect(() => {
-    if (!show) return
+    if (!show || saving) return
     const liveDirty = show.startup?.mode === 'restore' && startupSnapshotJson(useShowStore.getState().showForSave()?.startup) !== savedStartupRef.current
     if (JSON.stringify(show) === savedSnapshotRef.current && !liveDirty) return
     const timer = window.setTimeout(async () => {
-      const snapshot = useShowStore.getState().show
-      if (!snapshot || !window.electronAPI) return
-      const result = await window.electronAPI.saveShow(
-        { ...useShowStore.getState().showForSave(), updatedAt: Date.now() },
-        currentPath ?? undefined
-      )
-      if (result.success) {
-        if (result.path) applySavedName(result.path, snapshot.id)
-        savedSnapshotRef.current = JSON.stringify(useShowStore.getState().show)
-        savedStartupRef.current = startupSnapshotJson(useShowStore.getState().showForSave()?.startup)
-        if (result.path) setCurrentPath(result.path)
-        setStatus('Autosaved')
-        refreshList()
-      }
+      if (!window.electronAPI) return
+      if (!beginSave()) return
+      try {
+        const snapshot = useShowStore.getState().show
+        const savedShow = useShowStore.getState().showForSave()
+        if (!snapshot || !savedShow || !window.electronAPI) return
+        const result = await window.electronAPI.saveShow(
+          { ...savedShow, updatedAt: Date.now() },
+          currentPath ?? undefined
+        )
+        if (result.success) {
+          if (!recordSavedSnapshot(snapshot, savedShow, result.path)) return
+          if (result.path) setCurrentPath(result.path)
+          setStatus(isDirty() ? 'Autosaved; newer changes remain unsaved' : 'Autosaved')
+          refreshList()
+        } else {
+          setStatus(result.error ?? 'Autosave failed')
+        }
+      } catch (error) {
+        console.error('Autosave failed', error)
+        setStatus(error instanceof Error ? `Autosave failed: ${error.message}` : 'Autosave failed')
+      } finally { endSave() }
     }, 1500)
     return () => window.clearTimeout(timer)
-  }, [show, currentPath, activeLiveValues, activePresetIds, activeCueId])
+  }, [show, currentPath, activeLiveValues, activePresetIds, activeCueId, saving])
 
   const handleSaveAs = async () => {
     if (!show || !window.electronAPI) return
-    const result = await window.electronAPI.saveShowAs(useShowStore.getState().showForSave(), currentPath ?? undefined)
-    if (result.success && !result.canceled) {
-      if (result.path) applySavedName(result.path, show.id)
-      savedSnapshotRef.current = JSON.stringify(useShowStore.getState().show)
-      savedStartupRef.current = startupSnapshotJson(useShowStore.getState().showForSave()?.startup)
-      setCurrentPath(result.path ?? null)
-      setStatus('Saved')
-      refreshList()
-    }
+    if (!beginSave()) { setStatus('A save is already in progress'); return }
+    try {
+      const snapshot = useShowStore.getState().show
+      const savedShow = useShowStore.getState().showForSave()
+      if (!snapshot || !savedShow) return
+      const result = await window.electronAPI.saveShowAs(savedShow, currentPath ?? undefined)
+      if (result.success && !result.canceled) {
+        if (!recordSavedSnapshot(snapshot, savedShow, result.path)) return
+        setCurrentPath(result.path ?? null)
+        setStatus(isDirty() ? 'Saved; newer changes remain unsaved' : 'Saved')
+        refreshList()
+      } else if (!result.canceled) {
+        setStatus(result.error ?? 'Save failed')
+      }
+    } catch (error) {
+      console.error('Save failed', error)
+      setStatus(error instanceof Error ? `Save failed: ${error.message}` : 'Save failed')
+    } finally { endSave() }
   }
 
   const handleLoad = async (path: string) => {
@@ -198,10 +254,15 @@ export function ProjectBar() {
       savedStartupRef.current = startupSnapshotJson(loaded.startup)
       setCurrentPath(result.path ?? null)
       setStatus('Opened')
+      useShowStore.getState().setWelcomeOpen(false)
       refreshList()
       setOpen(false)
     } else {
-      setStatus(result.error ?? 'Open failed')
+      const message = result.error ?? 'Open failed'
+      setStatus(message)
+      if (useShowStore.getState().welcomeOpen) {
+        window.dispatchEvent(new CustomEvent('openlights-project-open-error', { detail: message }))
+      }
     }
   }
 
@@ -216,7 +277,7 @@ export function ProjectBar() {
 
   useEffect(() => {
     const beforeClose = (event: BeforeUnloadEvent) => {
-      if (allowCloseRef.current || !hasUnsavedChanges(useShowStore.getState().show, savedSnapshotRef.current)) return
+      if (allowCloseRef.current || !isDirty()) return
       event.preventDefault(); event.returnValue = false as unknown as string
       requestTransition(() => { allowCloseRef.current = true; window.electronAPI.closeWindow() })
     }
@@ -322,7 +383,7 @@ export function ProjectBar() {
   // Persistent save state in the top bar (LightKey: an operator must see at a
   // glance whether the show on screen is saved). Derived from the saved
   // snapshot, so it turns to Unsaved on any edit and back on save/autosave.
-  const dirty = hasUnsavedChanges(show, savedSnapshotRef.current)
+  const dirty = isDirty()
   return (
     <div className="relative" ref={rootRef}>
       {savePrompt}

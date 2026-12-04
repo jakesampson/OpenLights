@@ -26,6 +26,7 @@ export interface TimelineLayerState {
   /** Fade (ms) of the last marker to fire — the transition into the layer's current values. */
   fadeMs: number
   lastFiredMarkerId: string | null
+  transitionTimeSec?: number
 }
 
 export const emptyTimelineLayer = (): TimelineLayerState => ({

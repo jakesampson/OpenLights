@@ -1,8 +1,8 @@
 import { useShowStore } from '../src/renderer/src/stores/showStore'
 import { expect, it, vi } from 'vitest'
-import type { SequenceDef } from '../src/shared/types'
+import type { EffectDef, SequenceDef } from '../src/shared/types'
 import { sequenceOrder, sequencePosition } from '../src/renderer/src/lib/sequenceClock'
-import { configureSequences, configureEffects, sendImmediate } from '../src/renderer/src/lib/output'
+import { configureSequences, configureEffects, sendImmediate, setTimelineClock, configureTimelineAnimations } from '../src/renderer/src/lib/output'
 const send = vi.fn(); let frame: (now: number) => void
 vi.stubGlobal('window', { electronAPI: { setChannels: send } }); vi.stubGlobal('cancelAnimationFrame', vi.fn()); vi.stubGlobal('requestAnimationFrame', vi.fn((fn) => { frame = fn; return 1 }))
 const sequence: SequenceDef = { id: 's', name: 'S', order: 'forward', loop: true, timing: 'manual', stepsPerBeat: 1, steps: [0, 100, 200].map((v, i) => ({ id: String(i), name: String(i), fixtureValues: { f: { intensity: v } }, presetIds: [], fadeMs: 0, holdMs: 1000 })) }
@@ -35,4 +35,54 @@ it('uses seconds or beat timing at 120 BPM with per-step lengths and rate multip
   expect(sequencePosition(fading, 1500).mix).toBe(0.5)
   const beatFading = { ...fading, timing: 'beat' as const, steps: fading.steps.map((s) => ({ ...s, fadeMs: 200 })) }
   expect(sequencePosition(beatFading, 600, 1, 120)).toMatchObject({ index: 0, nextIndex: 1, mix: 0.5 })
+})
+
+it('holds and seeks timeline sequences on the song clock without changing live sequences', () => {
+  const now = vi.spyOn(performance, 'now').mockReturnValue(0)
+  let songTime = 11
+  setTimelineClock(() => songTime)
+  configureTimelineAnimations({}, { s: 10 })
+  configureEffects({ fixtures: [{ id: 'f', name: 'F', type: 'dimmer', channelStart: 1, channels: 1 }], effects: [], blackout: false, master: 255 })
+  configureSequences([sequence])
+  frame(1000)
+  expect(send.mock.calls.at(-1)![0][1]).toBe(100)
+  frame(9000)
+  expect(send.mock.calls.at(-1)![0][1]).toBe(100)
+  songTime = 12.2
+  frame(10000)
+  expect(send.mock.calls.at(-1)![0][1]).toBe(200)
+  configureTimelineAnimations({}, {})
+  frame(1000)
+  expect(send.mock.calls.at(-1)![0][1]).toBe(100)
+  configureSequences([])
+  setTimelineClock(null)
+  now.mockRestore()
+})
+
+it('holds a timeline effect while an independently owned effect keeps running', () => {
+  const now = vi.spyOn(performance, 'now').mockReturnValue(0)
+  let songTime = 10.75
+  const fx = (id: string, fixtureId: string): EffectDef => ({
+    id, name: id, fixtureIds: [fixtureId], attribute: 'intensity', waveform: 'sine',
+    speed: 1, syncToBpm: false, size: 128, offset: 128, phaseSpread: 0, enabled: true
+  })
+  setTimelineClock(() => songTime)
+  configureTimelineAnimations({ timeline: 10 }, {})
+  configureEffects({
+    fixtures: [
+      { id: 'f1', name: 'F1', type: 'dimmer', channelStart: 1, channels: 1 },
+      { id: 'f2', name: 'F2', type: 'dimmer', channelStart: 2, channels: 1 }
+    ],
+    effects: [fx('timeline', 'f1'), fx('live', 'f2')], blackout: false, master: 255
+  })
+  frame(250)
+  expect(send.mock.calls.at(-1)![0]).toMatchObject({ 1: 0, 2: 255 })
+  frame(5000)
+  expect(send.mock.calls.at(-1)![0]).toMatchObject({ 1: 0, 2: 128 })
+  songTime = 11.25
+  frame(6000)
+  expect(send.mock.calls.at(-1)![0][1]).toBe(255)
+  configureEffects({ fixtures: [], effects: [], blackout: false, master: 255 })
+  setTimelineClock(null)
+  now.mockRestore()
 })

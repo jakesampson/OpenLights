@@ -2,6 +2,8 @@
 
 ## Decisions
 
+- Timeline cue crossings, timeline-only effects, sequences and fades follow the audio element's clock. Pausing holds their progress; seeking applies the active look immediately rather than reconstructing an in-progress fade. Effects and sequences also owned by Live retain their independent clock. A short cue entirely missed during a renderer stall is reported instead of being replayed late. Timing is still subject to renderer scheduling, the 40 Hz DMX output pump and hardware latency; verify the complete audio/lighting rig before a live show.
+
 - Electron's runtime name is set to OpenLights and macOS receives the generated icon through `app.dock.setIcon`, so development/preview builds no longer appear as “Electron” in the menu bar or Dock. The pre-existing user-data directory is captured before renaming the runtime to avoid moving or hiding existing show files.
 
 - The title-bar close control is an explicit Quit OpenLights action. It now uses a dedicated IPC shutdown path that releases DMX, tells the renderer to stand down its beforeunload guard, and then quits Electron; project/window-close behavior remains separate.

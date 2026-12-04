@@ -23,7 +23,7 @@ import { DmxAutoConnect } from './components/DmxConnection'
 import { SettingsDialog, type SettingsTabId } from './components/SettingsDialog'
 import { ViewSwitch } from './components/ViewSwitch'
 import { BottomPlayback } from './components/BottomPlayback'
-import { configureSequences, configureEffects, configurePresetOutput, configureLiveOutput, configureOverrideOutput, configureTimelineOutput } from './lib/output'
+import { configureSequences, configureEffects, configurePresetOutput, configureLiveOutput, configureOverrideOutput, configureTimelineOutput, configureTimelineAnimations } from './lib/output'
 import { computeCueChannels, isDimmerAttribute } from './lib/automationRuntime'
 import { resolveCue, resolveCueValues, fanPresetFixtureValues } from '@shared/cueResolution'
 import { effectiveIntensityLevels, liveIntensityLevels, withEffectiveIntensity, type FixtureValuePatch } from './lib/effectiveIntensity'
@@ -39,7 +39,7 @@ import { configureAmbienceFixtures } from './lib/ndiAmbience'
 import { ensureNdiSession, getNdiSessionState, initNdiSession, setSessionActive, useNdiSession } from './lib/ndiSession'
 import { findNdiScreen } from '@shared/ndiAmbience'
 import { activeOwnedEffects, cueEffectOwnedChannels, stripEffectOwnedAttributes, withEditingEffectPreview } from './lib/effectOwnership'
-import { resolveTimelineLayer } from './lib/timelineLayer'
+import { resolveMarkerRefs, resolveTimelineLayer } from './lib/timelineLayer'
 import { dimmerEffectOwnedChannels, liveBaseValues, stripOwnedDimmerChannels } from './lib/effectDimmerOwnership'
 import { ContextMenu } from './components/ContextMenu'
 import { OverridesField } from './components/OverridesField'
@@ -513,6 +513,29 @@ export default function App() {
   )
 
   useEffect(() => {
+    const activeCue = resolveActiveCue({ show, cueLists, activeCueRef })
+    const liveEffects = activeOwnedEffects(effects, {
+      presets: activePresetIds,
+      sequences: activeSequenceIds,
+      cues: activeLiveValues,
+      liveEffects: [...activeLiveEffectIds(show?.livePages, activeLiveValues), ...activeCueEffectIds(show?.livePages, activeLiveValues), ...(activeCue?.effectIds ?? [])]
+    })
+    const liveEffectIds = new Set(liveEffects.filter((effect) => effect.enabled).map((effect) => effect.id))
+    const liveSequenceIds = new Set([...activeSequenceIds, ...activeCueSequenceIds(show?.livePages, activeLiveValues, collectInlineCues(show, cueLists)), ...(activeCue?.sequenceIds ?? [])])
+    const markers = show?.timelines?.find((item) => item.id === timelineLayer.songId)?.markers ?? []
+    const effectStarts: Record<string, number> = {}
+    const sequenceStarts: Record<string, number> = {}
+    for (const id of timelineLayer.firedMarkerIds) {
+      const marker = markers.find((item) => item.id === id)
+      if (!marker) continue
+      const resolved = resolveMarkerRefs(marker, show, cueLists, show?.fixtures ?? [], effects)
+      for (const effectId of resolved.effectIds) if (!liveEffectIds.has(effectId) && effectStarts[effectId] === undefined) effectStarts[effectId] = marker.timeSec
+      for (const sequenceId of resolved.sequenceIds) if (!liveSequenceIds.has(sequenceId) && sequenceStarts[sequenceId] === undefined) sequenceStarts[sequenceId] = marker.timeSec
+    }
+    configureTimelineAnimations(effectStarts, sequenceStarts)
+  }, [show, cueLists, effects, activeCueRef, activePresetIds, activeSequenceIds, activeLiveValues, timelineLayer])
+
+  useEffect(() => {
     // The chooser preview runs last so it wins over a stored effect on
     // the same channels — what the user is previewing is what they see.
     // It is session-only (never in show.effects), so it can never be
@@ -705,7 +728,7 @@ export default function App() {
     // marker firing, the layer clearing, a fired marker deleted —
     // which fades back over that marker's fadeMs); an underlying look
     // change re-merges the layer immediately.
-    configureTimelineOutput(stripOwnedDimmerChannels(patch, ownedDimmerChannels), firedChanged ? timelineLayer.fadeMs : 0)
+    configureTimelineOutput(stripOwnedDimmerChannels(patch, ownedDimmerChannels), firedChanged ? timelineLayer.fadeMs : 0, firedChanged ? timelineLayer.transitionTimeSec : undefined)
   }, [show?.fixtures, baseAttributeValues, timelineResolved, master, ownedDimmerChannels, timelineLayer, effects])
 
   useEffect(() => {

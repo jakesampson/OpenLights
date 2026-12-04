@@ -6,7 +6,7 @@ const setChannels = vi.fn()
 ;(globalThis as any).requestAnimationFrame = vi.fn(() => 1)
 ;(globalThis as any).cancelAnimationFrame = vi.fn()
 
-import { configureTimelineOutput, getLastOutputChannels, sendImmediate, setBlindOutput, setFreezeOutput } from '../src/renderer/src/lib/output'
+import { configureTimelineOutput, getLastOutputChannels, sendImmediate, setBlindOutput, setFreezeOutput, setTimelineClock } from '../src/renderer/src/lib/output'
 
 describe('blind output', () => {
   beforeEach(() => { setBlindOutput(false); setChannels.mockClear(); sendImmediate({ 1: 10 }); setChannels.mockClear() })
@@ -53,6 +53,25 @@ describe('blind output', () => {
     while (frames.length) frames.shift()!(clock)
     expect(getLastOutputChannels()[0]).toBe(200)
     ;(globalThis as any).performance = { now: () => 0 }
+    ;(globalThis as any).requestAnimationFrame = vi.fn(() => 1)
+  })
+
+  it('uses the song clock for a late fade and holds it during pause', () => {
+    let songTime = 10.5
+    const frames: Array<(now: number) => void> = []
+    ;(globalThis as any).requestAnimationFrame = vi.fn((cb: (now: number) => void) => { frames.push(cb); return frames.length })
+    setTimelineClock(() => songTime)
+    configureTimelineOutput({}, 0)
+    sendImmediate({ 1: 0 })
+    configureTimelineOutput({ 1: 200 }, 1000, 10)
+    expect(getLastOutputChannels()[0]).toBe(100)
+    frames.shift()!(5000)
+    expect(getLastOutputChannels()[0]).toBe(100)
+    songTime = 11
+    frames.shift()!(6000)
+    expect(getLastOutputChannels()[0]).toBe(200)
+    configureTimelineOutput({}, 0)
+    setTimelineClock(null)
     ;(globalThis as any).requestAnimationFrame = vi.fn(() => 1)
   })
 })
