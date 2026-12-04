@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react'
 import { useShowStore } from '../stores/showStore'
 import { usePreview3DStore } from '../stores/preview3dStore'
 import { StageObjectTools } from './StageObjects'
+import { Venue3DEditPanel } from './Venue3DEditPanel'
 import { BeamColorDialog } from './BeamColorDialog'
 import { FixtureOptionsDialog } from './FixtureOptionsDialog'
 import { fixtureHasDmxColourControl } from '../lib/previewOutput'
 import { fixtureIconKind } from '../lib/fixtureIcon'
 import { fixtureBeams } from '@shared/fixtureProfiles'
 import type { FixtureDef, PreviewTruss } from '@shared/types'
+import { defaultBeamAngle } from '../lib/preview3d'
 
 // LightKey's Inspector (Guide p.53): "On the right of the window is the
 // Inspector where you can change the properties of the selected objects."
@@ -32,6 +34,7 @@ export function PreviewEditPanel() {
   const selectedStageObjectId = useShowStore((s) => s.selectedStageObjectId)
   const setSelectedStageObjectId = useShowStore((s) => s.setSelectedStageObjectId)
   const view3d = usePreview3DStore((state) => state.view3d)
+  const venueEditing = usePreview3DStore((state) => state.venueEditing)
   const houseLevel = usePreview3DStore((state) => state.houseLevel)
   const setHouseLevel = usePreview3DStore((state) => state.setHouseLevel)
   const [beamColorOpen, setBeamColorOpen] = useState(false)
@@ -61,6 +64,7 @@ export function PreviewEditPanel() {
   const focusNumberInput = (event: React.MouseEvent<HTMLInputElement>) => event.currentTarget.focus()
 
   if (!editing) return null
+  if (view3d && venueEditing) return <Venue3DEditPanel />
 
   const duplicateTruss = (source: PreviewTruss) => {
     const item = { ...source, id: crypto.randomUUID(), x: source.x + 20, y: source.y + 20 }
@@ -113,6 +117,31 @@ export function PreviewEditPanel() {
           <button type="button" disabled={!beamColorSupported} title={beamColorSupported ? undefined : 'The selected fixtures change colour through DMX'} onClick={() => setBeamColorOpen(true)} className="rounded bg-panel2 px-2 py-1 text-left disabled:opacity-40">Beam Color…</button>
           <button type="button" onClick={() => setFixtureOptionsOpen(true)} className="rounded bg-panel2 px-2 py-1 text-left">Fixture Options…</button>
         </div>
+        {view3d && firstFixture && (() => {
+          // Live 3D beam controls: they apply as you drag, so the effect is visible in the view.
+          const beam = firstFixture.previewBeam
+          const angle = beam?.beamAngle ?? defaultBeamAngle(firstFixture.type)
+          const length = beam?.beamLength
+          const setBeam = (patch: { beamAngle?: number; beamLength?: number | null }) => {
+            const state = useShowStore.getState()
+            state.beginHistoryGroup()
+            for (const id of selectedFixtureIds) {
+              const current = state.show?.fixtures.find((f) => f.id === id)
+              if (!current) continue
+              const { beamLength: _length, ...rest } = { ...current.previewBeam, direction: current.previewBeam?.direction ?? 'auto' } as NonNullable<FixtureDef['previewBeam']>
+              const nextLength = patch.beamLength === undefined ? current.previewBeam?.beamLength : patch.beamLength ?? undefined
+              state.updateFixture(id, { previewBeam: { ...rest, ...(patch.beamAngle !== undefined ? { beamAngle: patch.beamAngle } : {}), ...(nextLength !== undefined ? { beamLength: nextLength } : {}) } })
+            }
+            state.endHistoryGroup()
+          }
+          return <div className="mt-2 flex flex-col gap-1" data-testid="beam-3d-controls">
+            <label className="flex items-center justify-between"><span>3D beam angle</span><span className="text-dim">{Math.round(angle)}°</span></label>
+            <input type="range" min={2} max={120} value={Math.round(angle)} aria-label="3D beam angle" onChange={(event) => setBeam({ beamAngle: Number(event.target.value) })} />
+            <label className="flex items-center justify-between"><span>3D beam length</span><span className="text-dim">{length === undefined ? 'Auto' : length}</span></label>
+            <input type="range" min={1} max={60} step={0.5} value={length ?? 20} aria-label="3D beam length" onChange={(event) => setBeam({ beamLength: Number(event.target.value) })} />
+            <button type="button" disabled={length === undefined} onClick={() => setBeam({ beamLength: null })} className="self-start rounded bg-panel2 px-2 py-1 disabled:opacity-40">Auto length (hit surface)</button>
+          </div>
+        })()}
         {/* Fixture options (Guide p.62; wizard Build Your Preview step,
             video 04:45): Disable, Hide light beam, Ignore Master Dimmer —
             applied to every selected fixture. */}

@@ -79,7 +79,8 @@ describe('WelcomeScreen (Project Browser) overlay', () => {
     expect(classes).toContain('overflow-y-auto')
     expect(container?.textContent).toContain('New Project')
     expect(container?.textContent).toContain('Recent Projects')
-    expect(container?.textContent).toContain('Templates')
+    expect(container?.textContent).toContain('Open Project')
+    expect(container?.textContent).not.toContain('Templates')
   })
 
   it('uses no bg-bg/ opacity utility anywhere in the component', () => {

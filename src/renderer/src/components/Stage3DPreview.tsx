@@ -2,10 +2,14 @@ import { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
-import type { FixtureDef, PreviewTruss, StageObject } from '@shared/types'
-import { previewBeamAppearance, previewBeamVector } from '../lib/previewOutput'
+import type { FixtureDef, PreviewTruss, StageObject, Venue3D, VenueObject, VenueSurface } from '@shared/types'
+import { buildFixtureModel, disposeFixtureModel, setFixtureModelTint } from '../lib/fixtureModel3d'
+import { fixtureBeams } from '@shared/fixtureProfiles'
+import { previewBeamAppearance, previewBeamVector, previewCellBeams } from '../lib/previewOutput'
 import { panTiltRange, channelToDegrees } from '../lib/calibration'
-import { aimAt, aimedBeamDirection, beamCone, beamDirection3D, canvasToWorld, hungFixtureKeys, normalizeAim, STAGE_DEPTH, WORLD_PER_X, worldToCanvas, type Vec3 } from '../lib/preview3d'
+import { aimAt, aimedBeamDirection, AUTO_BEAM_MAX, beamDirection3D, beamSoftness, defaultBeamAngle, canvasToWorld, hungFixtureKeys, normalizeAim, STAGE_DEPTH, WORLD_PER_X, worldToCanvas, type Vec3 } from '../lib/preview3d'
+import { venueObjectValid } from '../lib/venue3d'
+import { buildVenueObject, disposeVenueGroup, updateVenueHandles, venueEdgeNormal, venuePointPosition, venueSurfaceGeometry } from '../lib/venue3dScene'
 
 export interface Preview3DFixture extends FixtureDef {
   key: string
@@ -20,6 +24,15 @@ interface Props {
   fixtures: Preview3DFixture[]
   trusses: PreviewTruss[]
   stageObjects: StageObject[]
+  venue: Venue3D
+  venueEditing: boolean
+  selectedVenueId: string | null
+  selectedVenuePoint: number | null
+  selectedVenueEdge: number | null
+  onVenueSelect: (id: string | null, point?: number | null, edge?: number | null) => void
+  onVenueCommit: (object: VenueObject) => void
+  onVenueError: (message: string | null) => void
+  onVenueEditing: (editing: boolean) => void
   /** XYZ arrows only appear when the Preview is editable. */
   editable: boolean
   /** House lights, 0..1 (1 = the default venue brightness). */
@@ -32,9 +45,6 @@ interface Props {
   onCommit: (change: { fixtures: Record<string, CanvasPos>; trusses: Record<string, CanvasPos>; aims: Record<string, Vec3 | null> }) => void
 }
 
-const STAGE_WIDTH = 800 * WORLD_PER_X
-const DECK_HEIGHT = 0.8
-
 function box(w: number, h: number, d: number, color: number, x: number, y: number, z: number) {
   const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshStandardMaterial({ color, roughness: 0.9 }))
   mesh.position.set(x, y, z)
@@ -44,32 +54,6 @@ function box(w: number, h: number, d: number, color: number, x: number, y: numbe
 const HOUSE_AMBIENT = 1.6, HOUSE_HEMI = 1.2, HOUSE_KEY = 1.4
 
 function buildVenue(scene: THREE.Scene) {
-  scene.add(box(STAGE_WIDTH + 12, 0.2, 60, 0x3a3a48, 0, -0.1, 18)) // hall floor
-  scene.add(box(STAGE_WIDTH, DECK_HEIGHT, STAGE_DEPTH, 0x6a5a4c, 0, DECK_HEIGHT / 2 - DECK_HEIGHT, -STAGE_DEPTH / 2 + 1)) // stage deck
-  scene.add(box(STAGE_WIDTH, 14, 0.3, 0x2a2a38, 0, 7, -STAGE_DEPTH + 1)) // back wall
-  scene.add(box(0.3, 14, STAGE_DEPTH, 0x2a2a38, -STAGE_WIDTH / 2, 7, -STAGE_DEPTH / 2 + 1)) // wings
-  scene.add(box(0.3, 14, STAGE_DEPTH, 0x2a2a38, STAGE_WIDTH / 2, 7, -STAGE_DEPTH / 2 + 1))
-  // Audience: rows of seats with a head on each, centred on the stage.
-  const seatGeo = new THREE.BoxGeometry(0.8, 0.9, 0.8)
-  const headGeo = new THREE.SphereGeometry(0.22, 10, 8)
-  const rows = 8, perRow = 18
-  const seats = new THREE.InstancedMesh(seatGeo, new THREE.MeshStandardMaterial({ color: 0x8a3a5a, roughness: 0.95 }), rows * perRow)
-  const heads = new THREE.InstancedMesh(headGeo, new THREE.MeshStandardMaterial({ color: 0xc09a82, roughness: 0.8 }), rows * perRow)
-  const m = new THREE.Matrix4()
-  let i = 0
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < perRow; c++) {
-      const aisle = c >= perRow / 2 ? 1.6 : 0
-      const x = (c - perRow / 2 + 0.5) * 1.3 + aisle - 0.8
-      const z = 7 + r * 1.8
-      m.setPosition(x, 0.45, z)
-      seats.setMatrixAt(i, m)
-      m.setPosition(x, 1.2, z)
-      heads.setMatrixAt(i, m)
-      i++
-    }
-  }
-  scene.add(seats, heads)
   const ambient = new THREE.AmbientLight(0x8890b0, HOUSE_AMBIENT)
   const hemi = new THREE.HemisphereLight(0xaab4ff, 0x443322, HOUSE_HEMI)
   const key = new THREE.DirectionalLight(0xffffff, HOUSE_KEY)
@@ -106,6 +90,7 @@ export function Stage3DPreview(props: Props) {
   propsRef.current = props
   const syncRef = useRef<(() => void) | null>(null)
   const houseRef = useRef<((level: number) => void) | null>(null)
+  const cameraViewRef = useRef<((view: 'top' | 'front') => void) | null>(null)
 
   useEffect(() => {
     const host = hostRef.current
@@ -122,6 +107,16 @@ export function Stage3DPreview(props: Props) {
     orbit.target.set(0, 3.5, 0)
     orbit.maxPolarAngle = Math.PI * 0.52
     orbit.update()
+    cameraViewRef.current = (view) => {
+      if (view === 'top') {
+        orbit.target.set(0, 0, -5)
+        camera.position.set(0, 24, -4.9)
+      } else {
+        orbit.target.set(0, 5, -5)
+        camera.position.set(0, 10, 25)
+      }
+      orbit.update()
+    }
     const houseLights = buildVenue(scene)
     houseRef.current = (level) => {
       houseLights.ambient.intensity = HOUSE_AMBIENT * level
@@ -130,10 +125,25 @@ export function Stage3DPreview(props: Props) {
     }
     houseRef.current(propsRef.current.houseLevel)
     const objectsGroup = new THREE.Group()
+    const venueGroup = new THREE.Group()
     const rig = new THREE.Group()
-    scene.add(objectsGroup, rig)
+    scene.add(objectsGroup, venueGroup, rig)
+    const venueMeshes = new Map<string, THREE.Group>()
+    let lastVenue: Venue3D | null = null
+    let lastVenueSelection = ''
+    const beamRay = new THREE.Raycaster()
     const coneGeo = new THREE.ConeGeometry(1, 1, 28, 1, true).translate(0, -0.5, 0)
-    const fixtureMeshes = new Map<string, { mesh: THREE.Mesh; body: THREE.Mesh; aimLine: THREE.Line; fixtureId: string; dir: THREE.Vector3; beamOn: boolean }>()
+    const makeBeam = () => {
+      const beam = new THREE.Mesh(coneGeo, new THREE.ShaderMaterial({
+        transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+        uniforms: { uColor: { value: new THREE.Color(1, 1, 1) }, uOpacity: { value: 0.5 }, uSoft: { value: 1 } },
+        vertexShader: 'varying vec3 vN; varying vec3 vV; varying float vT; void main(){ vN = normalize(normalMatrix * normal); vec4 mv = modelViewMatrix * vec4(position,1.0); vV = normalize(-mv.xyz); vT = clamp(-position.y, 0.0, 1.0); gl_Position = projectionMatrix * mv; }',
+        fragmentShader: 'uniform vec3 uColor; uniform float uOpacity; uniform float uSoft; varying vec3 vN; varying vec3 vV; varying float vT; void main(){ float core = pow(abs(dot(normalize(vN), normalize(vV))), uSoft); float fade = mix(1.0, 0.25, vT); gl_FragColor = vec4(uColor, core * fade * uOpacity); }'
+      }))
+      beam.raycast = () => {}
+      return beam
+    }
+    const fixtureMeshes = new Map<string, { mesh: THREE.Group; beams: THREE.Mesh[]; body: THREE.Group; head: THREE.Group; sig: string; hang: number; aimLine: THREE.Line; fixtureId: string; dir: THREE.Vector3; beamOn: boolean }>()
     const trussMeshes = new Map<string, { mesh: THREE.Mesh; width: number }>()
 
     // CAD-style gizmo: red X / green Y / blue Z arrows, each drags one axis.
@@ -169,16 +179,19 @@ export function Stage3DPreview(props: Props) {
       }
     }
     const Y_DOWN = new THREE.Vector3(0, -1, 0)
-    const orient = (entry: { mesh: THREE.Mesh; aimLine: THREE.Line; dir: THREE.Vector3 }) => {
+    const orient = (entry: { mesh: THREE.Object3D; head: THREE.Object3D; aimLine: THREE.Line; dir: THREE.Vector3 }) => {
       const q = new THREE.Quaternion().setFromUnitVectors(Y_DOWN, entry.dir.clone().normalize())
       entry.mesh.quaternion.copy(q)
+      entry.head.quaternion.copy(q)
       entry.aimLine.quaternion.copy(q)
     }
 
     type Moving = { obj: THREE.Object3D; extra: THREE.Object3D[]; start: THREE.Vector3; key: string; kind: 'fixture' | 'truss'; entry?: ReturnType<typeof fixtureMeshes.get> }
     let dragging = false
+    let suppressPick = false
     let dragStart = new THREE.Vector3()
     let moving: Moving[] = []
+    let venueDrag: { original: VenueObject; draft: VenueObject; group: THREE.Group; point: number | null; edge: number | null; normal: THREE.Vector3 | null } | null = null
 
     const selectedTargets = (): Moving[] => {
       const p = propsRef.current
@@ -204,10 +217,48 @@ export function Stage3DPreview(props: Props) {
 
     const placeGizmo = () => {
       const p = propsRef.current
+      if (p.venueEditing) {
+        const object = p.venue.objects.find((item) => item.id === p.selectedVenueId)
+        const group = object && venueMeshes.get(object.id)
+        const point = object && object.kind !== 'seating' && p.selectedVenuePoint !== null
+          ? object.points[p.selectedVenuePoint] : undefined
+        const edge = object && object.kind !== 'seating' && p.selectedVenueEdge !== null && !point && p.selectedVenueEdge < object.points.length
+          ? p.selectedVenueEdge : null
+        const show = Boolean(p.editable && object && group)
+        gizmo.setMode('translate')
+        gizmo.setSpace(point || edge !== null ? 'local' : 'world')
+        // An edge slides along its own normal only, so a single axis is shown.
+        gizmo.showX = true
+        gizmo.showY = edge === null && (!point || object?.kind === 'wall')
+        gizmo.showZ = edge === null && (!point || object?.kind !== 'wall')
+        gizmo.enabled = show
+        gizmoHelper.visible = show
+        marker.visible = false
+        if (show && object && group) {
+          if (edge !== null && object.kind !== 'seating') {
+            group.updateMatrixWorld(true)
+            const n = venueEdgeNormal(object, edge)
+            const normal = object.kind === 'wall' ? new THREE.Vector3(n.x, n.y, 0) : new THREE.Vector3(n.x, 0, n.y)
+            const a = object.points[edge], b = object.points[(edge + 1) % object.points.length]
+            pivot.position.copy(group.localToWorld(venuePointPosition(object, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })))
+            pivot.quaternion.copy(group.quaternion).multiply(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(1, 0, 0), normal.normalize()))
+          } else if (point && object.kind !== 'seating') {
+            group.updateMatrixWorld(true)
+            pivot.position.copy(group.localToWorld(venuePointPosition(object, point)))
+            pivot.quaternion.copy(group.quaternion)
+          } else {
+            pivot.position.copy(group.position)
+            pivot.quaternion.identity()
+          }
+        }
+        return
+      }
       const targets = selectedTargets()
       const show = p.editable && targets.length > 0
       const targeting = modeRef.current === 'target'
       gizmo.setMode(modeRef.current === 'rotate' ? 'rotate' : 'translate')
+      gizmo.setSpace('world')
+      gizmo.showX = gizmo.showY = gizmo.showZ = true
       gizmo.enabled = show
       gizmoHelper.visible = show
       marker.visible = show && targeting
@@ -240,12 +291,42 @@ export function Stage3DPreview(props: Props) {
       if (active) {
         dragging = true
         dragStart = pivot.position.clone()
+        const p = propsRef.current
+        if (p.venueEditing) {
+          const object = p.venue.objects.find((item) => item.id === p.selectedVenueId)
+          const group = object && venueMeshes.get(object.id)
+          if (object && group) {
+            const surface = object.kind === 'seating' ? null : object
+            const edge = surface && p.selectedVenuePoint === null && p.selectedVenueEdge !== null && p.selectedVenueEdge < surface.points.length ? p.selectedVenueEdge : null
+            let normal: THREE.Vector3 | null = null
+            if (surface && edge !== null) {
+              const n = venueEdgeNormal(surface, edge)
+              normal = surface.kind === 'wall' ? new THREE.Vector3(n.x, n.y, 0) : new THREE.Vector3(n.x, 0, n.y)
+            }
+            venueDrag = { original: object, draft: structuredClone(object), group, point: surface ? p.selectedVenuePoint : null, edge, normal }
+          }
+          return
+        }
         moving = selectedTargets()
         for (const m of moving) if (m.entry) m.start.copy(m.obj.position)
         return
       }
       if (!dragging) return
       dragging = false
+      suppressPick = true
+      if (venueDrag) {
+        const change = venueDrag.draft
+        venueDrag = null
+        if (!venueObjectValid(change)) {
+          propsRef.current.onVenueError('Invalid shape: points must not cross or collapse.')
+          lastVenue = null
+          syncRef.current?.()
+        } else if (pivot.position.distanceTo(dragStart) > 1e-5) {
+          propsRef.current.onVenueError(null)
+          propsRef.current.onVenueCommit(change)
+        }
+        return
+      }
       const change = { fixtures: {} as Record<string, CanvasPos>, trusses: {} as Record<string, CanvasPos>, aims: {} as Record<string, Vec3 | null> }
       if (modeRef.current !== 'translate') {
         for (const m of moving) if (m.entry) change.aims[m.entry.fixtureId] = normalizeAim(m.entry.dir)
@@ -262,6 +343,48 @@ export function Stage3DPreview(props: Props) {
     const startDirs = new Map<string, THREE.Vector3>()
     gizmo.addEventListener('mouseDown', () => { startDirs.clear(); for (const m of selectedTargets()) if (m.entry) startDirs.set(m.key, m.entry.dir.clone()) })
     gizmo.addEventListener('objectChange', () => {
+      if (venueDrag) {
+        const { original, group, point, edge, normal } = venueDrag
+        const round = (value: number) => Math.round(value * 100) / 100
+        if (edge !== null && normal && original.kind !== 'seating') {
+          // Slide both ends of the edge together along its normal.
+          group.updateMatrixWorld(true)
+          const start = group.worldToLocal(dragStart.clone())
+          const now = group.worldToLocal(pivot.position.clone())
+          const distance = now.sub(start).dot(normal)
+          const n = venueEdgeNormal(original, edge)
+          const next = (edge + 1) % original.points.length
+          const updated: VenueSurface = { ...original, points: original.points.map((p, index) => index === edge || index === next ? { x: round(p.x + n.x * distance), y: round(p.y + n.y * distance) } : p) }
+          venueDrag.draft = updated
+          if (venueObjectValid(updated)) {
+            const mesh = group.children[0]
+            if (mesh instanceof THREE.Mesh) { mesh.geometry.dispose(); mesh.geometry = venueSurfaceGeometry(updated) }
+            updateVenueHandles(group, updated)
+          }
+        } else if (point !== null && original.kind !== 'seating' && original.points[point]) {
+          group.updateMatrixWorld(true)
+          const local = group.worldToLocal(pivot.position.clone())
+          const updated: VenueSurface = { ...original, points: original.points.map((p, index) => index === point ? { x: round(local.x), y: round(original.kind === 'wall' ? local.y : local.z) } : p) }
+          venueDrag.draft = updated
+          if (venueObjectValid(updated)) {
+            const mesh = group.children[0]
+            if (mesh instanceof THREE.Mesh) { mesh.geometry.dispose(); mesh.geometry = venueSurfaceGeometry(updated) }
+            const handle = group.children.find((child) => child.userData.venuePoint === point)
+            handle?.position.copy(venuePointPosition(updated, updated.points[point]))
+            updateVenueHandles(group, updated)
+          }
+        } else {
+          const delta = pivot.position.clone().sub(dragStart)
+          const position = { x: round(original.position.x + delta.x), y: round(original.position.y + delta.y), z: round(original.position.z + delta.z) }
+          group.position.set(position.x, position.y, position.z)
+          venueDrag.draft = { ...original, position }
+          if (original.kind === 'stage') {
+            const mesh = group.children[0]
+            if (mesh instanceof THREE.Mesh) { mesh.geometry.dispose(); mesh.geometry = venueSurfaceGeometry({ ...original, position }) }
+          }
+        }
+        return
+      }
       if (modeRef.current === 'target') {
         target.copy(pivot.position)
         marker.position.copy(target)
@@ -292,12 +415,22 @@ export function Stage3DPreview(props: Props) {
       const start = downAt
       downAt = null
       const p = propsRef.current
+      if (suppressPick) { suppressPick = false; return }
       if (!start || !p.editable || dragging || event.button !== 0) return
       if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4) return
       const rect = renderer.domElement.getBoundingClientRect()
       raycaster.setFromCamera(new THREE.Vector2(((event.clientX - rect.left) / rect.width) * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1), camera)
+      if (p.venueEditing) {
+        const children = [...venueMeshes.values()].flatMap((group) => group.children)
+        const handles = children.filter((item) => item.userData.venuePoint !== undefined)
+        const edges = children.filter((item) => item.userData.venueEdge !== undefined)
+        const hit = raycaster.intersectObjects(handles, false)[0]?.object ?? raycaster.intersectObjects(edges, false)[0]?.object ?? raycaster.intersectObjects(children.filter((item) => item.userData.venuePoint === undefined && item.userData.venueEdge === undefined), false)[0]?.object
+        p.onVenueSelect(typeof hit?.userData.venueId === 'string' ? hit.userData.venueId : null, typeof hit?.userData.venuePoint === 'number' ? hit.userData.venuePoint : null, typeof hit?.userData.venueEdge === 'number' ? hit.userData.venueEdge : null)
+        return
+      }
       const pickables = [...[...fixtureMeshes.values()].map((e) => e.body), ...[...trussMeshes.values()].map((t) => t.mesh)]
-      const hit = raycaster.intersectObjects(pickables, false)[0]?.object
+      const rawHit = raycaster.intersectObjects(pickables, true)[0]?.object
+      const hit = rawHit
       if (modeRef.current === 'target' && p.selectedFixtureIds.length && !hit) {
         const point = new THREE.Vector3()
         if (raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -1.5), point)) {
@@ -337,6 +470,21 @@ export function Stage3DPreview(props: Props) {
     syncRef.current = () => {
       if (dragging) return
       const { fixtures: fx, trusses: tr, stageObjects: so, selectedFixtureIds, selectedTrussIds, editable } = propsRef.current
+      const p = propsRef.current
+      const selectionKey = `${editable && p.venueEditing}:${p.selectedVenueId}:${p.selectedVenuePoint}:${p.selectedVenueEdge}`
+      if (lastVenue !== p.venue || lastVenueSelection !== selectionKey) {
+        disposeVenueGroup(venueGroup)
+        venueGroup.clear()
+        venueMeshes.clear()
+        for (const object of p.venue.objects) {
+          if (!venueObjectValid(object)) continue
+          const group = buildVenueObject(object, editable && p.venueEditing && object.id === p.selectedVenueId, editable && p.venueEditing, p.selectedVenuePoint, p.selectedVenueEdge)
+          venueMeshes.set(object.id, group)
+          venueGroup.add(group)
+        }
+        lastVenue = p.venue
+        lastVenueSelection = selectionKey
+      }
       objectsGroup.clear()
       buildStageObjects(objectsGroup, so)
 
@@ -365,22 +513,53 @@ export function Stage3DPreview(props: Props) {
         trussMeshes.delete(id)
       }
 
+      // Fixtures always hang from the nearest truss above them: the model's top clamp sits on the truss underside.
+      const snapUnderTruss = (origin: { x: number; y: number; z: number }, hang: number) => {
+        let best: { x: number; y: number; z: number } | null = null
+        let bestDist = 3
+        for (const t of tr) {
+          const c = canvasToWorld(t.x, t.y, t.z ?? 0)
+          const half = (t.shape === 'straight' ? t.width * WORLD_PER_X : Math.max(t.width * WORLD_PER_X, 0.3)) / 2
+          const angle = -(t.rotation * Math.PI) / 180
+          const ax = Math.cos(angle), ay = Math.sin(angle)
+          const along = Math.max(-half, Math.min(half, (origin.x - c.x) * ax + (origin.y - c.y) * ay))
+          const px = c.x + ax * along, py = c.y + ay * along
+          const dist = Math.hypot(origin.x - px, origin.y - py, origin.z - c.z)
+          if (dist < bestDist) { bestDist = dist; best = { x: px, y: py, z: c.z } }
+        }
+        if (!best) return
+        origin.x = best.x
+        origin.y = best.y - 0.125 - hang
+        origin.z = best.z
+      }
       const seen = new Set<string>()
       for (const f of fx) {
         seen.add(f.key)
         let entry = fixtureMeshes.get(f.key)
         if (!entry) {
-          const mesh = new THREE.Mesh(coneGeo, new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }))
-          mesh.raycast = () => {}
-          const body = box(0.6, 0.6, 0.6, BODY_COLOR, 0, 0, 0)
-          body.userData.fixtureId = f.id
+          const mesh = new THREE.Group()
+          const body = new THREE.Group()
           const aimLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, -1, 0)]), new THREE.LineBasicMaterial({ color: 0xffd34d }))
           aimLine.raycast = () => {}
           rig.add(mesh, body, aimLine)
-          entry = { mesh, body, aimLine, fixtureId: f.id, dir: new THREE.Vector3(0, -1, 0), beamOn: false }
+          entry = { mesh, beams: [], body, head: new THREE.Group(), sig: '', hang: 0.6, aimLine, fixtureId: f.id, dir: new THREE.Vector3(0, -1, 0), beamOn: false }
           fixtureMeshes.set(f.key, entry)
         }
+        const modelSig = `${f.type}:${fixtureBeams(f).length}`
+        if (entry.sig !== modelSig) {
+          disposeFixtureModel(entry.body)
+          entry.body.clear()
+          const model = buildFixtureModel(f.type, fixtureBeams(f).length)
+          model.root.traverse((item) => { item.userData.fixtureId = f.id })
+          entry.body.add(model.root)
+          entry.head = model.head
+          entry.sig = modelSig
+          entry.hang = new THREE.Box3().setFromObject(model.root).max.y
+        }
+        entry.body.userData.fixtureId = f.id
+        entry.body.traverse((item) => { item.userData.fixtureId = f.id })
         const origin = canvasToWorld(f.pos.x, f.pos.y, f.pos.z ?? 0)
+        snapUnderTruss(origin, entry.hang)
         const vec = previewBeamVector(f, f.values, f.pos)
         const appearance = previewBeamAppearance(f, f.pos, f.color, f.values)
         let dir: Vec3
@@ -388,30 +567,57 @@ export function Stage3DPreview(props: Props) {
           const range = panTiltRange(f)
           dir = aimedBeamDirection(f.aim3d, typeof f.values.pan === 'number' ? channelToDegrees(range.pan, f.values.pan) : 0, typeof f.values.tilt === 'number' ? channelToDegrees(range.tilt, f.values.tilt) : 0)
         } else dir = beamDirection3D(vec.direction, vec.lengthFactor)
-        const angle = typeof f.previewBeam?.beamAngle === 'number' ? f.previewBeam.beamAngle : 21
-        const { length, radius } = beamCone(f.intensity, angle)
+        // Multi-cell fixtures (e.g. a 4-cell bar) draw one narrow beam per cell, side by side.
+        const cells = previewCellBeams(f, f.values, { color: appearance.color, opacity: Math.min(1, f.intensity / 255) })
+        const parts = cells.length >= 2 ? cells : [{ color: appearance.color, opacity: Math.min(1, f.intensity / 255) }]
+        const angle = typeof f.previewBeam?.beamAngle === 'number' ? f.previewBeam.beamAngle : cells.length >= 2 ? 34 : defaultBeamAngle(f.type)
+        const manualLength = typeof f.previewBeam?.beamLength === 'number' && f.previewBeam.beamLength > 0 ? f.previewBeam.beamLength : null
+        let length = manualLength ?? AUTO_BEAM_MAX
+        if (manualLength === null) {
+          // Default: the beam ends on the first venue surface it hits.
+          beamRay.set(new THREE.Vector3(origin.x, origin.y, origin.z), new THREE.Vector3(dir.x, dir.y, dir.z).normalize())
+          venueGroup.updateMatrixWorld(true)
+          const targets: THREE.Object3D[] = []
+          venueGroup.traverse((item) => { if (item instanceof THREE.Mesh && !(item instanceof THREE.InstancedMesh) && item.userData.venuePoint === undefined && item.userData.venueEdge === undefined) targets.push(item) })
+          const hit = beamRay.intersectObjects(targets, false)[0]
+          if (hit) length = Math.min(length, hit.distance)
+          else if (dir.y < -0.01 && origin.y > 0) length = Math.min(length, origin.y / -dir.y)
+        }
+        const radius = length * Math.tan((angle / 2) * Math.PI / 180)
         const on = f.intensity > 0 && !f.hideBeam && length > 0.01
         entry.body.position.set(origin.x, origin.y, origin.z)
-        ;(entry.body.material as THREE.MeshStandardMaterial).color.set(selectedFixtureIds.includes(f.id) ? SELECTED_COLOR : BODY_COLOR)
+        setFixtureModelTint(entry.body, selectedFixtureIds.includes(f.id))
         entry.dir.set(dir.x, dir.y, dir.z)
         entry.mesh.position.copy(entry.body.position)
         entry.aimLine.position.copy(entry.body.position)
         entry.aimLine.scale.set(1, 3, 1)
         entry.aimLine.visible = editable && selectedFixtureIds.includes(f.id)
-        entry.mesh.visible = on
-        orient(entry)
-        if (on) {
-          entry.mesh.scale.set(radius * appearance.widthFactor, length, radius * appearance.widthFactor)
-          ;(entry.mesh.material as THREE.MeshBasicMaterial).color.set(appearance.color)
+        while (entry.beams.length < parts.length) { const beam = makeBeam(); entry.beams.push(beam); entry.mesh.add(beam) }
+        while (entry.beams.length > parts.length) {
+          const beam = entry.beams.pop()!
+          entry.mesh.remove(beam)
+          ;(beam.material as THREE.Material).dispose()
         }
+        orient(entry)
+        entry.beams.forEach((beam, index) => {
+          const part = parts[index]
+          beam.visible = on && part.opacity > 0
+          if (!beam.visible) return
+          // Cells sit 9 canvas units apart, as in the 2D preview.
+          beam.position.set((index - (parts.length - 1) / 2) * 9 * WORLD_PER_X, 0, 0)
+          beam.scale.set(radius, length, radius)
+          const uniforms = (beam.material as THREE.ShaderMaterial).uniforms
+          uniforms.uColor.value.set(part.color)
+          uniforms.uOpacity.value = 0.55 * part.opacity
+          uniforms.uSoft.value = beamSoftness(cells.length >= 2 ? 'led-wash' : f.type)
+        })
       }
       for (const [key, entry] of fixtureMeshes) {
         if (seen.has(key)) continue
         rig.remove(entry.mesh, entry.body, entry.aimLine)
         entry.aimLine.geometry.dispose()
-        ;(entry.mesh.material as THREE.Material).dispose()
-        ;(entry.body.material as THREE.Material).dispose()
-        entry.body.geometry.dispose()
+        for (const beam of entry.beams) (beam.material as THREE.Material).dispose()
+        disposeFixtureModel(entry.body)
         fixtureMeshes.delete(key)
       }
       placeGizmo()
@@ -427,6 +633,7 @@ export function Stage3DPreview(props: Props) {
       renderer.domElement.removeEventListener('pointerdown', onDown)
       renderer.domElement.removeEventListener('pointerup', onUp)
       gizmo.dispose()
+      disposeVenueGroup(venueGroup)
       marker.traverse((o) => { const m = o as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material | undefined)?.dispose() })
       gizmoRef.current = null
       orbit.dispose()
@@ -434,18 +641,25 @@ export function Stage3DPreview(props: Props) {
       host.removeChild(renderer.domElement)
       syncRef.current = null
       houseRef.current = null
+      cameraViewRef.current = null
     }
   }, [])
 
   useEffect(() => { houseRef.current?.(props.houseLevel) }, [props.houseLevel])
-  useEffect(() => { syncRef.current?.() }, [props.fixtures, props.trusses, props.stageObjects, props.editable, props.selectedFixtureIds, props.selectedTrussIds, mode])
+  useEffect(() => { syncRef.current?.() }, [props.fixtures, props.trusses, props.stageObjects, props.venue, props.venueEditing, props.selectedVenueId, props.selectedVenuePoint, props.selectedVenueEdge, props.editable, props.selectedFixtureIds, props.selectedTrussIds, mode])
 
   const modes = [['translate', 'Move'], ['rotate', 'Aim'], ['target', 'Aim at point']] as const
   const modeIndex = modes.findIndex(([value]) => value === mode)
   return (
-    <div ref={hostRef} className="absolute inset-0" data-testid="stage-3d-preview" title="Drag to orbit, scroll to zoom, right-drag to pan. In edit mode click a light or truss (Shift to add more), then drag an arrow to move it or a ring to aim a light. Aim at point points every selected light at a target you drag or click on the stage.">
+    <div ref={hostRef} className="absolute inset-0" data-testid="stage-3d-preview" title="Drag to orbit, scroll to zoom, right-drag to pan. Select an object and drag the arrows to move it.">
       {props.editable && (
         <div className="absolute left-2 top-2 z-20 flex items-center gap-1" data-testid="gizmo-mode">
+          <button type="button" aria-pressed={props.venueEditing} aria-label={props.venueEditing ? 'Return to fixture editing' : 'Edit venue'} title={props.venueEditing ? 'Return to fixture editing' : 'Edit venue'} onClick={() => props.onVenueEditing(!props.venueEditing)} className="rounded border border-white/20 bg-black/60 px-2 py-1 text-xs font-semibold text-white">{props.venueEditing ? 'Venue editing' : 'Edit venue'}</button>
+          {props.venueEditing && <>
+            <button type="button" onClick={() => cameraViewRef.current?.('top')} className="rounded border border-white/20 bg-black/60 px-2 py-1 text-xs text-white">Top view</button>
+            <button type="button" onClick={() => cameraViewRef.current?.('front')} className="rounded border border-white/20 bg-black/60 px-2 py-1 text-xs text-white">Front view</button>
+          </>}
+          {!props.venueEditing && <>
           <div role="radiogroup" aria-label="Gizmo mode" className="relative grid grid-cols-3 rounded-full border border-white/20 bg-black/60 p-0.5">
             <span aria-hidden className="absolute bottom-0.5 left-0.5 top-0.5 rounded-full bg-sky-500/70 transition-transform duration-150" style={{ width: 'calc((100% - 4px) / 3)', transform: `translateX(${modeIndex * 100}%)` }} />
             {modes.map(([value, label]) => (
@@ -455,6 +669,7 @@ export function Stage3DPreview(props: Props) {
           {mode !== 'translate' && props.selectedFixtureIds.length > 0 && (
             <button type="button" data-testid="reset-aim" onClick={() => props.onCommit({ fixtures: {}, trusses: {}, aims: Object.fromEntries(props.selectedFixtureIds.map((id) => [id, null])) })} className="rounded border border-white/20 bg-black/60 px-2 py-1 text-xs text-white/80 hover:bg-black/80">Reset aim</button>
           )}
+          </>}
         </div>
       )}
     </div>

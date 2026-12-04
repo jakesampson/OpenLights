@@ -50,6 +50,7 @@ import { WelcomeScreen } from './components/WelcomeScreen'
 import { NewProjectDialog } from './components/NewProjectDialog'
 import { WizardDmxStep } from './components/WizardDmxStep'
 import { WizardDoneStep } from './components/WizardDoneStep'
+import { usePreview3DStore } from './stores/preview3dStore'
 import type { FixtureProfile } from '@shared/types'
 
 type Tab = 'Design' | 'Live'
@@ -57,6 +58,7 @@ type ToolPanel = 'Patch' | 'Automation' | 'MIDI' | 'NDI Ambience'
 
 export default function App() {
   const isMac = /Macintosh|Mac OS X/.test(navigator.userAgent)
+  const venueEditing = usePreview3DStore((state) => state.view3d && state.venueEditing)
   const {
     show,
     cueLists,
@@ -987,7 +989,7 @@ export default function App() {
           stretches down alongside the strip instead of leaving dead
           space to the strip's right. */}
       <div className="main-grid" style={{ display: !previewVisible && !paletteVisible && !timelineTakesSpace ? 'none' : undefined, gridTemplateColumns: twoColumnMain ? `minmax(0, 1fr) 6px ${panelSizes.paletteWidth}px` : '1fr', gridTemplateRows: timelineTakesSpace && (previewVisible || paletteVisible) ? 'minmax(0, 1fr) auto' : undefined }}>
-        {previewVisible && <div className="preview-stack relative" style={{ gridColumn: 1, gridRow: 1 }}><StagePreview designMode={tab === 'Design'} />{editingEffectId && tab === 'Design' && <div ref={setMovementChartHost} className="pointer-events-none absolute inset-0 z-30" data-testid="movement-chart-host" />}{blind && <div role="status" className="absolute left-3 top-3 z-40 rounded bg-amber-400 px-2 py-1 text-xs font-bold text-black">BLIND · preview only</div>}{freeze && <div role="status" className="absolute right-3 top-3 z-40 rounded bg-sky-400 px-2 py-1 text-xs font-bold text-black">FROZEN · output held</div>}{previewEditing && <FixtureStorageTray />}</div>}
+        {previewVisible && <div className="preview-stack relative" style={{ gridColumn: 1, gridRow: 1 }}><StagePreview designMode={tab === 'Design'} />{editingEffectId && tab === 'Design' && <div ref={setMovementChartHost} className="pointer-events-none absolute inset-0 z-30" data-testid="movement-chart-host" />}{blind && <div role="status" className="absolute left-3 top-3 z-40 rounded bg-amber-400 px-2 py-1 text-xs font-bold text-black">BLIND · preview only</div>}{freeze && <div role="status" className="absolute right-3 top-3 z-40 rounded bg-sky-400 px-2 py-1 text-xs font-bold text-black">FROZEN · output held</div>}{previewEditing && !venueEditing && <FixtureStorageTray />}</div>}
 
         {/* Draggable divider (Jake, 27 Nov 2026): Preview | Preset
             Palette. Dragging left widens the palette, dragging right

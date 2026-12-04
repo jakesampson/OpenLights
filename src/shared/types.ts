@@ -80,7 +80,7 @@ export interface FixtureDef {
    *  virtual beam colour for a fixture with a fixed colour and no DMX
    *  colour control; beamAngle is the beam width in degrees (empty =
    *  the default cone). None of these change transmitted DMX. */
-  previewBeam?: { direction: number | 'auto'; color?: string; beamAngle?: number }
+  previewBeam?: { direction: number | 'auto'; color?: string; beamAngle?: number; /** 3D beam length in world units; absent = reach the surface it points at. */ beamLength?: number }
   /** Resting beam direction in the 3D Preview (unit vector; x across the stage, y up, z towards the audience). Absent = derived from the 2D Beam Direction. Pan/tilt then swing the beam from it. Preview only — never changes DMX. */
   aim3d?: { x: number; y: number; z: number }
   rotation?: number
@@ -721,6 +721,8 @@ export interface ShowDef {
   fixtureProfiles?: FixtureProfile[]
   favoriteProfileIds?: string[]
   stageObjects?: StageObject[]
+  /** Custom venue for the 3D preview. Absent means the default venue. */
+  venue3d?: Venue3D
   layout?: { preview: boolean; palette: boolean; inspector: boolean; shortcuts: boolean; timeline?: boolean }
   /** Timeline songs (Jake, 2 Dec 2026): the audio-driven cue lists.
    *  Absent (old shows) = no songs. */
@@ -796,6 +798,38 @@ export interface StageObject {
   startAngle?: number
   endAngle?: number
 }
+
+export interface VenuePoint {
+  x: number
+  y: number
+}
+
+export interface VenueSurface {
+  id: string
+  kind: 'stage' | 'floor' | 'wall'
+  name: string
+  position: { x: number; y: number; z: number }
+  rotation: number
+  color: string
+  points: VenuePoint[]
+}
+
+export interface VenueSeating {
+  id: string
+  kind: 'seating'
+  name: string
+  position: { x: number; y: number; z: number }
+  rotation: number
+  rows: number
+  seatsPerRow: number
+  rowSpacing: number
+  seatSpacing: number
+  aisleWidth: number
+  color: string
+}
+
+export type VenueObject = VenueSurface | VenueSeating
+export interface Venue3D { objects: VenueObject[] }
 
 export interface DmxStatus {
   connected: boolean

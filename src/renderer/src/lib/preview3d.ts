@@ -45,6 +45,24 @@ export function beamCone(intensity: number, beamAngle: number, maxLength = 14): 
 
 export type Vec3 = { x: number; y: number; z: number }
 
+/** Default 3D beam width: spots are tight, washes broad and soft. */
+/** Moving heads and dimmer-only fixtures (one white/warm colour) are spotlights. */
+const isSpot = (type: string) => type === 'moving-head' || type === 'dimmer'
+
+export function defaultBeamAngle(type: string): number {
+  if (isSpot(type)) return 8
+  if (type === 'led-wash') return 50
+  if (type === 'par') return 35
+  return 21
+}
+
+/** Edge softness exponent for the beam falloff: low = crisp spot, high = washy. */
+export function beamSoftness(type: string): number {
+  return isSpot(type) ? 0.6 : type === 'led-wash' ? 2.4 : type === 'par' ? 1.6 : 1.2
+}
+
+export const AUTO_BEAM_MAX = 40
+
 /** Canvas distance and depth (world units) within which a fixture counts as hung on a truss. */
 export const HUNG_RADIUS = 14
 export const HUNG_DEPTH = 1.5

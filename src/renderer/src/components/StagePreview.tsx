@@ -25,7 +25,10 @@ import { resolveFixtureClickSelection } from '../lib/fixtureGroups'
 import { demoArcPositions, instanceKey, instancePositions } from '../lib/previewLayout'
 import { Stage3DPreview } from './Stage3DPreview'
 import { usePreview3DStore } from '../stores/preview3dStore'
+import { defaultVenue3D, venueObjectValid } from '../lib/venue3d'
 import type { FanDef, FixtureDef, PreviewTruss } from '@shared/types'
+
+const DEFAULT_VENUE = defaultVenue3D()
 
 interface Pos { x: number; y: number }
 interface FixtureView extends FixtureDef {
@@ -707,6 +710,15 @@ export function StagePreview({ designMode = true }: { designMode?: boolean }) {
   const view3d = usePreview3DStore((state) => state.view3d)
   const setView3d = usePreview3DStore((state) => state.setView3d)
   const houseLevel = usePreview3DStore((state) => state.houseLevel)
+  const venueEditing = usePreview3DStore((state) => state.venueEditing)
+  const selectedVenueId = usePreview3DStore((state) => state.selectedVenueId)
+  const selectedVenuePoint = usePreview3DStore((state) => state.selectedVenuePoint)
+  const selectedVenueEdge = usePreview3DStore((state) => state.selectedVenueEdge)
+
+  useEffect(() => {
+    usePreview3DStore.getState().selectVenueObject(null)
+    usePreview3DStore.getState().setVenueError(null)
+  }, [show?.id])
 
   return (
     <div
@@ -727,6 +739,32 @@ export function StagePreview({ designMode = true }: { designMode?: boolean }) {
         fixtures={fixtureViews}
         trusses={trusses}
         stageObjects={show?.stageObjects ?? []}
+        venue={show?.venue3d ?? DEFAULT_VENUE}
+        venueEditing={venueEditing}
+        selectedVenueId={selectedVenueId}
+        selectedVenuePoint={selectedVenuePoint}
+        selectedVenueEdge={selectedVenueEdge}
+        onVenueSelect={usePreview3DStore.getState().selectVenueObject}
+        onVenueEditing={(enabled) => {
+          if (enabled) {
+            selectFixtures([])
+            setSelectedLayoutTrussIds([])
+            setSelectedPreviewTrussId(null)
+            setSelectedStageObjectId(null)
+          }
+          usePreview3DStore.getState().setVenueEditing(enabled)
+        }}
+        onVenueError={usePreview3DStore.getState().setVenueError}
+        onVenueCommit={(object) => {
+          const state = useShowStore.getState()
+          if (!state.show || state.locked || !state.previewEditing) return
+          if (!venueObjectValid(object)) {
+            usePreview3DStore.getState().setVenueError('Invalid venue geometry.')
+            return
+          }
+          const venue = state.show.venue3d ?? DEFAULT_VENUE
+          state.updateProject({ venue3d: { objects: venue.objects.map((item) => item.id === object.id ? object : item) } })
+        }}
         editable={editing && !locked}
         houseLevel={houseLevel}
         selectedFixtureIds={selectedFixtureIds}

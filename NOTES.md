@@ -2,6 +2,8 @@
 
 ## Decisions
 
+- The 3D Preview's Edit venue mode edits per-project stage and floor outlines, vertical wall outlines, and seating sections. Select an object or vertex in the view (or inspector) and drag the arrows; the inspector also exposes coordinates, rotation, colors, points, and seating rows and spacing. Top and Front view buttons help with positioning. Existing projects keep the default venue until edited; changes save with the show and support undo/redo.
+
 - Timeline cue crossings, timeline-only effects, sequences and fades follow the audio element's clock. Pausing holds their progress; seeking applies the active look immediately rather than reconstructing an in-progress fade. Effects and sequences also owned by Live retain their independent clock. A short cue entirely missed during a renderer stall is reported instead of being replayed late. Timing is still subject to renderer scheduling, the 40 Hz DMX output pump and hardware latency; verify the complete audio/lighting rig before a live show.
 
 - Electron's runtime name is set to OpenLights and macOS receives the generated icon through `app.dock.setIcon`, so development/preview builds no longer appear as “Electron” in the menu bar or Dock. The pre-existing user-data directory is captured before renaming the runtime to avoid moving or hiding existing show files.
