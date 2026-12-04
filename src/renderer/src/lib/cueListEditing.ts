@@ -1,3 +1,4 @@
+import { canParentGroup } from './fixtureGroups'
 import type { CueDef, CueListDef, CueListGroupDef, CueStepDef } from '@shared/types'
 
 /** The next auto-numbered cue name for a cuelist (Guide ch.11, p.189:
@@ -171,6 +172,50 @@ export function moveCueStepTo(list: CueListDef, stepId: string, target: CueStepD
   const previousId = original > 0 ? list.steps[original - 1].id : null
   const groups = list.groups?.map((g) => g.afterStepId === stepId ? { ...g, afterStepId: previousId } : g)
   return { ...list, steps, ...(groups ? { groups } : {}) }
+}
+
+/** Whether a group is hidden because it or any ancestor is collapsed
+ *  (`includeSelf` false = only ancestors). */
+export function hiddenByCollapse(groups: CueListGroupDef[], groupId: string | undefined, collapsed: Record<string, boolean>, includeSelf: boolean): boolean {
+  const seen = new Set<string>()
+  let id = includeSelf ? groupId : groups.find((g) => g.id === groupId)?.parentId
+  while (id && !seen.has(id)) {
+    if (collapsed[id]) return true
+    seen.add(id)
+    id = groups.find((g) => g.id === id)?.parentId
+  }
+  return false
+}
+
+/** Nest a group inside another (or back to the top with null) — groups
+ *  nest to any depth. The moved subtree's steps are gathered right after
+ *  the new parent's last step so the folders stay contiguous. */
+export function nestCueListGroup(list: CueListDef, groupId: string, parentId: string | null): CueListDef | null {
+  const groups = list.groups ?? []
+  const group = groups.find((g) => g.id === groupId)
+  if (!group || (group.parentId ?? null) === parentId || !canParentGroup(groups, groupId, parentId)) return null
+  const next = groups.map((g) => g.id === groupId ? { ...g, parentId: parentId ?? undefined } : g)
+  if (!parentId) return { ...list, groups: next }
+  const subtreeOf = (rootId: string) => {
+    const ids = new Set<string>([rootId])
+    for (let grew = true; grew;) { grew = false; for (const g of next) if (g.parentId && ids.has(g.parentId) && !ids.has(g.id)) { ids.add(g.id); grew = true } }
+    return ids
+  }
+  const moving = subtreeOf(groupId)
+  const movingSteps = list.steps.filter((s) => s.groupId && moving.has(s.groupId))
+  const rest = list.steps.filter((s) => !(s.groupId && moving.has(s.groupId)))
+  const parentTree = subtreeOf(parentId)
+  let at = -1
+  rest.forEach((s, i) => { if (s.groupId && parentTree.has(s.groupId)) at = i })
+  const parent = groups.find((g) => g.id === parentId)
+  if (at < 0) {
+    const anchor = parent?.afterStepId
+    at = anchor === null ? -1 : anchor ? rest.findIndex((s) => s.id === anchor) : rest.length - 1
+  }
+  const steps = [...rest]
+  steps.splice(at + 1, 0, ...movingSteps)
+  const afterId = at >= 0 ? rest[at].id : null
+  return { ...list, steps, groups: next.map((g) => moving.has(g.id) && !steps.some((s) => s.groupId === g.id) ? { ...g, afterStepId: afterId } : g) }
 }
 
 export type CueListCommand =

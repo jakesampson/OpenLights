@@ -119,3 +119,16 @@ describe('moveCueStepTo', () => {
     expect(out.steps[3].groupId).toBeUndefined()
   })
 })
+
+describe('nestCueListGroup', () => {
+  const step = (id: string, groupId?: string) => ({ id, groupId, fadeMs: 0, holdMs: 0, cue: { id, name: id } }) as never
+  it('nests to any depth, gathers steps and rejects cycles', async () => {
+    const { nestCueListGroup, orderedCuelistItems } = await import('../src/renderer/src/lib/cueListEditing')
+    const list = { id: 'l', name: 'L', steps: [step('a', 'x'), step('b', 'y'), step('c', 'x'), step('d', 'z')], groups: [{ id: 'x', name: 'X' }, { id: 'y', name: 'Y' }, { id: 'z', name: 'Z' }] } as never
+    const one = nestCueListGroup(list, 'y', 'x')!
+    expect(one.steps.map((s) => s.id)).toEqual(['a', 'c', 'b', 'd'])
+    const two = nestCueListGroup(one, 'z', 'y')!
+    expect(Math.max(...orderedCuelistItems(two).map((i) => i.depth))).toBe(3)
+    expect(nestCueListGroup(two, 'x', 'z')).toBeNull()
+  })
+})

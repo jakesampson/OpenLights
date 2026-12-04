@@ -10,7 +10,7 @@ import { encodeTimelineRef, TIMELINE_DROP_MIME, TIMELINE_REF_MIME } from '@share
 import { formatTimingMs, parseTimingMs } from '../lib/liveTiming'
 import { resolveCueValues } from '@shared/cueResolution'
 import { manualCrossfadeProgress } from '../lib/cueListPlayback'
-import { orderedCuelistItems, type CueStepDropTarget } from '../lib/cueListEditing'
+import { hiddenByCollapse, orderedCuelistItems, type CueStepDropTarget } from '../lib/cueListEditing'
 import { enlargeCuelistToFitView } from '../lib/cuelistLayout'
 import { liveButtonBackground, liveButtonTextColor, liveControlButtonColor, LIGHTKEY_BUTTON_COLORS, DEFAULT_BUTTON_APPEARANCE_COLOR } from '../lib/liveButtonColor'
 import { controlBehavior, isFaderControl, isFlashControl, isLatchingControl } from '../lib/liveControlBehavior'
@@ -214,6 +214,7 @@ function InspectorSection({ id, title, open, onToggle, children, sectionRef }: {
 }
 
 const CUE_STEP_MIME = 'application/x-openlights-cue-step'
+const CUE_GROUP_MIME = 'application/x-openlights-cue-group'
 
 export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspectorWidth = 340, onInspectorWidthChange }: { masterOverlay?: boolean; toolbarHost?: HTMLElement | null; inspectorWidth?: number; onInspectorWidthChange?: (width: number) => void } = {}) {
   const {
@@ -385,11 +386,20 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
   // the drop itself. The payload is only readable on drop, so dragover
   // checks the drag types.
   const [stepDrop, setStepDrop] = useState<{ key: string; pos: 'before' | 'after' | 'into' } | null>(null)
-  const hasStepDrag = (event: React.DragEvent) => event.dataTransfer.types.includes(CUE_STEP_MIME)
+  const hasStepDrag = (event: React.DragEvent) => event.dataTransfer.types.includes(CUE_STEP_MIME) || event.dataTransfer.types.includes(CUE_GROUP_MIME)
   const dropStep = (event: React.DragEvent, listId: string, target: CueStepDropTarget) => {
     setStepDrop(null)
     if (!hasStepDrag(event)) return
     event.preventDefault(); event.stopPropagation()
+    if (event.dataTransfer.types.includes(CUE_GROUP_MIME)) {
+      // Dropping a folder on another folder nests it; on the blank end
+      // area it returns to the top level. Folders nest to any depth.
+      try {
+        const payload = JSON.parse(event.dataTransfer.getData(CUE_GROUP_MIME)) as { listId?: string; groupId?: string }
+        if (payload.listId === listId && payload.groupId && target.kind !== 'step') useShowStore.getState().nestCueListGroup(listId, payload.groupId, target.kind === 'group' ? target.id : null)
+      } catch { /* not a folder drag */ }
+      return
+    }
     try {
       const payload = JSON.parse(event.dataTransfer.getData(CUE_STEP_MIME)) as { listId?: string; stepId?: string }
       if (payload.listId === listId && payload.stepId) useShowStore.getState().moveCueStepTo(listId, payload.stepId, target)
@@ -1759,10 +1769,12 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                         const collapsed = collapsedGroups[group.id] === true
                         const memberIds = list.steps.filter((s) => s.groupId === group.id).map((s) => s.id)
                         const allSelected = memberIds.length > 0 && memberIds.every((id) => widgetSelectedSteps.includes(id))
-                        return <div key={`group:${group.id}`} className={`flex items-center gap-1 py-1 ${stepDrop?.key === `group:${group.id}` ? 'bg-[#0A84FF]/30' : ''}`} style={{ paddingLeft: item.depth * 12 }} onDragOver={(event) => { if (hasStepDrag(event)) { event.preventDefault(); setStepDrop({ key: `group:${group.id}`, pos: 'into' }) } }} onDragLeave={() => setStepDrop((cur) => cur?.key === `group:${group.id}` ? null : cur)} onDrop={(event) => dropStep(event, list.id, { kind: 'group', id: group.id })}>
+                        if (hiddenByCollapse(list.groups ?? [], group.id, collapsedGroups, false)) return null
+                        return <div key={`group:${group.id}`} draggable onDragStart={(event) => { event.stopPropagation(); event.dataTransfer.setData(CUE_GROUP_MIME, JSON.stringify({ listId: list.id, groupId: group.id })); event.dataTransfer.effectAllowed = 'move' }} onDragEnd={() => setStepDrop(null)} className={`flex items-center gap-1 py-1 ${stepDrop?.key === `group:${group.id}` ? 'bg-[#0A84FF]/30' : ''}`} style={{ paddingLeft: item.depth * 12 }} onDragOver={(event) => { if (hasStepDrag(event)) { event.preventDefault(); setStepDrop({ key: `group:${group.id}`, pos: 'into' }) } }} onDragLeave={() => setStepDrop((cur) => cur?.key === `group:${group.id}` ? null : cur)} onDrop={(event) => dropStep(event, list.id, { kind: 'group', id: group.id })}>
                           <button type="button" aria-label={collapsed ? `Expand ${group.name}` : `Collapse ${group.name}`} title={collapsed ? `Expand ${group.name}` : `Collapse ${group.name}`} onClick={() => setCollapsedGroups((prev) => ({ ...prev, [group.id]: !collapsed }))} className="w-4 shrink-0 rounded text-dim hover:bg-panel">{collapsed ? '▸' : '▾'}</button>
                           <span aria-hidden="true" className="shrink-0 text-dim">📁</span>
                           {renamingGroup?.groupId === group.id && renamingGroup.listId === list.id ? <input autoFocus aria-label="Group name" defaultValue={group.name} className="min-w-0 flex-1 rounded bg-bg p-0.5" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { const value = (e.target as HTMLInputElement).value.trim(); if (value) renameCueListGroup(list.id, group.id, value); setRenamingGroup(null) } else if (e.key === 'Escape') setRenamingGroup(null) }} onBlur={(e) => { const value = e.target.value.trim(); if (value) renameCueListGroup(list.id, group.id, value); setRenamingGroup(null) }} /> : <button type="button" aria-label={`Select ${group.name} cues`} title="Select this group's cues" onClick={() => setSelectedSteps({ listId: list.id, stepIds: allSelected ? [] : memberIds })} onDoubleClick={() => setRenamingGroup({ listId: list.id, groupId: group.id })} className="min-w-0 flex-1 truncate text-left font-semibold hover:bg-panel">{group.name}</button>}
+                          <button type="button" aria-label={`New subfolder in ${group.name}`} title="New subfolder" onClick={() => { const id = addCueListGroup(list.id, 'New Group', memberIds[memberIds.length - 1] ?? group.afterStepId, group.id); setCollapsedGroups((prev) => ({ ...prev, [group.id]: false })); if (id) setRenamingGroup({ listId: list.id, groupId: id }) }} className="shrink-0 rounded px-1 text-dim hover:bg-panel">+📁</button>
                           <button type="button" aria-label={`Delete group ${group.name}`} title="Delete group (its cues stay, ungrouped)" onClick={() => removeCueListGroup(list.id, group.id)} className="shrink-0 rounded px-1 text-dim hover:bg-panel">×</button>
                         </div>
                       }
@@ -1770,7 +1782,7 @@ export function LiveWorkspace({ masterOverlay = false, toolbarHost = null, inspe
                       const index = list.steps.indexOf(step)
                       const stepCue = step.cue
                       const group = list.groups?.find((g) => g.id === step.groupId)
-                      if (group && collapsedGroups[group.id] === true) return null
+                      if (group && hiddenByCollapse(list.groups ?? [], group.id, collapsedGroups, true)) return null
                       // Active means this step's cue is the one playing —
                       // the list position alone is not enough:
                       // deactivateCue keeps the index, so a deactivated
