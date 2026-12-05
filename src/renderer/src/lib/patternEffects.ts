@@ -1,4 +1,4 @@
-export type PatternEffect = 'chase' | 'scanner' | 'yo-yo' | 'fill' | 'rain' | 'meteor' | 'sparkle' | 'fire' | 'jellyfish' | 'snakes'
+export type PatternEffect = 'chase' | 'scanner' | 'yo-yo' | 'fill' | 'rain' | 'meteor' | 'sparkle' | 'twinkle' | 'fire' | 'jellyfish' | 'snakes'
 
 const phase = (t: number): number => ((t % 1) + 1) % 1
 const position = (index: number, count: number): number => count <= 1 ? 0 : index / (count - 1)
@@ -34,6 +34,8 @@ export function patternLevel(pattern: PatternEffect, t: number, fixtureIndex: nu
     }
     case 'sparkle':
       return random(Math.floor(t * 12) * 997 + fixtureIndex * 37 + seed) > 0.82 ? 1 : 0
+    case 'twinkle':
+      return 1
     case 'fire': {
       const frame = Math.floor(t * 16)
       return 0.35 + random(frame * 101 + fixtureIndex * 29 + seed) * 0.65

@@ -686,6 +686,7 @@ describe('effect editor', () => {
       { pattern: 'rain', present: ['Length', 'Distance', 'Phase', 'Fringe', 'Noise'], absent: ['Steps p. Sample', 'Speed'] },
       { pattern: 'meteor', present: ['Length', 'Distance', 'Phase', 'Trail'], absent: ['Noise', 'Speed'], palette: true },
       { pattern: 'sparkle', present: ['Interval', 'Lifetime', 'Fringe', 'Noise'], absent: ['Phase', 'Length'], palette: true },
+      { pattern: 'twinkle', present: ['Speed'], absent: ['Interval', 'Lifetime', 'Fringe', 'Phase'] },
       { pattern: 'fire', present: ['Speed', 'Sparking', 'Cooling'], absent: ['Phase', 'Length'] },
       { pattern: 'jellyfish', present: ['Count', 'Size', 'Speed', 'Fringe'], absent: ['Phase', 'Length'], palette: true },
       { pattern: 'snakes', present: ['Speed', 'Fringe', 'Noise', 'Length min', 'Length max', 'Distance min', 'Distance max'], absent: ['Phase', 'Length', 'Distance'] }

@@ -91,9 +91,12 @@ export function TimelineStrip() {
   const timelineMode = useShowStore((s) => s.timelineMode)
   const setTimelineMode = useShowStore((s) => s.setTimelineMode)
   const timelineLayer = useShowStore((s) => s.timelineLayer)
+  const locked = useShowStore((s) => s.locked)
   const fixtures = show?.fixtures ?? []
 
   const [selectedSongId, setSelectedSongId] = useState<string | null>(null)
+  const [songDragId, setSongDragId] = useState<string | null>(null)
+  const [songDropId, setSongDropId] = useState<string | null>(null)
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null)
   const [selectedMarkerIds, setSelectedMarkerIds] = useState<string[]>([])
   const [clipboardMessage, setClipboardMessage] = useState<string | null>(null)
@@ -574,6 +577,13 @@ export function TimelineStrip() {
       setAudioError(e instanceof Error ? `Playback failed: ${e.message}` : 'Playback failed')
       console.error('Timeline playback failed', e)
     })
+  }
+
+  const handleSongEnded = () => {
+    const currentIndex = songs.findIndex((item) => item.id === songId)
+    const nextSong = song?.autoPlayNext ? songs.slice(currentIndex + 1).find((item) => item.audioPath) : undefined
+    if (nextSong) playSong(nextSong.id)
+    else stopPlayback()
   }
 
   const advanceTimeline = (now: number) => {
@@ -1101,9 +1111,32 @@ export function TimelineStrip() {
                 role="button"
                 tabIndex={0}
                 aria-label={`Select song ${item.name}`}
+                draggable={editMode && !locked}
                 onClick={() => selectSong(item.id)}
                 onKeyDown={(event) => { if (event.key === 'Enter') selectSong(item.id) }}
-                className={`rounded border px-2 py-1.5 ${isSelected ? 'border-accent bg-panel2' : 'border-line'}`}
+                onDragStart={(event) => {
+                  setSongDragId(item.id)
+                  event.dataTransfer.setData('application/x-openlights-timeline-song', item.id)
+                  event.dataTransfer.effectAllowed = 'move'
+                }}
+                onDragEnd={() => { setSongDragId(null); setSongDropId(null) }}
+                onDragOver={(event) => {
+                  if (!editMode || locked || !songDragId || songDragId === item.id) return
+                  event.preventDefault()
+                  event.dataTransfer.dropEffect = 'move'
+                  setSongDropId(item.id)
+                }}
+                onDragLeave={() => setSongDropId((current) => current === item.id ? null : current)}
+                onDrop={(event) => {
+                  event.preventDefault()
+                  const draggedId = event.dataTransfer.getData('application/x-openlights-timeline-song') || songDragId
+                  if (editMode && !locked && draggedId && draggedId !== item.id) {
+                    useShowStore.getState().reorderTimelineSong(draggedId, songs.findIndex((songItem) => songItem.id === item.id))
+                  }
+                  setSongDragId(null)
+                  setSongDropId(null)
+                }}
+                className={`rounded border px-2 py-1.5 ${isSelected ? 'border-accent bg-panel2' : 'border-line'} ${editMode && !locked ? 'cursor-grab' : ''} ${songDragId === item.id ? 'opacity-50' : ''} ${songDropId === item.id ? 'border-accent' : ''}`}
               >
                 <div className="flex items-center gap-1">
                   <span className="min-w-0 flex-1 truncate text-xs font-medium" title={item.name}>{item.name}</span>
@@ -1141,6 +1174,17 @@ export function TimelineStrip() {
                     onClick={(event) => { event.stopPropagation(); if (isSelected) stopPlayback() }}
                     className="rounded bg-panel2 px-2 py-0.5 text-xs hover:bg-panel"
                   >■</button>
+                  <label className="ml-auto flex cursor-pointer items-center gap-1 text-[10px] text-dim" onClick={(event) => event.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      aria-label={`Auto-play next after ${item.name}`}
+                      checked={Boolean(item.autoPlayNext)}
+                      disabled={!editMode || locked}
+                      onChange={(event) => useShowStore.getState().updateTimelineSong(item.id, { autoPlayNext: event.target.checked })}
+                      className="accent-[var(--accent)]"
+                    />
+                    Auto-play next
+                  </label>
                 </div>
               </div>
             )
@@ -1395,7 +1439,7 @@ export function TimelineStrip() {
           </div>
         </div>
       </div>
-      <audio ref={audioRef} src={loadedAudioPath === song?.audioPath ? audioUrl : ''} className="hidden" onEnded={() => stopPlayback()} onError={() => { if (audioUrl && loadedAudioPath === song?.audioPath) setAudioMissing(true) }} />
+      <audio ref={audioRef} src={loadedAudioPath === song?.audioPath ? audioUrl : ''} className="hidden" onEnded={handleSongEnded} onError={() => { if (audioUrl && loadedAudioPath === song?.audioPath) setAudioMissing(true) }} />
     </section>
   )
 }

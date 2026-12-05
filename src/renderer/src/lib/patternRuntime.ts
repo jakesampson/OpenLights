@@ -227,6 +227,26 @@ function paletteValue(samples: EffectSample[], position: number): number {
   return sampleValue(palette[index]) + (sampleValue(palette[next]) - sampleValue(palette[index])) * (scaled - index)
 }
 
+function cyclePaletteColor(samples: EffectSample[], position: number): Rgb {
+  const palette = samples.slice(1)
+  if (palette.length === 0) return sampleRgb(samples[0])
+  if (palette.length === 1) return sampleRgb(palette[0])
+  const scaled = cycleOf(position) * palette.length
+  const index = Math.floor(scaled)
+  const next = (index + 1) % palette.length
+  return mixRgb(sampleRgb(palette[index]), sampleRgb(palette[next]), scaled - index)
+}
+
+function cyclePaletteValue(samples: EffectSample[], position: number): number {
+  const palette = samples.slice(1)
+  if (palette.length === 0) return sampleValue(samples[0])
+  if (palette.length === 1) return sampleValue(palette[0])
+  const scaled = cycleOf(position) * palette.length
+  const index = Math.floor(scaled)
+  const next = (index + 1) % palette.length
+  return sampleValue(palette[index]) + (sampleValue(palette[next]) - sampleValue(palette[index])) * (scaled - index)
+}
+
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
 const cycleOf = (t: number) => ((t % 1) + 1) % 1
 
@@ -243,7 +263,8 @@ export function patternPixelValue(
   duration: number,
   pixelIndex: number,
   count: number,
-  isColor: boolean
+  isColor: boolean,
+  activationElapsedSeconds = timeSeconds
 ): { intensity?: number; color?: Rgb } {
   const phase = (effect.phase ?? 0) / 100
   const cycleT = duration > 0 ? timeSeconds / duration + phase : phase
@@ -278,6 +299,17 @@ export function patternPixelValue(
   }
 
   switch (pattern) {
+    case 'twinkle': {
+      const speed = Math.max(0, effect.twinkleSpeed ?? 1)
+      const position = duration > 0 ? (timeSeconds * speed) / duration : 0
+      const fadeInSeconds = Math.max(0, effect.twinkleFadeInMs ?? 0) / 1000
+      const fadeProgress = fadeInSeconds > 0
+        ? clamp01(Math.max(0, activationElapsedSeconds) / fadeInSeconds)
+        : 1
+      const fade = fadeProgress * fadeProgress * (3 - 2 * fadeProgress)
+      if (isColor) return { color: mixRgb({ r: 0, g: 0, b: 0 }, cyclePaletteColor(samples, position), fade) }
+      return { intensity: (cyclePaletteValue(samples, position) / 100) * 255 * fade }
+    }
     case 'chase': {
       // Guide p.154: pixels cyclically take on the value of each sample. Each sample
       // lasts stepsPerValue steps; a step is duration / (samples * stepsPerValue).
@@ -486,7 +518,8 @@ export function computePatternPatch(
   master = 255,
   activationSeed = 0,
   into: Record<number, number> = {},
-  baseValues?: Record<string, Record<string, number>>
+  baseValues?: Record<string, Record<string, number>>,
+  activationElapsedSeconds = timeSeconds
 ): Record<number, number> {
   const pattern = effect.pattern
   if (!pattern) return into
@@ -506,7 +539,17 @@ export function computePatternPatch(
 
   pixels.forEach((pixel) => {
     if (pixel.fixture.disabled) return
-    const value = patternPixelValue(pattern, effect, samples, timeSeconds, duration, pixel.phaseIndex, count, color)
+    const value = patternPixelValue(
+      pattern,
+      effect,
+      samples,
+      timeSeconds,
+      duration,
+      pixel.phaseIndex,
+      count,
+      color,
+      activationElapsedSeconds
+    )
     if (color && value.color) {
       // Colour effects also open the dimmer (writeColourDimmer): the
       // peak colour written to each fixture, so a fixture with a

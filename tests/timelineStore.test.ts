@@ -171,6 +171,28 @@ describe('addTimelineSong / updateTimelineSong / removeTimelineSong', () => {
   })
 })
 
+describe('reorderTimelineSong', () => {
+  it('moves a song to the requested position as one undoable edit and ignores locked edits', () => {
+    s().setShow(testShow())
+    const first = s().addTimelineSong('First', '/music/first.mp3')
+    const second = s().addTimelineSong('Second', '/music/second.mp3')
+    const third = s().addTimelineSong('Third', '/music/third.mp3')
+
+    s().reorderTimelineSong(first, 2)
+    expect(songs().map((item) => item.id)).toEqual([second, third, first])
+    s().undo()
+    expect(songs().map((item) => item.id)).toEqual([first, second, third])
+
+    s().lockApp()
+    try {
+      s().reorderTimelineSong(first, 2)
+      expect(songs().map((item) => item.id)).toEqual([first, second, third])
+    } finally {
+      s().unlockApp()
+    }
+  })
+})
+
 describe('addTimelineMarkerFromDrop / addTimelineMarkerFromRef', () => {
   it('makes one marker holding all the dropped references, with the 1000ms default fade', () => {
     s().setShow(testShow())

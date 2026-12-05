@@ -283,6 +283,8 @@ export interface TimelineSongDef {
   bpmDetected?: boolean
   /** Cached decoded length in seconds (see above). */
   durationSec?: number
+  /** Automatically start the next playable song when this track ends. */
+  autoPlayNext?: boolean
   markers: TimelineMarkerDef[]
 }
 
@@ -356,7 +358,7 @@ export type EffectWaveform = 'sine' | 'triangle' | 'square' | 'saw' | 'random' |
 /** LightKey Guide ch.10, pp.146-175: the three kinds of effects. */
 export type EffectKind = 'pattern' | 'curve' | 'movement'
 
-export type PatternEffect = 'chase' | 'scanner' | 'yo-yo' | 'fill' | 'rain' | 'meteor' | 'sparkle' | 'fire' | 'jellyfish' | 'snakes'
+export type PatternEffect = 'chase' | 'scanner' | 'yo-yo' | 'fill' | 'rain' | 'meteor' | 'sparkle' | 'twinkle' | 'fire' | 'jellyfish' | 'snakes'
 
 /** One sample of a pattern effect (Guide p.153): an intensity value (0-100%) or a color. */
 export interface EffectSample {
@@ -456,6 +458,10 @@ export interface EffectDef {
   interval?: number
   /** Sparkle lifetime in seconds (Guide p.159). */
   lifetime?: number
+  /** Twinkle palette cycle speed multiplier (1 = normal). */
+  twinkleSpeed?: number
+  /** Twinkle Star's one-time fade-in duration, in milliseconds. */
+  twinkleFadeInMs?: number
   /** Fire speed (Guide p.160): a multiplier, 1 = normal speed. The
    *  editor shows it as LightKey's percentage (50% = 1). */
   fireSpeed?: number

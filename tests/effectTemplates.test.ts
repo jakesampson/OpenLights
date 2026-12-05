@@ -10,19 +10,20 @@ import {
   defaultEffectDurationMs,
   findLightKeyTemplate
 } from '../src/renderer/src/lib/effectTemplates'
+import { patternPixelValue } from '../src/renderer/src/lib/patternRuntime'
 
 describe('LightKey effect templates', () => {
-  it('lists the templates from Jake’s screenshots, grouped by property', () => {
+  it('lists built-in effect templates grouped by property', () => {
     expect(EFFECT_TEMPLATE_SECTIONS.map((s) => [s.label, s.templates.length])).toEqual([
       ['Dimmer', 18],
-      ['Color', 26],
+      ['Color', 27],
       ['Position', 18],
       ['Zoom', 4],
       ['Iris', 5]
     ])
-    expect(ALL_LIGHTKEY_TEMPLATES).toHaveLength(71)
-    expect(new Set(ALL_LIGHTKEY_TEMPLATES.map((t) => t.name)).size).toBe(71)
-    expect(new Set(ALL_LIGHTKEY_TEMPLATES.map((t) => t.id)).size).toBe(71)
+    expect(ALL_LIGHTKEY_TEMPLATES).toHaveLength(72)
+    expect(new Set(ALL_LIGHTKEY_TEMPLATES.map((t) => t.name)).size).toBe(72)
+    expect(new Set(ALL_LIGHTKEY_TEMPLATES.map((t) => t.id)).size).toBe(72)
   })
 
   it('marks only the beat-controlled templates with the pulse icon', () => {
@@ -40,14 +41,59 @@ describe('LightKey effect templates', () => {
     expect(dimmer[17].name).toBe('Venetian Blinds')
   })
 
-  it('gives Color pattern tiles to the first twenty-one and curve tiles to the last five', () => {
+  it('gives Color pattern tiles to the first twenty-two and curve tiles to the last five', () => {
     const color = EFFECT_TEMPLATE_SECTIONS[1].templates
-    expect(color.slice(0, 21).every((t) => t.kind === 'pattern')).toBe(true)
-    expect(color.slice(21).every((t) => t.kind === 'curve')).toBe(true)
+    expect(color.slice(0, 22).every((t) => t.kind === 'pattern')).toBe(true)
+    expect(color.slice(22).every((t) => t.kind === 'curve')).toBe(true)
     expect(color[0].name).toBe('Beat Comet')
     expect(color[11].name).toBe('K.I.T.T.')
-    expect(color[21].name).toBe('Birthday Party')
-    expect(color[25].name).toBe('Treasure Flower')
+    expect(color[21].name).toBe('Twinkle Star')
+    expect(color[22].name).toBe('Birthday Party')
+    expect(color[26].name).toBe('Treasure Flower')
+  })
+
+  it('builds Twinkle Star with a synchronized, adjustable yellow-to-white color fade', () => {
+    const twinkle = createEffectFromTemplate(findLightKeyTemplate('builtin-color-twinkle-star')!, ['fx1'])
+    expect(twinkle).toMatchObject({
+      kind: 'pattern',
+      pattern: 'twinkle',
+      attribute: 'color',
+      durationMs: 2000,
+      twinkleSpeed: 1,
+      twinkleFadeInMs: 1200,
+      samples: [
+        { id: 'sample-bg', color: '#000000' },
+        { id: 'sample-1', color: '#ffdf00' },
+        { id: 'sample-2', color: '#ffffff' }
+      ]
+    })
+
+    const samples = twinkle.samples!
+    const colorAt = (time: number, pixel: number, speed = 1) =>
+      patternPixelValue('twinkle', { ...twinkle, twinkleSpeed: speed }, samples, time, 2, pixel, 4, true, 1.2).color!
+    const yellow = colorAt(0, 0)
+    const middle = colorAt(0.5, 0)
+    const white = colorAt(1, 0)
+    const returnFade = colorAt(1.5, 0)
+    const nextCycle = colorAt(2, 0)
+    expect(yellow).toEqual({ r: 255, g: 223, b: 0 })
+    expect(middle).toEqual({ r: 255, g: 239, b: 127.5 })
+    expect(white).toEqual({ r: 255, g: 255, b: 255 })
+    expect(returnFade).toEqual(middle)
+    expect(nextCycle).toEqual(yellow)
+    expect([0, 1, 2, 3].map((pixel) => colorAt(0.5, pixel))).toEqual(Array(4).fill(middle))
+    expect(colorAt(0.5, 0, 2)).toEqual(white)
+  })
+
+  it('eases Twinkle Star in from black over its configured fade duration', () => {
+    const twinkle = createEffectFromTemplate(findLightKeyTemplate('builtin-color-twinkle-star')!, ['fx1'])
+    const samples = twinkle.samples!
+    const colorAtActivationTime = (elapsed: number) =>
+      patternPixelValue('twinkle', twinkle, samples, 0, 2, 0, 1, true, elapsed).color!
+
+    expect(colorAtActivationTime(0)).toEqual({ r: 0, g: 0, b: 0 })
+    expect(colorAtActivationTime(0.6)).toEqual({ r: 127.5, g: 111.5, b: 0 })
+    expect(colorAtActivationTime(1.2)).toEqual({ r: 255, g: 223, b: 0 })
   })
 
   it('gives Position movement tiles to the first fourteen and curve tiles to the last four', () => {

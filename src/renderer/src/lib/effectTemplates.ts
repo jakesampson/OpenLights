@@ -13,8 +13,9 @@ import { defaultSamples, isColorAttribute } from './patternRuntime'
  * LightKey's built-in effect templates (Guide ch.10, p.148: "over 70" —
  * the effects chooser shows them grouped by fixture property).
  *
- * The names, kinds and beat flags come from Jake's LightKey screenshots
- * (21 Nov 2026, 9.15.56 / 9.16.05 / 9.16.22 pm): the tile's icon tells the
+ * The LightKey names, kinds and beat flags come from Jake's screenshots
+ * (21 Nov 2026, 9.15.56 / 9.16.05 / 9.16.22 pm); Twinkle Star is an
+ * OpenLights addition. The tile's icon tells the
  * kind — overlapping circles are a pattern, a line is a curve, a path
  * shape is a movement — and beat-controlled templates carry the pulse
  * icon. The sample colours come from the tile icons.
@@ -50,6 +51,8 @@ export interface LightKeyTemplate {
   /** Pattern samples. Absent = the neutral defaults (background off,
    *  foreground full — LightKey's Dimmer Meteor strip is black, white). */
   samples?: EffectSample[]
+  /** Pattern-specific defaults for app-added templates. */
+  patternOptions?: Pick<EffectDef, 'twinkleSpeed' | 'twinkleFadeInMs'>
   /** Curve components. Absent = the default curves for the property. */
   curveComponents?: CurveComponent[]
   fixtureOrder?: EffectDef['fixtureOrder']
@@ -235,6 +238,9 @@ const COLOR_TEMPLATES: LightKeyTemplate[] = [
   colorPattern('Sparkle', 'sparkle', colorSamples('#ff9100', '#ffea00', '#ffffff')),
   colorPattern('Sweep', 'scanner', colorSamples('#ff4081', '#ffee58', '#00e5ff')),
   colorPattern('Waterfall', 'rain', colorSamples('#4fc3f7', '#b3e5fc', '#e1f5fe')),
+  colorPattern('Twinkle Star', 'twinkle', colorSamples('#ffdf00', '#ffffff'), {
+    patternOptions: { twinkleSpeed: 1, twinkleFadeInMs: 1200 }
+  }),
   // Curve tiles (two-line icons).
   colorCurve('Birthday Party', 'sine', 1, 'sine'),
   colorCurve('Pastel Rainbow', 'sine', 0.5, 1),
@@ -400,7 +406,8 @@ export function createEffectFromTemplate(template: LightKeyTemplate, fixtureIds:
     return {
       ...base,
       pattern: template.pattern,
-      samples: template.samples ?? defaultSamples(isColorAttribute(attribute))
+      samples: template.samples ?? defaultSamples(isColorAttribute(attribute)),
+      ...template.patternOptions
     }
   }
   if (template.kind === 'curve') {

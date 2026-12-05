@@ -42,6 +42,12 @@ describe('seeded-random pattern effects', () => {
   })
 })
 
+describe('synchronized pattern effects', () => {
+  it('keeps every fixture in a twinkle pattern synchronized', () => {
+    expect([0, 1, 2, 3].map((i) => patternLevel('twinkle', 0.3, i, 4))).toEqual([1, 1, 1, 1])
+  })
+})
+
 describe('organic pattern effects', () => {
   it('jellyfish expands and contracts around the fixture centre', () => {
     expect(patternLevel('jellyfish', 0, 2, 5)).toBe(1)

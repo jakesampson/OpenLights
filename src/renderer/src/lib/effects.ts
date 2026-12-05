@@ -22,6 +22,7 @@ export interface EffectPatchOptions {
   activationSeeds?: Record<string, number>
   baseValues?: Record<string, Record<string, number>>
   timeSecondsById?: Record<string, number>
+  activationElapsedSecondsById?: Record<string, number>
 }
 
 /** Per-effect activation seeds for Random (Variable) orders (Guide p.151:
@@ -42,6 +43,20 @@ export function assignActivationSeeds(
     if (!effect.enabled) continue
     const kept = previous.get(effect.id)
     next.set(effect.id, kept !== undefined ? kept : freshSeed())
+  }
+  return next
+}
+
+/** Keeps each enabled effect's activation time until it is disabled or
+ *  removed, so one-time effect envelopes do not restart on reconfiguration. */
+export function assignActivationTimes(
+  previous: Map<string, number>,
+  effects: EffectDef[],
+  now: number
+): Map<string, number> {
+  const next = new Map<string, number>()
+  for (const effect of effects) {
+    if (effect.enabled) next.set(effect.id, previous.get(effect.id) ?? now)
   }
   return next
 }
@@ -495,7 +510,20 @@ export function computeEffectPatch(
     const effectOptions: EffectPatchOptions = { ...options, activationSeed: effectSeed }
     const kind = effect.kind ?? 'curve'
     if (kind === 'pattern' && effect.pattern) {
-      computePatternPatch(targets, effect, timeSeconds, bpm, master, effectSeed, channels, options.baseValues)
+      const activationElapsedSeconds = options.timeSecondsById?.[effect.id]
+        ?? options.activationElapsedSecondsById?.[effect.id]
+        ?? timeSeconds
+      computePatternPatch(
+        targets,
+        effect,
+        timeSeconds,
+        bpm,
+        master,
+        effectSeed,
+        channels,
+        options.baseValues,
+        activationElapsedSeconds
+      )
       continue
     }
     if (kind === 'movement' && effect.movementPathId) {

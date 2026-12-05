@@ -8,7 +8,7 @@ import { applyHighlight } from './highlight'
  */
 
 import type { EffectDef, FixtureDef, MovementPathDef } from '@shared/types'
-import { assignActivationSeeds, computeEffectPatch, mergeEffects } from './effects'
+import { assignActivationSeeds, assignActivationTimes, computeEffectPatch, mergeEffects } from './effects'
 import { composeOutput } from './outputModel'
 import { computeCueChannels } from './automationRuntime'
 import { applyCalibrationOutput } from './calibration'
@@ -161,6 +161,7 @@ let runtime: EffectRuntime = {
  *  effect id, minted in configureEffects when an effect becomes enabled
  *  and kept for the whole activation; see assignActivationSeeds. */
 let effectActivationSeeds = new Map<string, number>()
+let effectActivationTimes = new Map<string, number>()
 
 /**
  * The dimmer the Preview draws for each fixture (0..255) — the number
@@ -361,13 +362,22 @@ function effectPatch(now: number): Record<number, number> {
   const timeSecondsById = songTime !== undefined
     ? Object.fromEntries(Object.entries(timelineEffectStarts).map(([id, start]) => [id, Math.max(0, songTime - start)]))
     : undefined
+  const activationElapsedSecondsById = Object.fromEntries(
+    Array.from(effectActivationTimes, ([id, startedAt]) => [id, Math.max(0, (now - startedAt) / 1000)])
+  )
   return computeEffectPatch(
     runtime.fixtures,
     runtime.effects,
     time,
     runtime.bpm,
     runtime.master,
-    { movementPaths: runtime.movementPaths ?? [], baseValues: runtime.baseValues, activationSeeds: Object.fromEntries(effectActivationSeeds), timeSecondsById }
+    {
+      movementPaths: runtime.movementPaths ?? [],
+      baseValues: runtime.baseValues,
+      activationSeeds: Object.fromEntries(effectActivationSeeds),
+      timeSecondsById,
+      activationElapsedSecondsById
+    }
   )
 }
 
@@ -673,7 +683,10 @@ export function configureEffects(config: Partial<EffectRuntime>) {
   // enabled transitions are visible — so each effect keeps its own seed
   // for the whole activation and another effect's activation never
   // reshuffles it.
-  if (config.effects !== undefined) effectActivationSeeds = assignActivationSeeds(effectActivationSeeds, config.effects)
+  if (config.effects !== undefined) {
+    effectActivationSeeds = assignActivationSeeds(effectActivationSeeds, config.effects)
+    effectActivationTimes = assignActivationTimes(effectActivationTimes, config.effects, performance.now())
+  }
   // An effect stopping hands its channels back to the layers below it.
   // Remember what the rig was showing first: the commit's later flushes
   // (sequences, presets, overrides) all run before the live layer and

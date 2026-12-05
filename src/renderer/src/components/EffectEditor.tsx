@@ -61,6 +61,7 @@ export const PATTERN_LABELS: Record<PatternEffect, string> = {
   rain: 'Rain',
   meteor: 'Meteor',
   sparkle: 'Sparkle',
+  twinkle: 'Twinkle',
   fire: 'Fire',
   jellyfish: 'Jellyfish',
   snakes: 'Snakes'
@@ -192,7 +193,7 @@ function PatternGlyph({ pattern }: { pattern: PatternEffect }) {
       {pattern === 'fill' && (<><rect x="2" y="4" width="14" height="10" /><rect x="2" y="4" width="7" height="10" fill="currentColor" stroke="none" /></>)}
       {pattern === 'rain' && (<><line x1="5" y1="3" x2="5" y2="8" /><line x1="9" y1="3" x2="9" y2="8" /><line x1="13" y1="3" x2="13" y2="8" /><circle cx="5" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="9" cy="13" r="1" fill="currentColor" stroke="none" /><circle cx="13" cy="12" r="1" fill="currentColor" stroke="none" /></>)}
       {pattern === 'meteor' && (<><line x1="3" y1="15" x2="11" y2="7" /><circle cx="14" cy="4" r="3" fill="currentColor" stroke="none" /></>)}
-      {pattern === 'sparkle' && <path d="M9 2 L10.5 7.5 L16 9 L10.5 10.5 L9 16 L7.5 10.5 L2 9 L7.5 7.5 Z" fill="currentColor" stroke="none" />}
+      {(pattern === 'sparkle' || pattern === 'twinkle') && <path d="M9 2 L10.5 7.5 L16 9 L10.5 10.5 L9 16 L7.5 10.5 L2 9 L7.5 7.5 Z" fill="currentColor" stroke="none" />}
       {pattern === 'fire' && <path d="M9 2 C12 6 14 8 14 11 A5 5 0 0 1 4 11 C4 8 6 6 9 2 Z" fill="currentColor" stroke="none" />}
       {pattern === 'jellyfish' && (<><path d="M3 9 A6 6 0 0 1 15 9 Z" fill="currentColor" stroke="none" /><line x1="6" y1="11" x2="6" y2="15" /><line x1="9" y1="11" x2="9" y2="16" /><line x1="12" y1="11" x2="12" y2="15" /></>)}
       {pattern === 'snakes' && <path d="M2 12 C4 6 6 6 8 10 S12 14 16 10" />}
@@ -1524,6 +1525,9 @@ const PATTERN_PARAMS: Record<PatternEffect, PatternParam[]> = {
     { key: 'lifetime', label: 'Lifetime', min: 0.05, max: 10, step: 0.05, placeholder: '1', unit: 's' },
     { key: 'fringe', label: 'Fringe', min: 0, max: 100, step: 1, placeholder: '0', percent: true },
     { key: 'noise', label: 'Noise', min: 0, max: 100, step: 1, placeholder: '0', percent: true }
+  ],
+  twinkle: [
+    { key: 'twinkleSpeed', label: 'Speed', min: 0, max: 100, step: 1, placeholder: '50', percent: true, speed: true }
   ],
   fire: [
     { key: 'fireSpeed', label: 'Speed', min: 0, max: 100, step: 1, placeholder: '50', percent: true, speed: true },

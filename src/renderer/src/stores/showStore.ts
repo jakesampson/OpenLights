@@ -115,8 +115,8 @@ interface ShowState {
    *  undo history. Null when no marker inspector is open. */
   inspectorMarker: { songId: string; markerId: string } | null
   setInspectorMarker: (ref: { songId: string; markerId: string } | null) => void
-  /** Timeline songs (Jake, 2 Dec 2026): add / remove / rename a song,
-   *  place / move / remove markers, and drop references onto markers.
+  /** Timeline songs (Jake, 2 Dec 2026): add / remove / rename / reorder
+   *  songs, place / move / remove markers, and drop references onto markers.
    *  The songs live in the show file (show.timelines); the actions
    *  below are the only writers, one undo entry each. A marker holds
    *  NO cue of its own — only references to the palette preset /
@@ -124,6 +124,7 @@ interface ShowState {
    *  dragged from (Timeline v3: the marker is just a reference). */
   addTimelineSong: (name: string, audioPath?: string, bpm?: number) => string
   removeTimelineSong: (songId: string) => void
+  reorderTimelineSong: (songId: string, index: number) => void
   updateTimelineSong: (songId: string, patch: Partial<TimelineSongDef>) => void
   addTimelineMarker: (songId: string, marker: TimelineMarkerDef) => void
   /** Place a marker holding the given references (a palette drop of
@@ -3286,6 +3287,19 @@ const actions: ShowState = {
   removeTimelineSong: (songId) => set((state) => {
     if (!state.show) return state
     return persistState(state, { timelines: (state.show.timelines ?? []).filter((song) => song.id !== songId) }, { timelineLayer: state.timelineLayer.songId === songId ? emptyTimelineLayer() : state.timelineLayer, inspectorMarker: state.inspectorMarker?.songId === songId ? null : state.inspectorMarker })
+  }),
+
+  reorderTimelineSong: (songId, index) => set((state) => {
+    if (!state.show || state.locked) return state
+    const timelines = state.show.timelines ?? []
+    const sourceIndex = timelines.findIndex((song) => song.id === songId)
+    if (sourceIndex < 0) return state
+    const targetIndex = Math.max(0, Math.min(timelines.length - 1, index))
+    if (sourceIndex === targetIndex) return state
+    const reordered = [...timelines]
+    const [song] = reordered.splice(sourceIndex, 1)
+    reordered.splice(targetIndex, 0, song)
+    return persistState(state, { timelines: reordered })
   }),
 
   updateTimelineSong: (songId, patch) => set((state) => {

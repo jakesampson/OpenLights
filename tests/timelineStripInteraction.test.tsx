@@ -29,8 +29,26 @@ function renderTimeline(markers: TimelineMarkerDef[]) {
   act(() => { root.render(<TimelineStrip />) })
 }
 
+function renderSongList() {
+  useShowStore.getState().setShow({
+    ...defaultShow,
+    timelines: ['first', 'second', 'third'].map((id) => ({ id, name: id, bpm: 120, durationSec: 100, markers: [] }))
+  })
+  useShowStore.getState().setTimelineMode('edit')
+  container = document.createElement('div')
+  document.body.appendChild(container)
+  root = createRoot(container)
+  act(() => { root.render(<TimelineStrip />) })
+}
+
 function pointer(element: Element, type: string, clientX: number) {
   act(() => { element.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX })) })
+}
+
+function dispatchDrag(element: Element, type: string, dataTransfer: DataTransfer) {
+  const event = new Event(type, { bubbles: true, cancelable: true })
+  Object.defineProperty(event, 'dataTransfer', { value: dataTransfer })
+  act(() => { element.dispatchEvent(event) })
 }
 
 function clickMarker(id: string, shiftKey = false) {
@@ -71,6 +89,31 @@ afterEach(() => {
 })
 
 describe('timeline marker layout and dragging', () => {
+  it('reorders songs in the Tracks panel by drag and drop', () => {
+    renderSongList()
+    const rows = [...container.querySelectorAll<HTMLElement>('[data-song-id]')]
+    expect(rows.map((row) => row.dataset.songId)).toEqual(['first', 'second', 'third'])
+    expect(rows[0].draggable).toBe(true)
+
+    const transfer = {
+      effectAllowed: 'all',
+      dropEffect: 'none',
+      values: new Map<string, string>(),
+      setData(type: string, value: string) { this.values.set(type, value) },
+      getData(type: string) { return this.values.get(type) ?? '' }
+    } as unknown as DataTransfer
+    dispatchDrag(rows[0], 'dragstart', transfer)
+    dispatchDrag(rows[2], 'dragover', transfer)
+    dispatchDrag(rows[2], 'drop', transfer)
+
+    expect(useShowStore.getState().show!.timelines!.map((item) => item.id)).toEqual(['second', 'third', 'first'])
+    expect([...container.querySelectorAll<HTMLElement>('[data-song-id]')].map((row) => row.dataset.songId)).toEqual(['second', 'third', 'first'])
+    act(() => { useShowStore.getState().undo() })
+    expect(useShowStore.getState().show!.timelines!.map((item) => item.id)).toEqual(['first', 'second', 'third'])
+    act(() => { useShowStore.getState().setTimelineMode('playback') })
+    expect(container.querySelector<HTMLElement>('[data-song-id]')!.draggable).toBe(false)
+  })
+
   it('stacks overlapping rendered labels and spans and makes extra rows scrollable', () => {
     renderTimeline([marker('point', 10), marker('span', 15, 25), marker('inside', 18, 19), marker('later', 25, 30)])
     expect(element('point').style.top).toBe('1px')
@@ -153,6 +196,53 @@ describe('timeline marker layout and dragging', () => {
         await act(async () => { finish({ success: true, dataUrl: 'data:audio/wav;base64,AQ==' }) })
         expect(container.querySelector('audio')!.getAttribute('src')).toBe('data:audio/wav;base64,AQ==')
         expect(play).toHaveBeenCalledTimes(1)
+      } finally {
+        Object.defineProperty(window, 'electronAPI', { configurable: true, value: api })
+      }
+    })
+
+    it('auto-plays the next track only when the current track is configured', async () => {
+      const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+      vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+      vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
+      vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {})
+      const api = window.electronAPI
+      Object.defineProperty(window, 'electronAPI', {
+        configurable: true,
+        value: { ...api, loadAudio: vi.fn().mockResolvedValue({ success: true, dataUrl: 'data:audio/wav;base64,AA==' }) }
+      })
+      try {
+        useShowStore.getState().setShow({
+          ...defaultShow,
+          timelines: [
+            { id: 'first', name: 'First', audioPath: 'first.wav', bpm: 120, durationSec: 100, markers: [] },
+            { id: 'second', name: 'Second', audioPath: 'second.wav', bpm: 120, durationSec: 100, markers: [] },
+            { id: 'third', name: 'Third', audioPath: 'third.wav', bpm: 120, durationSec: 100, markers: [] }
+          ]
+        })
+        container = document.createElement('div')
+        document.body.appendChild(container)
+        root = createRoot(container)
+        await act(async () => { root.render(<TimelineStrip />) })
+        await act(async () => { container.querySelector<HTMLInputElement>('[aria-label="Auto-play next after First"]')!.click() })
+        expect(useShowStore.getState().show!.timelines!.find((item) => item.id === 'first')?.autoPlayNext).toBe(true)
+        expect(container.querySelector<HTMLInputElement>('[aria-label="Auto-play next after Second"]')!.checked).toBe(false)
+        await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="Play First"]')!.click() })
+        expect(play).toHaveBeenCalledTimes(1)
+
+        await act(async () => {
+          container.querySelector('audio')!.dispatchEvent(new Event('ended', { bubbles: true }))
+          await new Promise((resolve) => setTimeout(resolve, 0))
+        })
+        expect(container.querySelector('[aria-label="Pause Second"]')).toBeTruthy()
+        expect(play).toHaveBeenCalledTimes(2)
+
+        await act(async () => {
+          container.querySelector('audio')!.dispatchEvent(new Event('ended', { bubbles: true }))
+          await new Promise((resolve) => setTimeout(resolve, 0))
+        })
+        expect(container.querySelector('[aria-label="Play Second"]')).toBeTruthy()
+        expect(play).toHaveBeenCalledTimes(2)
       } finally {
         Object.defineProperty(window, 'electronAPI', { configurable: true, value: api })
       }

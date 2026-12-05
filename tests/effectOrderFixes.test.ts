@@ -3,6 +3,7 @@ import type { EffectDef, FixtureDef } from '../src/shared/types'
 import { fixtureChannelMap } from '../src/shared/fixtureProfiles'
 import {
   assignActivationSeeds,
+  assignActivationTimes,
   computeEffectPatch,
   orderedEffectFixtures,
   orderedEffectPixels,
@@ -146,6 +147,19 @@ describe('random order seeds (Guide p.151)', () => {
     seeds = assignActivationSeeds(seeds, [e1, effect({ id: 'e2' })], fresh)
     expect(seeds.get('e1')).toBe(102)
     expect(seeds.get('e2')).toBe(101)
+  })
+
+  it('assignActivationTimes preserves enabled effects and resets after deactivation', () => {
+    const e1 = effect({ id: 'e1' })
+    const e2 = effect({ id: 'e2', enabled: false })
+    let times = assignActivationTimes(new Map(), [e1, e2], 1000)
+    expect([...times.entries()]).toEqual([['e1', 1000]])
+    times = assignActivationTimes(times, [e1, effect({ id: 'e2' })], 2000)
+    expect([...times.entries()]).toEqual([['e1', 1000], ['e2', 2000]])
+    times = assignActivationTimes(times, [effect({ id: 'e1', enabled: false }), effect({ id: 'e2' })], 3000)
+    times = assignActivationTimes(times, [e1, effect({ id: 'e2' })], 4000)
+    expect(times.get('e1')).toBe(4000)
+    expect(times.get('e2')).toBe(2000)
   })
 
   it('computeEffectPatch honours per-effect activation seeds, not one global seed', () => {
