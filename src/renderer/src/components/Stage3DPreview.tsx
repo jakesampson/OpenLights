@@ -136,18 +136,20 @@ export function Stage3DPreview(props: Props) {
     let lastVenue: Venue3D | null = null
     let lastVenueSelection = ''
     const beamRay = new THREE.Raycaster()
+    const poolGeo = new THREE.PlaneGeometry(1, 1)
     const coneGeo = new THREE.ConeGeometry(1, 1, 64, 1, true).translate(0, -0.5, 0)
     // The lit patch where a beam lands is the brightest part; the beam in air stays faint.
     const poolTexture = (() => {
       const c = document.createElement('canvas'); c.width = c.height = 64
       const g = c.getContext('2d')
-      if (g) { const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32); grad.addColorStop(0, 'rgb(255,255,255)'); grad.addColorStop(0.45, 'rgb(115,115,115)'); grad.addColorStop(1, 'rgb(0,0,0)'); g.fillStyle = grad; g.fillRect(0, 0, 64, 64) }
+      if (g) { const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32); grad.addColorStop(0, 'rgb(255,255,255)'); grad.addColorStop(0.3, 'rgb(115,115,115)'); grad.addColorStop(0.65, 'rgb(25,25,25)'); grad.addColorStop(1, 'rgb(0,0,0)'); g.fillStyle = grad; g.fillRect(0, 0, 64, 64) }
       return new THREE.CanvasTexture(c)
     })()
     // Max blending: where patches overlap, the brightest light wins instead of the sum. Output is opaque
     // black-to-colour, so the brightness is carried in the colour itself.
     const makePool = () => {
-      const pool = new THREE.Sprite(new THREE.SpriteMaterial({ map: poolTexture, transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, depthWrite: false }))
+      // A flat decal laid on the surface the beam lands on (not a camera-facing sprite), so it can't float or slice through geometry.
+      const pool = new THREE.Mesh(poolGeo, new THREE.MeshBasicMaterial({ map: poolTexture, transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, toneMapped: false }))
       pool.raycast = () => {}
       return pool
     }
@@ -596,6 +598,9 @@ export function Stage3DPreview(props: Props) {
         const manualLength = typeof f.previewBeam?.beamLength === 'number' && f.previewBeam.beamLength > 0 ? f.previewBeam.beamLength : null
         let length = manualLength ?? AUTO_BEAM_MAX
         let surfaceHit = false
+        const surfaceNormal = new THREE.Vector3(0, 1, 0)
+        const surfacePoint = new THREE.Vector3()
+        let hasPlane = false
         if (manualLength === null) {
           // Default: the beam ends on the first venue surface it hits.
           beamRay.set(new THREE.Vector3(origin.x, origin.y, origin.z), new THREE.Vector3(dir.x, dir.y, dir.z).normalize())
@@ -603,13 +608,22 @@ export function Stage3DPreview(props: Props) {
           const targets: THREE.Object3D[] = []
           venueGroup.traverse((item) => { if (item instanceof THREE.Mesh && !(item instanceof THREE.InstancedMesh) && item.userData.venuePoint === undefined && item.userData.venueEdge === undefined) targets.push(item) })
           const hit = beamRay.intersectObjects(targets, false)[0]
-          if (hit) { length = Math.min(length, hit.distance); surfaceHit = true }
-          else if (dir.y < -0.01 && origin.y > 0) length = Math.min(length, origin.y / -dir.y)
+          if (hit) {
+            length = Math.min(length, hit.distance); surfaceHit = true
+            if (hit.face) {
+              surfaceNormal.copy(hit.face.normal).transformDirection(hit.object.matrixWorld)
+              if (surfaceNormal.dot(beamRay.ray.direction) > 0) surfaceNormal.negate()
+              surfacePoint.copy(hit.point); hasPlane = true
+            }
+          } else if (dir.y < -0.01 && origin.y > 0) {
+            length = Math.min(length, origin.y / -dir.y)
+            surfaceNormal.set(0, 1, 0); surfacePoint.set(origin.x + dir.x * length, 0, origin.z + dir.z * length); hasPlane = true
+          }
         }
         const radius = length * Math.tan((angle / 2) * Math.PI / 180)
         // The cone runs on past the aim point when a venue surface is hit, so the depth test trims it
         // against the real stage/wall geometry instead of ending in a flat cap that floats or slices through it.
-        const drawLength = surfaceHit ? Math.min(length * 1.3, AUTO_BEAM_MAX) : length
+        const drawLength = length
         const drawRadius = drawLength * Math.tan((angle / 2) * Math.PI / 180)
         const on = f.intensity > 0 && !f.hideBeam && length > 0.01
         entry.body.position.set(origin.x, origin.y, origin.z)
@@ -619,32 +633,47 @@ export function Stage3DPreview(props: Props) {
         entry.aimLine.position.copy(entry.body.position)
         entry.aimLine.scale.set(1, 3, 1)
         entry.aimLine.visible = editable && selectedFixtureIds.includes(f.id)
-        while (entry.beams.length < parts.length) { const beam = makeBeam(); entry.beams.push(beam); entry.mesh.add(beam, beam.userData.pool as THREE.Sprite) }
+        while (entry.beams.length < parts.length) { const beam = makeBeam(); entry.beams.push(beam); entry.mesh.add(beam); rig.add(beam.userData.pool as THREE.Mesh) }
         while (entry.beams.length > parts.length) {
           const beam = entry.beams.pop()!
-          const pool = beam.userData.pool as THREE.Sprite
-          entry.mesh.remove(beam, pool)
+          const pool = beam.userData.pool as THREE.Mesh
+          entry.mesh.remove(beam)
+          rig.remove(pool)
           ;(beam.material as THREE.Material).dispose()
-          pool.material.dispose()
+          ;(pool.material as THREE.Material).dispose()
         }
         orient(entry)
+        entry.mesh.updateMatrixWorld(true)
         entry.beams.forEach((beam, index) => {
           const part = parts[index]
-          const pool = beam.userData.pool as THREE.Sprite
+          const pool = beam.userData.pool as THREE.Mesh
           beam.visible = on && part.opacity > 0
-          pool.visible = beam.visible
+          pool.visible = beam.visible && hasPlane
           if (!beam.visible) return
           // Cells sit 9 canvas units apart, as in the 2D preview.
           beam.position.set((index - (parts.length - 1) / 2) * 9 * WORLD_PER_X, 0, 0)
           beam.scale.set(drawRadius, drawLength, drawRadius)
           const uniforms = (beam.material as THREE.ShaderMaterial).uniforms
           uniforms.uColor.value.set(part.color)
-          uniforms.uOpacity.value = 0.14 * usePreview3DStore.getState().beamBrightness * part.opacity
-          pool.position.set(beam.position.x, -length * 0.98, 0)
-          pool.scale.setScalar(Math.max(0.3, radius * 2.2))
-          pool.material.color.set(part.color).multiplyScalar(0.7 * usePreview3DStore.getState().surfaceGlow * part.opacity)
+          uniforms.uOpacity.value = 0.28 * usePreview3DStore.getState().beamBrightness * part.opacity
+          if (hasPlane) {
+            const beamDir = new THREE.Vector3(dir.x, dir.y, dir.z).normalize()
+            const cellOrigin = entry.mesh.localToWorld(beam.position.clone())
+            const facing = beamDir.dot(surfaceNormal)
+            const along = Math.abs(facing) > 0.05 ? surfacePoint.clone().sub(cellOrigin).dot(surfaceNormal) / facing : length
+            const center = cellOrigin.clone().addScaledVector(beamDir, along).addScaledVector(surfaceNormal, 0.01)
+            const tangent = beamDir.clone().addScaledVector(surfaceNormal, -facing)
+            if (tangent.lengthSq() < 1e-6) tangent.set(1, 0, 0).addScaledVector(surfaceNormal, -surfaceNormal.x)
+            tangent.normalize()
+            const bitangent = new THREE.Vector3().crossVectors(surfaceNormal, tangent)
+            pool.position.copy(center)
+            pool.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(tangent, bitangent, surfaceNormal))
+            const diameter = Math.max(0.3, radius * 1.8)
+            pool.scale.set(diameter / Math.max(Math.abs(facing), 0.3), diameter, 1)
+          }
+          ;(pool.material as THREE.MeshBasicMaterial).color.set(part.color).multiplyScalar(0.7 * usePreview3DStore.getState().surfaceGlow * part.opacity)
           // Past the aim point the beam dies away softly, so where a surface clips it there is no hard bright edge.
-          uniforms.uFadeStart.value = surfaceHit ? (length / drawLength) * 0.6 : 2
+          uniforms.uFadeStart.value = surfaceHit ? 0.5 : 2
           uniforms.uSoft.value = beamSoftness(cells.length >= 2 ? 'led-wash' : f.type)
         })
       }
@@ -652,7 +681,7 @@ export function Stage3DPreview(props: Props) {
         if (seen.has(key)) continue
         rig.remove(entry.mesh, entry.body, entry.aimLine)
         entry.aimLine.geometry.dispose()
-        for (const beam of entry.beams) { (beam.material as THREE.Material).dispose(); (beam.userData.pool as THREE.Sprite).material.dispose() }
+        for (const beam of entry.beams) { (beam.material as THREE.Material).dispose(); const pool = beam.userData.pool as THREE.Mesh; rig.remove(pool); (pool.material as THREE.Material).dispose() }
         disposeFixtureModel(entry.body)
         fixtureMeshes.delete(key)
       }

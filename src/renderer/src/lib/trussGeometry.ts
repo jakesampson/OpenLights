@@ -204,3 +204,16 @@ export function snapFixtureToTruss(point: PreviewPoint, trusses: PreviewTruss[],
   }
   return best
 }
+
+/** Where fixtures hung on a truss end up when the truss is moved or rotated: they keep their place in the truss's own frame. */
+export function carriedFixturePositions(original: PreviewTruss, updated: PreviewTruss, fixtures: Array<{ key: string; pos: PreviewPoint }>, radius = 14): Record<string, PreviewPoint> {
+  const result: Record<string, PreviewPoint> = {}
+  const from = original.rotation * Math.PI / 180, to = updated.rotation * Math.PI / 180
+  for (const fixture of fixtures) {
+    if (distanceToTruss(fixture.pos, original) > radius) continue
+    const dx = fixture.pos.x - original.x, dy = fixture.pos.y - original.y
+    const lx = dx * Math.cos(from) + dy * Math.sin(from), ly = -dx * Math.sin(from) + dy * Math.cos(from)
+    result[fixture.key] = { x: Math.round(updated.x + lx * Math.cos(to) - ly * Math.sin(to)), y: Math.round(updated.y + lx * Math.sin(to) + ly * Math.cos(to)) }
+  }
+  return result
+}
