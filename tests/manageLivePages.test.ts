@@ -10,10 +10,10 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const root = resolve(__dirname, '..')
-const viewSwitch = readFileSync(resolve(root, 'src/renderer/src/components/ViewSwitch.tsx'), 'utf8')
-const manager = readFileSync(resolve(root, 'src/renderer/src/components/ManageLivePages.tsx'), 'utf8')
-const app = readFileSync(resolve(root, 'src/renderer/src/App.tsx'), 'utf8')
-const css = readFileSync(resolve(root, 'src/renderer/src/index.css'), 'utf8')
+const viewSwitch = readFileSync(resolve(root, 'src/renderer/src/components/ViewSwitch.tsx'), 'utf8').replace(/\r\n/g, '\n')
+const manager = readFileSync(resolve(root, 'src/renderer/src/components/ManageLivePages.tsx'), 'utf8').replace(/\r\n/g, '\n')
+const app = readFileSync(resolve(root, 'src/renderer/src/App.tsx'), 'utf8').replace(/\r\n/g, '\n')
+const css = readFileSync(resolve(root, 'src/renderer/src/index.css'), 'utf8').replace(/\r\n/g, '\n')
 
 describe('Live page menu (LightKey screenshot 8.54.48)', () => {
   it('lists every page with a checkmark on the current one, then Manage Live Pages…', () => {

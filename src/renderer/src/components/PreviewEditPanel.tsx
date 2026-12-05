@@ -9,7 +9,7 @@ import { fixtureHasDmxColourControl } from '../lib/previewOutput'
 import { fixtureIconKind } from '../lib/fixtureIcon'
 import { fixtureBeams } from '@shared/fixtureProfiles'
 import type { FixtureDef, PreviewTruss } from '@shared/types'
-import { defaultBeamAngle } from '../lib/preview3d'
+import { canvasToWorld, defaultBeamAngle } from '../lib/preview3d'
 
 // LightKey's Inspector (Guide p.53): "On the right of the window is the
 // Inspector where you can change the properties of the selected objects."
@@ -37,6 +37,10 @@ export function PreviewEditPanel() {
   const venueEditing = usePreview3DStore((state) => state.venueEditing)
   const houseLevel = usePreview3DStore((state) => state.houseLevel)
   const setHouseLevel = usePreview3DStore((state) => state.setHouseLevel)
+  const surfaceGlow = usePreview3DStore((state) => state.surfaceGlow)
+  const setSurfaceGlow = usePreview3DStore((state) => state.setSurfaceGlow)
+  const beamBrightness = usePreview3DStore((state) => state.beamBrightness)
+  const setBeamBrightness = usePreview3DStore((state) => state.setBeamBrightness)
   const [beamColorOpen, setBeamColorOpen] = useState(false)
   const [fixtureOptionsOpen, setFixtureOptionsOpen] = useState(false)
 
@@ -76,6 +80,12 @@ export function PreviewEditPanel() {
     if (!selectedTruss) return
     setPreviewTrusses(trusses.map((item) => item.id === selectedTruss.id ? { ...item, ...patch } : item))
   }
+  // 3D height only: the truss's 2D layout position is untouched, and lights hung on it follow in 3D.
+  const setTrussHeight = (height: number) => changeTruss({ height3d: Math.max(0, Math.round(height * 100) / 100) })
+  const saveLook = (patch: Partial<NonNullable<typeof show>['preview3dLook'] & object>) => {
+    const state = usePreview3DStore.getState()
+    useShowStore.getState().updateProject({ preview3dLook: { surfaceGlow: state.surfaceGlow, beamBrightness: state.beamBrightness, ...patch } })
+  }
   const selectedFixtures = selectedFixtureIds.map((id) => fixtures.find((f) => f.id === id)).filter((f): f is FixtureDef => Boolean(f))
   const firstFixture = selectedFixtures[0]
   // Beam Color… is only for fixtures with a fixed colour (Guide p.61);
@@ -101,6 +111,10 @@ export function PreviewEditPanel() {
       {view3d && <section className="rounded border border-line bg-panel p-2 text-xs" data-testid="house-lights">
         <label className="flex items-center justify-between gap-2"><strong>House lights</strong><span className="text-dim">{Math.round(houseLevel * 100)}%</span></label>
         <input type="range" min={0} max={100} value={Math.round(houseLevel * 100)} onChange={(event) => setHouseLevel(Number(event.target.value) / 100)} aria-label="House lights" className="mt-2 w-full" />
+        <label className="mt-2 flex items-center justify-between gap-2"><strong>Beam surface glow</strong><span className="text-dim">{Math.round(surfaceGlow * 100)}%</span></label>
+        <input type="range" min={0} max={100} value={Math.round(surfaceGlow * 100)} onChange={(event) => { const value = Number(event.target.value) / 100; setSurfaceGlow(value); saveLook({ surfaceGlow: value }) }} aria-label="Beam surface glow" className="mt-2 w-full" />
+        <label className="mt-2 flex items-center justify-between gap-2"><strong>Beam brightness (air)</strong><span className="text-dim">{Math.round(beamBrightness * 100)}%</span></label>
+        <input type="range" min={0} max={200} value={Math.round(beamBrightness * 100)} onChange={(event) => { const value = Number(event.target.value) / 100; setBeamBrightness(value); saveLook({ beamBrightness: value }) }} aria-label="Beam brightness" className="mt-2 w-full" />
       </section>}
       <StageObjectTools editing={editing} selectedId={selectedStageObjectId} select={setSelectedStageObjectId} />
 
@@ -108,6 +122,7 @@ export function PreviewEditPanel() {
         <div className="flex items-center justify-between gap-2"><strong>Truss properties</strong><button type="button" onClick={() => setSelectedPreviewTrussId(null)} className="text-dim">Close</button></div>
         <label className="mt-2 block text-[10px] text-dim">Name<input value={selectedTruss.name} onChange={(event) => changeTruss({ name: event.target.value })} className="mt-1 w-full rounded border border-line bg-panel2 px-2 py-1 text-xs text-text" /></label>
         <div className="mt-2 grid grid-cols-2 gap-2">{(selectedTruss.shape === 'curved' ? ['x', 'y', 'width', 'height', 'rotation', 'startAngle', 'endAngle'] as const : selectedTruss.shape === 'u' ? ['x', 'y', 'width', 'height', 'rotation'] as const : ['x', 'y', 'width', 'rotation'] as const).map((key) => <label key={key} className="text-[10px] capitalize text-dim">{key === 'width' ? (selectedTruss.shape === 'circular' ? 'Diameter' : selectedTruss.shape === 'curved' ? 'Width' : 'Length') : key === 'startAngle' ? 'Start angle' : key === 'endAngle' ? 'End angle' : key}<input type="number" aria-label={`Truss ${key}`} value={key === 'startAngle' ? selectedTruss.startAngle ?? -90 : key === 'endAngle' ? selectedTruss.endAngle ?? 0 : selectedTruss[key]} onClick={focusNumberInput} onMouseUp={focusNumberInput} onChange={(event) => { const value = Number(event.target.value); if (!Number.isFinite(value)) return; if (key === 'startAngle') { const end = selectedTruss.endAngle ?? 0; changeTruss({ startAngle: Math.max(end - 355, Math.min(end - 5, value)) }); return } if (key === 'endAngle') { const start = selectedTruss.startAngle ?? -90; changeTruss({ endAngle: Math.max(start + 5, Math.min(start + 355, value)) }); return } if (key === 'width' && selectedTruss.shape === 'circular') { const size = Math.max(10, value); changeTruss({ width: size, height: size }); return } changeTruss({ [key]: key === 'width' || key === 'height' ? Math.max(10, value) : value }) }} className="mt-1 w-full rounded border border-line bg-panel2 px-2 py-1 text-xs text-text" /></label>)}</div>
+        <label className="mt-2 block text-[10px] text-dim">Height above floor<input type="number" aria-label="Truss height above floor" min={0} step={0.1} value={Math.round((selectedTruss.height3d ?? canvasToWorld(selectedTruss.x, selectedTruss.y).y) * 100) / 100} onClick={focusNumberInput} onMouseUp={focusNumberInput} onChange={(event) => { const value = Number(event.target.value); if (Number.isFinite(value)) setTrussHeight(value) }} className="mt-1 w-full rounded border border-line bg-panel2 px-2 py-1 text-xs text-text" /></label>
         <div className="mt-2 flex items-center gap-4"><button type="button" className="text-text" onClick={() => duplicateTruss(selectedTruss)}>Duplicate</button><button type="button" className="text-red-300" onClick={() => { setPreviewTrusses(trusses.filter((item) => item.id !== selectedTruss.id)); setSelectedPreviewTrussId(null) }}>Remove truss</button></div>
       </section>}
 

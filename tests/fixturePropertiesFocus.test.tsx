@@ -97,8 +97,8 @@ describe('Fixture Options spinner focus', () => {
   it('every number input in the panel and the dialog carries the focus handlers', () => {
     const panel = readFileSync('src/renderer/src/components/PreviewEditPanel.tsx', 'utf8')
     // The truss grid renders one input element in source.
-    expect(panel.match(/onClick=\{focusNumberInput\}/g)).toHaveLength(1)
-    expect(panel.match(/onMouseUp=\{focusNumberInput\}/g)).toHaveLength(1)
+    expect(panel.match(/onClick=\{focusNumberInput\}/g)).toHaveLength(2)
+    expect(panel.match(/onMouseUp=\{focusNumberInput\}/g)).toHaveLength(2)
     const dialog = readFileSync('src/renderer/src/components/FixtureOptionsDialog.tsx', 'utf8')
     // Beam angle, min dimmer, max dimmer.
     expect(dialog.match(/onClick=\{focusNumberInput\}/g)).toHaveLength(3)

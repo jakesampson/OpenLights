@@ -30,6 +30,7 @@ const PORT_INFO = { path: '/dev/ttyUSB0', manufacturer: 'FTDI', serialNumber: 'S
 const DISCONNECTED = { connected: false, port: null, baudRate: 250000, lastFrameAt: null, frameCount: 0, universe: 1, error: null, mode: 'virtual' }
 const CONNECTED = { connected: true, port: '/dev/ttyUSB0', serialProtocol: 'enttec-usb-pro', baudRate: 250000, lastFrameAt: Date.now(), frameCount: 1, universe: 1, error: null, mode: 'live' }
 
+const realSetTimeout = globalThis.setTimeout
 const setDmxPort = vi.fn(() => Promise.resolve({ success: true, status: CONNECTED }))
 const getDmxPorts = vi.fn(() => Promise.resolve([PORT_INFO]))
 
@@ -86,8 +87,11 @@ describe('DMX auto-connect on launch', () => {
   it('reconnects the remembered interface at startup, with no menu opened', async () => {
     window.localStorage.setItem('openlights.usbDmxDefault', JSON.stringify(SAVED_DEVICE))
     renderInRoot(<App />)
-    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    // Lazy chunks resolve in real time, so give a loaded machine real milliseconds between the fake-timer flushes.
+    for (let i = 0; i < 150 && !setDmxPort.mock.calls.length; i++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      if (!setDmxPort.mock.calls.length) await new Promise((resolve) => realSetTimeout(resolve, 20))
+    }
     expect(getDmxPorts).toHaveBeenCalled()
     expect(setDmxPort).toHaveBeenCalledWith('/dev/ttyUSB0', 'enttec-usb-pro')
   })

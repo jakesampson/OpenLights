@@ -710,6 +710,12 @@ export function StagePreview({ designMode = true }: { designMode?: boolean }) {
   const view3d = usePreview3DStore((state) => state.view3d)
   const setView3d = usePreview3DStore((state) => state.setView3d)
   const houseLevel = usePreview3DStore((state) => state.houseLevel)
+  const look = show?.preview3dLook
+  // The saved 3D look (surface glow, air beam brightness) loads into the live store with the project.
+  useEffect(() => {
+    usePreview3DStore.getState().setSurfaceGlow(look?.surfaceGlow ?? 0.5)
+    usePreview3DStore.getState().setBeamBrightness(look?.beamBrightness ?? 1)
+  }, [look?.surfaceGlow, look?.beamBrightness])
   const venueEditing = usePreview3DStore((state) => state.venueEditing)
   const selectedVenueId = usePreview3DStore((state) => state.selectedVenueId)
   const selectedVenuePoint = usePreview3DStore((state) => state.selectedVenuePoint)
@@ -774,7 +780,7 @@ export function StagePreview({ designMode = true }: { designMode?: boolean }) {
           const state = useShowStore.getState()
           state.beginHistoryGroup()
           if (Object.keys(moved).length) state.setFixtureInstancePositions(moved)
-          if (Object.keys(movedTrusses).length) state.setPreviewTrusses(trusses.map((t) => movedTrusses[t.id] ? { ...t, x: movedTrusses[t.id].x, y: movedTrusses[t.id].y, z: movedTrusses[t.id].z } : t))
+          if (Object.keys(movedTrusses).length) state.setPreviewTrusses(trusses.map((t) => movedTrusses[t.id] ? { ...t, x: movedTrusses[t.id].x, z: movedTrusses[t.id].z, height3d: movedTrusses[t.id].height3d } : t))
           for (const [id, aim] of Object.entries(aims)) state.updateFixture(id, { aim3d: aim ?? undefined })
           state.endHistoryGroup()
         }}

@@ -7,9 +7,13 @@ import { buildFixtureModel, disposeFixtureModel, setFixtureModelTint } from '../
 import { fixtureBeams } from '@shared/fixtureProfiles'
 import { previewBeamAppearance, previewBeamVector, previewCellBeams } from '../lib/previewOutput'
 import { panTiltRange, channelToDegrees } from '../lib/calibration'
-import { aimAt, aimedBeamDirection, AUTO_BEAM_MAX, beamDirection3D, beamSoftness, defaultBeamAngle, canvasToWorld, hungFixtureKeys, normalizeAim, STAGE_DEPTH, WORLD_PER_X, worldToCanvas, type Vec3 } from '../lib/preview3d'
+import { aimAt, aimedBeamDirection, AUTO_BEAM_MAX, beamDirection3D, beamSoftness, defaultBeamAngle, canvasToWorld, normalizeAim, STAGE_DEPTH, WORLD_PER_X, worldToCanvas, type Vec3 } from '../lib/preview3d'
+import { usePreview3DStore } from '../stores/preview3dStore'
 import { venueObjectValid } from '../lib/venue3d'
 import { buildVenueObject, disposeVenueGroup, updateVenueHandles, venueEdgeNormal, venuePointPosition, venueSurfaceGeometry } from '../lib/venue3dScene'
+
+/** A truss moved in 3D: x / depth are shared with the 2D layout, height is 3D-only. */
+export interface TrussMove { x: number; z?: number; height3d: number }
 
 export interface Preview3DFixture extends FixtureDef {
   key: string
@@ -42,7 +46,7 @@ interface Props {
   onSelect: (selection: { fixtureIds: string[]; trussIds: string[] }) => void
   /** One edit: moved fixture instances (by instance key), moved trusses (by id)
    *  and new fixture aims (by fixture id; null clears the aim). */
-  onCommit: (change: { fixtures: Record<string, CanvasPos>; trusses: Record<string, CanvasPos>; aims: Record<string, Vec3 | null> }) => void
+  onCommit: (change: { fixtures: Record<string, CanvasPos>; trusses: Record<string, TrussMove>; aims: Record<string, Vec3 | null> }) => void
 }
 
 function box(w: number, h: number, d: number, color: number, x: number, y: number, z: number) {
@@ -132,18 +136,33 @@ export function Stage3DPreview(props: Props) {
     let lastVenue: Venue3D | null = null
     let lastVenueSelection = ''
     const beamRay = new THREE.Raycaster()
-    const coneGeo = new THREE.ConeGeometry(1, 1, 28, 1, true).translate(0, -0.5, 0)
+    const coneGeo = new THREE.ConeGeometry(1, 1, 64, 1, true).translate(0, -0.5, 0)
+    // The lit patch where a beam lands is the brightest part; the beam in air stays faint.
+    const poolTexture = (() => {
+      const c = document.createElement('canvas'); c.width = c.height = 64
+      const g = c.getContext('2d')
+      if (g) { const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32); grad.addColorStop(0, 'rgb(255,255,255)'); grad.addColorStop(0.45, 'rgb(115,115,115)'); grad.addColorStop(1, 'rgb(0,0,0)'); g.fillStyle = grad; g.fillRect(0, 0, 64, 64) }
+      return new THREE.CanvasTexture(c)
+    })()
+    // Max blending: where patches overlap, the brightest light wins instead of the sum. Output is opaque
+    // black-to-colour, so the brightness is carried in the colour itself.
+    const makePool = () => {
+      const pool = new THREE.Sprite(new THREE.SpriteMaterial({ map: poolTexture, transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, depthWrite: false }))
+      pool.raycast = () => {}
+      return pool
+    }
     const makeBeam = () => {
       const beam = new THREE.Mesh(coneGeo, new THREE.ShaderMaterial({
-        transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
-        uniforms: { uColor: { value: new THREE.Color(1, 1, 1) }, uOpacity: { value: 0.5 }, uSoft: { value: 1 } },
+        transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, depthWrite: false, side: THREE.DoubleSide,
+        uniforms: { uColor: { value: new THREE.Color(1, 1, 1) }, uOpacity: { value: 0.5 }, uSoft: { value: 1 }, uFadeStart: { value: 2 } },
         vertexShader: 'varying vec3 vN; varying vec3 vV; varying float vT; void main(){ vN = normalize(normalMatrix * normal); vec4 mv = modelViewMatrix * vec4(position,1.0); vV = normalize(-mv.xyz); vT = clamp(-position.y, 0.0, 1.0); gl_Position = projectionMatrix * mv; }',
-        fragmentShader: 'uniform vec3 uColor; uniform float uOpacity; uniform float uSoft; varying vec3 vN; varying vec3 vV; varying float vT; void main(){ float core = pow(abs(dot(normalize(vN), normalize(vV))), uSoft); float fade = mix(1.0, 0.25, vT); gl_FragColor = vec4(uColor, core * fade * uOpacity); }'
+        fragmentShader: 'uniform vec3 uColor; uniform float uOpacity; uniform float uSoft; uniform float uFadeStart; varying vec3 vN; varying vec3 vV; varying float vT; void main(){ float core = pow(abs(dot(normalize(vN), normalize(vV))), uSoft); float fade = mix(1.0, 0.25, vT); float tail = uFadeStart < 1.0 ? 1.0 - smoothstep(uFadeStart, 1.0, vT) : 1.0; float a = core * fade * tail * uOpacity; gl_FragColor = vec4(uColor * a, a); }'
       }))
       beam.raycast = () => {}
+      beam.userData.pool = makePool()
       return beam
     }
-    const fixtureMeshes = new Map<string, { mesh: THREE.Group; beams: THREE.Mesh[]; body: THREE.Group; head: THREE.Group; sig: string; hang: number; aimLine: THREE.Line; fixtureId: string; dir: THREE.Vector3; beamOn: boolean }>()
+    const fixtureMeshes = new Map<string, { mesh: THREE.Group; beams: THREE.Mesh[]; body: THREE.Group; head: THREE.Group; sig: string; hang: number; truss: string | null; aimLine: THREE.Line; fixtureId: string; dir: THREE.Vector3; beamOn: boolean }>()
     const trussMeshes = new Map<string, { mesh: THREE.Mesh; width: number }>()
 
     // CAD-style gizmo: red X / green Y / blue Z arrows, each drags one axis.
@@ -206,7 +225,7 @@ export function Stage3DPreview(props: Props) {
       }
       const selected = new Set(p.selectedFixtureIds)
       // Lights hung on a moved truss travel with it, selected or not.
-      const carried = new Set(rotating ? [] : hungFixtureKeys(p.fixtures, p.trusses.filter((t) => trussIds.includes(t.id))))
+      const carried = new Set(rotating ? [] : [...fixtureMeshes].filter(([, e]) => e.truss !== null && trussIds.includes(e.truss)).map(([key]) => key))
       for (const [key, entry] of fixtureMeshes) {
         if (selected.has(entry.fixtureId) || carried.has(key)) {
           targets.push({ obj: entry.body, extra: [entry.mesh, entry.aimLine], start: entry.body.position.clone(), key, kind: 'fixture', entry })
@@ -327,14 +346,15 @@ export function Stage3DPreview(props: Props) {
         }
         return
       }
-      const change = { fixtures: {} as Record<string, CanvasPos>, trusses: {} as Record<string, CanvasPos>, aims: {} as Record<string, Vec3 | null> }
+      const change = { fixtures: {} as Record<string, CanvasPos>, trusses: {} as Record<string, TrussMove>, aims: {} as Record<string, Vec3 | null> }
       if (modeRef.current !== 'translate') {
         for (const m of moving) if (m.entry) change.aims[m.entry.fixtureId] = normalizeAim(m.entry.dir)
       } else {
         for (const m of moving) {
           const pos = worldToCanvas(m.obj.position.x, m.obj.position.y, m.obj.position.z)
-          if (m.kind === 'truss') change.trusses[m.key] = pos
-          else change.fixtures[m.key] = pos
+          if (m.kind === 'truss') change.trusses[m.key] = { x: pos.x, ...(pos.z ? { z: pos.z } : {}), height3d: Math.max(0, Math.round(m.obj.position.y * 100) / 100) }
+          // A light hung on a truss keeps its 2D height; only its position along the truss follows.
+          else change.fixtures[m.key] = m.entry?.truss ? { ...pos, y: propsRef.current.fixtures.find((f) => f.key === m.key)?.pos.y ?? pos.y } : pos
         }
       }
       moving = []
@@ -502,7 +522,7 @@ export function Stage3DPreview(props: Props) {
           trussMeshes.set(t.id, entry)
         }
         const c = canvasToWorld(t.x, t.y, t.z ?? 0)
-        entry.mesh.position.set(c.x, c.y, c.z)
+        entry.mesh.position.set(c.x, t.height3d ?? c.y, c.z)
         entry.mesh.rotation.z = -(t.rotation * Math.PI) / 180
         ;(entry.mesh.material as THREE.MeshStandardMaterial).color.set(selectedTrussIds.includes(t.id) ? SELECTED_COLOR : TRUSS_COLOR)
       }
@@ -514,8 +534,8 @@ export function Stage3DPreview(props: Props) {
       }
 
       // Fixtures always hang from the nearest truss above them: the model's top clamp sits on the truss underside.
-      const snapUnderTruss = (origin: { x: number; y: number; z: number }, hang: number) => {
-        let best: { x: number; y: number; z: number } | null = null
+      const snapUnderTruss = (origin: { x: number; y: number; z: number }, hang: number): string | null => {
+        let best: { x: number; y: number; z: number; id: string } | null = null
         let bestDist = 3
         for (const t of tr) {
           const c = canvasToWorld(t.x, t.y, t.z ?? 0)
@@ -525,12 +545,14 @@ export function Stage3DPreview(props: Props) {
           const along = Math.max(-half, Math.min(half, (origin.x - c.x) * ax + (origin.y - c.y) * ay))
           const px = c.x + ax * along, py = c.y + ay * along
           const dist = Math.hypot(origin.x - px, origin.y - py, origin.z - c.z)
-          if (dist < bestDist) { bestDist = dist; best = { x: px, y: py, z: c.z } }
+          // Distances use the 2D layout height; the truss's own 3D height then lifts the hung light with it.
+          if (dist < bestDist) { bestDist = dist; best = { x: px, y: py + (t.height3d === undefined ? 0 : t.height3d - c.y), z: c.z, id: t.id } }
         }
-        if (!best) return
+        if (!best) return null
         origin.x = best.x
         origin.y = best.y - 0.125 - hang
         origin.z = best.z
+        return best.id
       }
       const seen = new Set<string>()
       for (const f of fx) {
@@ -542,7 +564,7 @@ export function Stage3DPreview(props: Props) {
           const aimLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, -1, 0)]), new THREE.LineBasicMaterial({ color: 0xffd34d }))
           aimLine.raycast = () => {}
           rig.add(mesh, body, aimLine)
-          entry = { mesh, beams: [], body, head: new THREE.Group(), sig: '', hang: 0.6, aimLine, fixtureId: f.id, dir: new THREE.Vector3(0, -1, 0), beamOn: false }
+          entry = { mesh, beams: [], body, head: new THREE.Group(), sig: '', hang: 0.6, truss: null, aimLine, fixtureId: f.id, dir: new THREE.Vector3(0, -1, 0), beamOn: false }
           fixtureMeshes.set(f.key, entry)
         }
         const modelSig = `${f.type}:${fixtureBeams(f).length}`
@@ -559,7 +581,7 @@ export function Stage3DPreview(props: Props) {
         entry.body.userData.fixtureId = f.id
         entry.body.traverse((item) => { item.userData.fixtureId = f.id })
         const origin = canvasToWorld(f.pos.x, f.pos.y, f.pos.z ?? 0)
-        snapUnderTruss(origin, entry.hang)
+        entry.truss = snapUnderTruss(origin, entry.hang)
         const vec = previewBeamVector(f, f.values, f.pos)
         const appearance = previewBeamAppearance(f, f.pos, f.color, f.values)
         let dir: Vec3
@@ -573,6 +595,7 @@ export function Stage3DPreview(props: Props) {
         const angle = typeof f.previewBeam?.beamAngle === 'number' ? f.previewBeam.beamAngle : cells.length >= 2 ? 34 : defaultBeamAngle(f.type)
         const manualLength = typeof f.previewBeam?.beamLength === 'number' && f.previewBeam.beamLength > 0 ? f.previewBeam.beamLength : null
         let length = manualLength ?? AUTO_BEAM_MAX
+        let surfaceHit = false
         if (manualLength === null) {
           // Default: the beam ends on the first venue surface it hits.
           beamRay.set(new THREE.Vector3(origin.x, origin.y, origin.z), new THREE.Vector3(dir.x, dir.y, dir.z).normalize())
@@ -580,10 +603,14 @@ export function Stage3DPreview(props: Props) {
           const targets: THREE.Object3D[] = []
           venueGroup.traverse((item) => { if (item instanceof THREE.Mesh && !(item instanceof THREE.InstancedMesh) && item.userData.venuePoint === undefined && item.userData.venueEdge === undefined) targets.push(item) })
           const hit = beamRay.intersectObjects(targets, false)[0]
-          if (hit) length = Math.min(length, hit.distance)
+          if (hit) { length = Math.min(length, hit.distance); surfaceHit = true }
           else if (dir.y < -0.01 && origin.y > 0) length = Math.min(length, origin.y / -dir.y)
         }
         const radius = length * Math.tan((angle / 2) * Math.PI / 180)
+        // The cone runs on past the aim point when a venue surface is hit, so the depth test trims it
+        // against the real stage/wall geometry instead of ending in a flat cap that floats or slices through it.
+        const drawLength = surfaceHit ? Math.min(length * 1.3, AUTO_BEAM_MAX) : length
+        const drawRadius = drawLength * Math.tan((angle / 2) * Math.PI / 180)
         const on = f.intensity > 0 && !f.hideBeam && length > 0.01
         entry.body.position.set(origin.x, origin.y, origin.z)
         setFixtureModelTint(entry.body, selectedFixtureIds.includes(f.id))
@@ -592,23 +619,32 @@ export function Stage3DPreview(props: Props) {
         entry.aimLine.position.copy(entry.body.position)
         entry.aimLine.scale.set(1, 3, 1)
         entry.aimLine.visible = editable && selectedFixtureIds.includes(f.id)
-        while (entry.beams.length < parts.length) { const beam = makeBeam(); entry.beams.push(beam); entry.mesh.add(beam) }
+        while (entry.beams.length < parts.length) { const beam = makeBeam(); entry.beams.push(beam); entry.mesh.add(beam, beam.userData.pool as THREE.Sprite) }
         while (entry.beams.length > parts.length) {
           const beam = entry.beams.pop()!
-          entry.mesh.remove(beam)
+          const pool = beam.userData.pool as THREE.Sprite
+          entry.mesh.remove(beam, pool)
           ;(beam.material as THREE.Material).dispose()
+          pool.material.dispose()
         }
         orient(entry)
         entry.beams.forEach((beam, index) => {
           const part = parts[index]
+          const pool = beam.userData.pool as THREE.Sprite
           beam.visible = on && part.opacity > 0
+          pool.visible = beam.visible
           if (!beam.visible) return
           // Cells sit 9 canvas units apart, as in the 2D preview.
           beam.position.set((index - (parts.length - 1) / 2) * 9 * WORLD_PER_X, 0, 0)
-          beam.scale.set(radius, length, radius)
+          beam.scale.set(drawRadius, drawLength, drawRadius)
           const uniforms = (beam.material as THREE.ShaderMaterial).uniforms
           uniforms.uColor.value.set(part.color)
-          uniforms.uOpacity.value = 0.55 * part.opacity
+          uniforms.uOpacity.value = 0.14 * usePreview3DStore.getState().beamBrightness * part.opacity
+          pool.position.set(beam.position.x, -length * 0.98, 0)
+          pool.scale.setScalar(Math.max(0.3, radius * 2.2))
+          pool.material.color.set(part.color).multiplyScalar(0.7 * usePreview3DStore.getState().surfaceGlow * part.opacity)
+          // Past the aim point the beam dies away softly, so where a surface clips it there is no hard bright edge.
+          uniforms.uFadeStart.value = surfaceHit ? (length / drawLength) * 0.6 : 2
           uniforms.uSoft.value = beamSoftness(cells.length >= 2 ? 'led-wash' : f.type)
         })
       }
@@ -616,7 +652,7 @@ export function Stage3DPreview(props: Props) {
         if (seen.has(key)) continue
         rig.remove(entry.mesh, entry.body, entry.aimLine)
         entry.aimLine.geometry.dispose()
-        for (const beam of entry.beams) (beam.material as THREE.Material).dispose()
+        for (const beam of entry.beams) { (beam.material as THREE.Material).dispose(); (beam.userData.pool as THREE.Sprite).material.dispose() }
         disposeFixtureModel(entry.body)
         fixtureMeshes.delete(key)
       }
@@ -646,6 +682,7 @@ export function Stage3DPreview(props: Props) {
   }, [])
 
   useEffect(() => { houseRef.current?.(props.houseLevel) }, [props.houseLevel])
+  useEffect(() => usePreview3DStore.subscribe((state, prev) => { if (state.surfaceGlow !== prev.surfaceGlow || state.beamBrightness !== prev.beamBrightness) syncRef.current?.() }), [])
   useEffect(() => { syncRef.current?.() }, [props.fixtures, props.trusses, props.stageObjects, props.venue, props.venueEditing, props.selectedVenueId, props.selectedVenuePoint, props.selectedVenueEdge, props.editable, props.selectedFixtureIds, props.selectedTrussIds, mode])
 
   const modes = [['translate', 'Move'], ['rotate', 'Aim'], ['target', 'Aim at point']] as const

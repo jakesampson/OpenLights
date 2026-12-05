@@ -27,8 +27,8 @@ import { resolve } from 'node:path'
 // scroll container. See NOTES.md.
 describe('Live Edit — double-click properties popup', () => {
   const root = resolve(__dirname, '..')
-  const workspace = readFileSync(resolve(root, 'src/renderer/src/components/LiveWorkspace.tsx'), 'utf8')
-  const css = readFileSync(resolve(root, 'src/renderer/src/index.css'), 'utf8')
+  const workspace = readFileSync(resolve(root, 'src/renderer/src/components/LiveWorkspace.tsx'), 'utf8').replace(/\r\n/g, '\n')
+  const css = readFileSync(resolve(root, 'src/renderer/src/index.css'), 'utf8').replace(/\r\n/g, '\n')
 
   it('opens only on double-click, never on single click', () => {
     expect(workspace).toContain('const [popupOpen, setPopupOpen] = useState(false)')

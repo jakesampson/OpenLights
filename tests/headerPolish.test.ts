@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 
-const css = readFileSync('src/renderer/src/index.css', 'utf8')
+const css = readFileSync('src/renderer/src/index.css', 'utf8').replace(/\r\n/g, '\n')
 
 describe('main-window panels are flush with square corners', () => {
   it('has no gutters between the panels or around the window', () => {

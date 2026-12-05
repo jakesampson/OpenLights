@@ -555,6 +555,9 @@ export interface PreviewTruss {
   y: number
   /** Depth towards the audience in the 3D Preview (metres; absent = 0). */
   z?: number
+  /** Height above the floor in the 3D Preview (world units). Absent = derived from y, so the 2D layout
+   *  (where trusses at different heights are spread apart) and the 3D rig can differ. */
+  height3d?: number
   width: number
   height: number
   rotation: number
@@ -723,6 +726,8 @@ export interface ShowDef {
   stageObjects?: StageObject[]
   /** Custom venue for the 3D preview. Absent means the default venue. */
   venue3d?: Venue3D
+  /** 3D Preview look: brightness of beam landing patches (0..1, default 0.5) and of beams in the air (0..2, default 1). */
+  preview3dLook?: { surfaceGlow: number; beamBrightness: number }
   layout?: { preview: boolean; palette: boolean; inspector: boolean; shortcuts: boolean; timeline?: boolean }
   /** Timeline songs (Jake, 2 Dec 2026): the audio-driven cue lists.
    *  Absent (old shows) = no songs. */
@@ -778,6 +783,9 @@ export interface StageObject {
   x: number
   y: number
   z?: number
+  /** Height above the floor in the 3D Preview (world units). Absent = derived from y, so the 2D layout
+   *  (where trusses at different heights are spread apart) and the 3D rig can differ. */
+  height3d?: number
   width: number
   height: number
   rotation: number
